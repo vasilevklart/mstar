@@ -250,7 +250,7 @@ def ragged_config() -> RaggedAttentionConfig:
 
 
 def test_a_captured_ragged_step_pads_to_the_buckets_segments():
-    m = AiterRaggedManager(device=CPU, dtype=torch.bfloat16, config=ragged_config())
+    m = AiterRaggedManager(device=CPU, dtype=torch.bfloat16, config=ragged_config(), key="ragged")
     step = AttentionStep(segments=(Segment("a", "img", 30), Segment("b", "img", 10)), causal=False)
     ctx = StepContext(request_ids=["a", "b"], graph_walk="w", slot=0, capture=False, slot_lease=lease(2, 64))
     m.plan(step, ctx)
@@ -264,7 +264,7 @@ def test_a_captured_ragged_step_pads_to_the_buckets_segments():
 
 
 def test_an_eager_ragged_step_is_exact():
-    m = AiterRaggedManager(device=CPU, dtype=torch.bfloat16, config=ragged_config())
+    m = AiterRaggedManager(device=CPU, dtype=torch.bfloat16, config=ragged_config(), key="ragged")
     step = AttentionStep(segments=(Segment("a", "img", 30), Segment("b", "img", 10)), causal=False)
     m.plan(step, StepContext(request_ids=["a", "b"], graph_walk="w", slot=0, capture=False))
     plan = m._current_plans["img"]
@@ -278,7 +278,7 @@ def test_one_request_brings_several_segments_to_a_captured_step():
     the model's lease check reads, so one request with more never gets a lease
     and plans eagerly instead."""
     config = RaggedAttentionConfig(num_qo_heads=4, num_kv_heads=4, head_dim=72, max_segments_per_request=4)
-    m = AiterRaggedManager(device=CPU, dtype=torch.bfloat16, config=config)
+    m = AiterRaggedManager(device=CPU, dtype=torch.bfloat16, config=config, key="ragged")
     assert m.max_segments_per_request == 4
 
     def plan(spans, leased=True):
@@ -303,7 +303,7 @@ def test_one_request_brings_several_segments_to_a_captured_step():
 def test_ragged_output_stays_in_the_resources_dtype(monkeypatch):
     """Like FlashInfer's: whatever dtype q comes in, the output is the resource's."""
     monkeypatch.setattr(rocm_ragged, "_varlen", lambda: lambda q, *args, out, **kwargs: out.copy_(q))
-    m = AiterRaggedManager(device=CPU, dtype=torch.bfloat16, config=ragged_config())
+    m = AiterRaggedManager(device=CPU, dtype=torch.bfloat16, config=ragged_config(), key="ragged")
     m.plan(AttentionStep(segments=(Segment("a", "img", 3),), causal=False),
            StepContext(request_ids=["a"], graph_walk="w", slot=0, capture=False))
     q = torch.randn(3, 4, 72)
@@ -313,7 +313,7 @@ def test_ragged_output_stays_in_the_resources_dtype(monkeypatch):
 
 
 def test_ragged_cross_pairs_plan_their_own_key_layout():
-    m = AiterRaggedCrossManager(device=CPU, dtype=torch.bfloat16, config=ragged_config())
+    m = AiterRaggedCrossManager(device=CPU, dtype=torch.bfloat16, config=ragged_config(), key="ragged")
     step = RaggedCrossAttentionStep(
         segments=(Segment("a", "vid", 8), Segment("a", "txt", 3), Segment("b", "vid", 4), Segment("b", "txt", 5)),
         pairs=(("vid", "txt"),),

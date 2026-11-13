@@ -994,8 +994,9 @@ The spec types are:
        Leave it at ``AUTO`` unless the model needs a specific kernel. ``AUTO`` is
        FlashInfer on NVIDIA. On AMD GPUs it is AITER's unified attention, except at
        power-of-two page sizes up to 64, where that kernel reads the tail of a page
-       unmasked and ``AUTO`` picks AMD's FlashInfer build if it is installed.
-       FlashInfer on ROCm runs its ``fa2`` kernels. The AITER kernel is causal only, so
+       unmasked and ``AUTO`` picks AMD's FlashInfer build if it is installed. A
+       ``sliding_window``, or a cache that keeps one, makes ``AUTO`` FlashInfer there too,
+       since AITER reads no windowed pool. FlashInfer on ROCm runs its ``fa2`` kernels. The AITER kernel is causal only, so
        a non-causal step with more than one query per row runs on AMD's FlashInfer
        build, which then has to be installed. FlashInfer, AITER, dense and MLA attention
        require a ``PagedKVConfig``, and FlexAttention requires a ``RingKVConfig``.
@@ -1391,7 +1392,9 @@ An eager layout of unequal
 segments runs FlashInfer. It is self-attention only. A config that names ``backend: cudnn``
 fails at build where cuDNN can't run it: on a cross-attention or block-causal resource, under
 GQA, in a dtype other than bf16 / fp16, or at a head dim FlashInfer pads. Where no table has the
-geometry, ``AUTO`` is FlashInfer with its own ``auto`` choice. ``RaggedAttnBackend.DENSE`` plans the same layouts into static
+geometry, ``AUTO`` is FlashInfer with its own ``auto`` choice. On ROCm ``AUTO`` is ``AITER``
+instead (AITER's varlen flash attention, or FlashInfer if AITER is missing, and always FlashInfer
+for block-causal attention), and reads no table. ``RaggedAttnBackend.DENSE`` plans the same layouts into static
 ``cu_seqlens`` buffers and runs FA3 ``flash_attn_varlen`` (AITER on ROCm) instead, with
 no page scatter. If that kernel is not importable, or the spec is a
 ``RaggedBlockCausalAttentionSpec`` (whose overlapping prefixes varlen cannot express),

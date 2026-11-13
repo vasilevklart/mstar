@@ -557,3 +557,20 @@ def test_yaml_names_the_aiter_backends():
     ragged = RaggedAttentionSpec(resource_key="ragged", nodes={"node"}, config=ragged_config())
     ragged.apply_yaml_overrides(backend="aiter")
     assert ragged.config.backend is RaggedAttnBackend.AITER
+
+
+def test_rocm_block_causal_auto_builds_flashinfer(rocm):
+    """AITER's varlen has no block-causal case, so AUTO sends it to FlashInfer."""
+    rocm()
+    spec = RaggedBlockCausalAttentionSpec(
+        resource_key="ragged", nodes={"node"}, config=ragged_config(), block_size=4,
+    )
+    manager = build_resource(spec, EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16))
+    assert type(manager) is FlashInferRaggedBlockCausalManager
+
+
+def test_rocm_auto_with_a_window_builds_flashinfer(rocm):
+    """AITER's kernel reads no windowed pool, so AUTO resolves once to FlashInfer."""
+    rocm()
+    manager = AttentionManager.build(attention_spec(sliding_window=2048), kv_info(paged(128)))
+    assert type(manager) is FlashInferManager

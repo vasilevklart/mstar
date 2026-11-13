@@ -23,7 +23,13 @@ import torch
 from mstar.engine.resources.attn.aiter import _PlanImage
 from mstar.engine.resources.attn.base import EagerSlotKey
 from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
-from mstar.engine.resources.attn.ragged.base import RaggedAttnManager, RaggedCrossAttnManager
+from mstar.engine.resources.attn.ragged.base import (
+    _MANAGER_NUMBERS,
+    _MANAGERS,
+    RaggedAttnManager,
+    RaggedCrossAttnManager,
+    ragged_attention,
+)
 from mstar.engine.resources.attn.ragged.config import (
     RaggedAttentionConfig,
     RaggedCrossAttentionStep,
@@ -82,6 +88,7 @@ class _AiterRaggedBase:
         device: torch.device,
         dtype: torch.dtype,
         config: RaggedAttentionConfig,
+        key: str,
     ):
         if config.head_dim > _MAX_HEAD_DIM:
             raise ValueError(
@@ -93,6 +100,8 @@ class _AiterRaggedBase:
             raise RuntimeError(
                 f"ragged attention backend 'aiter' needs AITER's varlen flash attention ({reason})"
             )
+        self._key = f"{key}#{next(_MANAGER_NUMBERS)}"
+        _MANAGERS[self._key] = self
         self._config = config
         self._device = device
         self._dtype = dtype
@@ -110,6 +119,12 @@ class _AiterRaggedBase:
         """Segments one request may bring to a captured plan, as configured
         (after YAML overrides); a captured plan holds this many per row."""
         return self._config.max_segments_per_request
+
+    @property
+    def max_segments_per_step(self) -> int | None:
+        """Segments a one-row replay's plan holds for its whole step, as
+        configured; None for a resource sized per request."""
+        return self._config.max_segments_per_step
 
     @property
     def supports_preplan(self):
@@ -239,12 +254,13 @@ class _AiterRaggedBase:
             )
         return plan
 
-    @torch.compiler.disable
     def run(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-        label: str | None = None,
+        label: str | None = None, return_lse: bool = False,
     ) -> torch.Tensor:
-        """One layer's attention with the plan for ``label``.
+        """One layer's attention with the plan for ``label``. Traced by
+        ``torch.compile`` with ``config.compile_op``, it is the
+        ``mstar::ragged_attention`` op, as for the other ragged managers.
 
         ``q`` is [total_tokens, Hq, D] in the query layout, ``k`` and ``v`` are
         [total_kv_tokens, Hkv, D] in the key layout (the query layout, for
@@ -252,6 +268,16 @@ class _AiterRaggedBase:
         FlashInfer's. In a captured step, rows past the planned tokens read
         back zero.
         """
+        if return_lse:
+            raise NotImplementedError(
+                "the AITER ragged backend does not return the log-sum-exp; use FLASHINFER"
+            )
+        if self._config.compile_op and torch.compiler.is_compiling():
+            return ragged_attention(q, k, v, self._key, label)
+        return self._run(q, k, v, label)
+
+    @torch.compiler.disable
+    def _run(self, q, k, v, label):
         plan = self._plan(label)
         qk, kk, vk = (t if t.dtype == self._dtype else t.to(self._dtype) for t in (q, k, v))
         if plan.out is None:

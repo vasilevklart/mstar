@@ -389,7 +389,7 @@ def test_cross_attention_captured_decode():
 
 def _ragged(cls, d, hq=16, hkv=16, max_segments=2):
     cfg = RaggedAttentionConfig(num_qo_heads=hq, num_kv_heads=hkv, head_dim=d, max_segments_per_request=max_segments)
-    return cls(device=DEV, dtype=torch.bfloat16, config=cfg)
+    return cls(device=DEV, dtype=torch.bfloat16, config=cfg, key="ragged")
 
 
 def _segments(label, spans):

@@ -230,6 +230,9 @@ class RaggedBlockCausalAttnManager(AttentionResource):
     @classmethod
     def build(cls, spec: RaggedBlockCausalAttentionSpec, info: EngineResourceInfo):
         backend = _refuse_cudnn(spec, resolve_ragged_attn_backend(spec.config.backend, info.device), "block-causal")
+        if backend is RaggedAttnBackend.AITER and spec.config.backend is RaggedAttnBackend.AUTO:
+            # AITER's varlen has no block-causal case (same reason as DENSE below)
+            backend = RaggedAttnBackend.FLASHINFER
         if backend is RaggedAttnBackend.DENSE:
             from mstar.engine.resources.attn.ragged.dense import _warn_ragged_dense_fallback
 
