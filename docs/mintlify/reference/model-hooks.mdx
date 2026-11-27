@@ -210,6 +210,8 @@ The first three hooks run on the GPU thread right after the forward. The worker 
 
   On an autoregressive node, set `ARNodeSubmodule.token_stop` to a `TokenStop` with the loop name, sampled-token buffer, stop IDs and sampler resource name. It supplies both the per-row and batched checks. A stop ID ends the loop unless that request sets `ignore_eos`. The runtime enforces the token budget through `Model.get_loop_caps`.
 
+  On a step whose forward set `check_stop_buffers`, `check_stop` gets the request's rows of those buffers under the forward's names, and the rows its resources add for the host (such as log-probs), not the outputs `postprocess` renamed. The engine falls back to `check_stop` when `check_stop_batched` declines or raises.
+
 - `get_stop_policies(graph_walk: str) → dict[str, StopPolicy] | None`. Return static stop policies by loop name if the runtime can evaluate them, or None for the node’s stop check.
 
 - `check_stop_batched(request_ids: list[str], request_infos: dict[str, CurrentForwardPassInfo], host_rows: HostRows) → dict[str, set[str]] | BatchedStopCheck | None`. Evaluate the host outputs for the whole batch and return the per-request stop decisions.

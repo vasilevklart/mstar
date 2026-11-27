@@ -1536,7 +1536,8 @@ class NodeSubmodule(torch.nn.Module, ABC):
         check first reads it.
         ``outputs`` are the request's outputs after ``postprocess``, except on
         a step whose forward set ``check_stop_buffers``: there they are that
-        request's rows of those buffers, under the names the forward gave them.
+        request's rows of those buffers, under the names the forward gave them,
+        and of the rows its resources add for the host (``step_host_rows``).
 
         Default: no stops.
         """

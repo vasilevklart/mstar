@@ -724,6 +724,8 @@ class Engine:
         # (node, combined walk) -> the walks whose rows a step of it runs last
         self._split_prompt_walks: dict[tuple[str, str], frozenset[str]] = {}
         self._submodules: dict[str, SubmoduleManagement] = {}
+        # nodes whose check_stop_batched has raised: later raises log at DEBUG
+        self._stop_check_raised: set[str] = set()
         self._runner: StepRunner = None
         # node -> the event after its plan stream's latest pre-plan; see
         # ``_order_after_pre_plans``
@@ -2709,12 +2711,15 @@ class Engine:
                 )
             except Exception as error:
                 # a raise is a bug in the submodule, which the per-request
-                # path below would otherwise hide
-                logger.warning(
+                # path below would otherwise hide; once per node, as it can
+                # raise on every step
+                first = batch.node_name not in self._stop_check_raised
+                self._stop_check_raised.add(batch.node_name)
+                logger.log(
+                    logging.WARNING if first else logging.DEBUG,
                     "batched check_stop failed (node=%s): %r; checking per request",
-                    batch.node_name, error,
+                    batch.node_name, error, exc_info=True,
                 )
-                logger.debug("batched check_stop traceback", exc_info=True)
                 batched = None
             if isinstance(batched, BatchedStopCheck):
                 if batched.withheld:
