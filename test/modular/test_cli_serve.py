@@ -65,3 +65,23 @@ def test_version_prints_the_installed_mstar_ai(monkeypatch, capsys, version, pri
         cli.main(["--version"])
     assert exit_.value.code == 0
     assert capsys.readouterr().out.strip() == printed
+
+
+def test_an_explicit_host_beats_an_inherited_one(launched, monkeypatch):
+    monkeypatch.setenv("MSTAR_SERVER_HOST", "10.0.0.5")
+    cli._serve(cli.build_parser().parse_args(["serve", "kokoro", "--host", "127.0.0.1"]))
+    cli._serve(cli.build_parser().parse_args(["serve", "kokoro"]))
+    monkeypatch.delenv("MSTAR_SERVER_HOST")
+    cli._serve(cli.build_parser().parse_args(["serve", "kokoro"]))
+    assert [argv[argv.index("--host") + 1] for argv in launched] == ["127.0.0.1", "10.0.0.5", "0.0.0.0"]
+
+
+def test_the_launcher_hands_mstar_server_the_resolved_host():
+    """mstar-server binds MSTAR_SERVER_HOST; a ``setdefault`` there let an inherited value beat ``--host``."""
+    import inspect
+
+    from mstar.api_server import entrypoint
+
+    source = inspect.getsource(entrypoint.main)
+    assert "args.host = resolve_host(args.host)" in source
+    assert "os.environ[SERVER_HOST_ENV] = args.host" in source
