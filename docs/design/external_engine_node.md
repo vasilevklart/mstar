@@ -2,9 +2,9 @@
 orphan: true
 ---
 
-# External-engine nodes (design note, partly implemented)
+# External-engine nodes (design note, prototype)
 
-Status: proposed. The client half and the node's resource are in `mstar/integrations/external/` (the `external:` config block, the per-request streams, and `ExternalStream`, which runs them through the resource lifecycle), with tests against a fake endpoint. Nothing in the worker, the engine or the graph runtime builds them yet; the last section lists what does.
+Status: a prototype that serves end to end. `mstar/integrations/external/` holds the `external:` config block, the per-request streams, the node's resource (`ExternalStream`) and its submodule (`ExternalSubmodule`), and a worker that hosts a node the config names external builds those in place of the model's own. A CPU test serves a text-only Qwen3.5 whose LLM node is a fake OpenAI-compatible endpoint, through the API server, data worker, conductor and worker. Nothing has run against a live endpoint or on a GPU host; the last section lists what is left.
 
 ## The problem
 
@@ -17,30 +17,31 @@ They can still serve one node of an M\* graph. A text LLM node takes token ids a
 The node keeps its name and its place in the model's graph. Only the deployment config changes (invariant 8):
 
 ```yaml
+model: qwen3_8_27b
+model_kwargs:
+  # text-only: config.json without `vision_config`, since the vision walk feeds the LLM embeddings
+  model_path_hf: /path/to/qwen3.8-27b-text-only
 node_groups:
-  - node_names: [vision_encoder]
-    ranks: [0]
   - node_names: [LLM]
-    ranks: [1]
+    ranks: [0]
     external:
       base_url: https://api.cerebras.ai/v1
       model: qwen-3.8-27b
       adapter: openai_completions      # token ids in; openai_chat sends messages
       api_key_env: CEREBRAS_API_KEY    # the key never goes in the YAML
       max_in_flight: 16
-rank_devices: {1: cpu}                 # not on main yet: see "What is left"
 ```
 
-Rank 1 is an ordinary worker. It runs the usual control mesh, graph runtime and micro-scheduler, and receives the node's inputs over the usual tensor transport. What changes is what that worker builds for `LLM`:
+Rank 0 is an ordinary worker. It runs the usual control mesh, graph runtime and micro-scheduler, and receives the node's inputs over the usual tensor transport. What changes is what that worker builds for `LLM` (`mstar/integrations/external/serving.py`, called from `EngineManager.build`):
 
 | Layer | Local node | External node |
 | --- | --- | --- |
 | Submodule | the model's own (`Model.get_submodule`), with weights | one generic `ExternalSubmodule`, no weights, chosen because the config names the node `external` |
-| Resources | the model's declared state: paged KV, sampler, … | one resource, `ExternalStream`, that owns the request's HTTP stream |
-| Forward | the model's layers | a copy of the tokens the resource landed for the row |
-| Device | a GPU | none; the worker runs on CPU |
+| Resources | the model's declared state: paged KV, sampler, … | one resource per endpoint, `ExternalStream`, that owns each request's HTTP stream |
+| Forward | the model's layers | a copy of the token the resource landed for each row, on every output the walk sends the node's token on |
+| Device | a GPU | none. The worker runs on CPU in a CPU-only deployment; on a GPU host it still claims a GPU (see "What is left") |
 
-The model's graph walks, `process_prompt`, tokenizer and output handling don't change. The node emits its tokens on the same edges the local node would, so they reach the client through the same `emit_to_client` path and the same detokenizer.
+The model's graph walks, `process_prompt`, tokenizer and output handling don't change, and neither do the conductor, the API server or the other workers. The node emits its tokens on the same edges the local node would, so they reach the client through the same `emit_to_client` path and the same detokenizer. What the node does in each walk is read off the model's graph (`external_walks`): a walk outside any loop but its chunk loop hands it the prompt, a walk inside a loop is the reply, and each walk's output edges carry its token. The engine binds the node none of the model's declared state and none of its rebuild policies, and a worker that runs only external nodes resolves no checkpoint, so it never downloads weights (`NodeSubmodule.holds_model_state`). The worker turns async scheduling off for the node (only a readiness scan says a token has landed, so there is no step to run ahead), never chunks its prompt, and binds the streams' wake-up to its `EventWakeup`.
 
 ### Why a resource, and not I/O in the forward
 
@@ -49,14 +50,25 @@ Invariant 3 rules out I/O in a forward, and invariant 1 says a schedulable condi
 | Resource hook (`mstar/engine/resources/base.py`) | `ExternalStream` (`resource.py`) |
 | --- | --- |
 | `ask` / `reserve` / `grew_since` | the `max_in_flight` budget: past it the request queues, as it would for KV pages, and starts when one ahead of it is removed |
-| `commit` of a step that carries the prompt (`ExternalStep.prompts`) | `start(rid, prompt_ids, settings)` |
+| `admit` of a step that carries the prompt (`ExternalStep.prompts`), for a row with no stream yet | `start(rid, prompt_ids, settings)`, then a refusal that is not terminal (`StreamStarted`), so the worker re-queues the step (see "The prompt step") |
 | `admit_retrieve` | `poll(rid)`: not ready until a token can be emitted; a terminal outcome when the stream failed |
 | `plan` | the token each row emits and whether it is the row's last (`ExternalPlan`) |
+| `commit` | takes that token off the row |
 | `remove_request` | `cancel(rid)` |
 
 The requests run on an event loop of their own thread, so the worker's loop never waits on the network. That thread calls back (`ExternalStreams.on_change`, `ExternalStream.bind_wake`) when output lands or a request ends.
 
 A token is emitted only once the token after it has landed or the stream has ended. Endpoints send the finish reason in an event of their own after the last token, so this is what lets the step that emits the last token know it is the last, and the stop check end the loop there instead of on a step with nothing to emit. It costs one event of latency per token.
+
+### The prompt step
+
+A decoder's prompt step (`prefill_text`) emits the reply's first token, and the model counts on it: the walk persists `new_token` for the decode walk to start from (`media_walks`), the decode loop's cap is `max_output_tokens - 1` (`get_loop_caps`), and a stop token or a one-token budget at the prompt step ends the partition (`TokenStop.prefill_walks`). The endpoint's first token only exists once its stream has started, and a resource sees a step's prompt ids only from that step's admit on: `admit_retrieve` runs before the step is declared, and `CurrentForwardPassInfo` carries no prompt ids.
+
+What is built: the first admit of a prompt step starts the stream of each row that has none and refuses the step with `StreamStarted`, which is not terminal. The worker re-queues a step refused that way, as it does for any retryable refusal (`Admission.requeue`), and declares it again when the row is scanned ready. The row now has a stream, so `admit_retrieve` holds it back until its first token lands, and the re-declared prompt step plans and commits that token like a decode step. The node's prompt step then emits the first token, as a local prefill does, and the model's walks, loop caps, stop checks and usage hold unchanged. It changes no shared code. What it costs is one refused admit per request: the step is declared twice, any decode rows batched beside it (a combined walk) wait one more scan, and the runner logs a warning and the worker an info line for the refusal.
+
+The alternative, for the reviewer to weigh: the node's prompt step emits nothing, and the first token comes from the first decode step. The resource would start the stream at the prompt step's commit. It needs a step that sends no token on the persisted `new_token` edge, either no output for the row or a zero-token span (`spanned_outputs`), and that empty output to reach the client and the decode walk's input as nothing. It also needs a loop cap one higher for an external node, since the decode loop would carry every token, and the prompt step's END_PARTITION on a one-token reply would move to the loop. That is shared code in the worker's output path, the conductor's loop caps and the token stop.
+
+A third shape, if the refusal reads as a misuse of admission: let `admit` answer "admitted, not ready" and have the engine re-queue the step without logging a refusal. Today `Engine._exec_single` runs a step whose admit says not ready.
 
 ### What it streams
 
@@ -79,15 +91,13 @@ A failure reaches the client through the existing path. `admit_retrieve` returns
 
 **Usage.** The prompt tokens are M\*'s own count, since M\* tokenized the prompt, and the completion tokens are the tokens the node emitted. The client sees the same usage it would from a local node. The endpoint's own usage (`stream_options.include_usage`) is kept as a per-request metric. Its cached prompt tokens (`prompt_tokens_details.cached_tokens`) are the endpoint's prefix-cache hits, which no local resource sees. A completion count that disagrees with M\*'s means the tokenizers drifted, and is logged.
 
-**Settings.** Temperature, top-p, seed, stop strings and max tokens map onto request fields. A setting the endpoint can't honour is refused when the request is ingested, never dropped. `n > 1` is the first case (`openai_stream.unsupported`). A per-vendor table follows from the vendors' compatibility pages: Groq, for one, rejects `logprobs` and `logit_bias` ([compatibility](https://console.groq.com/docs/openai)).
+**Settings.** `max_tokens` is the request's `max_output_tokens`, the seed is its M\* seed, and temperature and top-p map onto request fields (`sampling_settings`). top_k, min_p, repetition_penalty, min_tokens and ignore_eos go under vLLM's names when a request turns one on; an endpoint that doesn't take one refuses the request, which then fails with its message. A setting no endpoint takes (log-probs, a repetition window, the sampler's own details) fails the request when it reaches the worker (`refused_settings`, from the submodule's `on_request_added`), never dropped. The chat route already refuses `n > 1`. A per-vendor table follows from the vendors' compatibility pages: Groq, for one, rejects `logprobs` and `logit_bias` ([compatibility](https://console.groq.com/docs/openai)).
 
 ## What the node refuses at startup
 
-- A node that consumes or produces hidden states. These APIs take text, token ids and images, so a node fed embeddings by another node (an omni model's talker, an ASR model's LLM fed encoder states) can't move out.
-- A node group with parallel axes or more than one rank, and a rank shared with a local node group. The endpoint does its own sharding, and a worker waiting on a remote stream has no device for a local node's forward.
-- An API key written into the YAML.
-
-`mstar/integrations/external/config.py` already checks the last two.
+- A node that consumes or produces hidden states. These APIs take text, token ids and images, so a node fed embeddings by another node (an omni model's talker, an ASR model's LLM fed encoder states, a VLM's LLM fed its vision tower's output) can't move out. `external_walks` refuses a walk that feeds the node another node's tensors or sends its output to another node, so the worker fails to start. A VLM served from a text-only snapshot (config.json without `vision_config`) has no vision walk, and serves.
+- A node group with parallel axes or more than one rank, and a rank shared with a local node group. The endpoint does its own sharding, and a worker waiting on a remote stream has no device for a local node's forward (`config.py`).
+- An API key written into the YAML (`config.py`).
 
 ## Data leaving the deployment
 
@@ -95,15 +105,16 @@ An external node sends its prompts to a third party. That is decided per node in
 
 ## What is left
 
-Built: `config.py` (the block and its refusals), `openai_stream.py` (one streaming request, its chunks, usage and failures), `streams.py` (per-request streams, polling, cancel, retry before the first output, the in-flight budget, a callback when output lands) and `resource.py` (`ExternalStream`, the table above), with tests in `test/modular/test_external_config.py`, `test_external_streams.py` and `test_external_resource.py`. The resource's tests drive the real `StepRunner` against a fake endpoint on loopback: one token per step with the last flagged, the endpoint's usage, a mid-stream error as a terminal outcome with the endpoint's message, removal closing the connection (also while the endpoint is silent), and the budget.
+Built: `config.py` (the block and its refusals), `openai_stream.py` (one streaming request, its chunks, usage and failures), `streams.py` (per-request streams, polling, cancel, retry before the first output, the in-flight budget, a callback when output lands), `resource.py` (`ExternalStream`, the table above), `submodule.py` (`ExternalSubmodule`, the node's walks, its settings and stop check) and `serving.py` (what the worker builds in place of the model's node). Outside the package: `EngineManager.build` calls `external_serving`; the engine skips the model's declared state, rebuild policies and checkpoint for a node that keeps its state elsewhere (`NodeSubmodule.holds_model_state`); the worker turns off async scheduling for the node and binds the streams' wake-up.
+
+Tests: `test/modular/test_external_config.py`, `test_external_streams.py`, `test_external_resource.py` and `test_external_submodule.py` drive the client, the resource through the real `StepRunner` and the submodule against a fake endpoint on loopback. `test_external_node_e2e.py` serves Qwen3.5 text-only from a snapshot of Qwen3.5-0.8B's tokenizer, chat template and config.json, with the LLM node on the fake endpoint, through the API server, data worker, conductor and worker on CPU, on both frontends: a streamed reply with M\*'s usage and the ids and settings the endpoint got, a reply cut at `max_tokens` (finish reason `length`), a non-streamed reply, concurrent requests, an endpoint error mid-stream reaching the client in-band, and a client abort reaching the endpoint as a closed connection. It needs Linux (the worker's `EventWakeup` is an `os.eventfd`), the `mstar_rust` extension and the tokenizer in the Hugging Face cache, and skips without them.
 
 Still to build, in order:
 
-1. **Where the prompt reaches the resource.** The local LLM's prefill step emits the first token (`media_walks` sends `new_token` from it to the client). The external node's prompt step starts the stream when it commits, so it has no token yet. Either the node's prefill step emits nothing and the first token comes from the first decode step, which needs a step that sends nothing on the walk's `new_token` edge (or a span of zero tokens, `spanned_outputs`), or the prompt ids reach the resource before the prefill step, so that step waits for the first token like any decode step. Today a resource sees no input tensors before its step, and `CurrentForwardPassInfo` carries no prompt ids. This is the open design question, and it decides the shape of the next item.
-2. **The swap.** Where `EngineManager.build` calls `Model.get_submodule` and `serving_resources` builds the model's declared state, build `ExternalSubmodule` and an `ExternalStreamSpec` for a node `external_endpoints` names, and add the startup refusal for hidden-state edges. The submodule declares an `ExternalStep` (prompt ids and `SamplingSettings` from the request on the prompt step), its forward copies `ExternalPlan.token_ids` to the walk's output, its stop check reads `ExternalPlan.last`, and it sets `enable_async_scheduling=False`: there is nothing to speculate. Settings the endpoint can't honour are refused at ingest (`openai_stream.unsupported`).
-3. **Waking the worker.** Bind `ExternalStream.bind_wake` to the worker's `EventWakeup.signal`, through `EngineResourceInfo` or after `load_model`.
-4. **A GPU-less rank.** `deployment_workers` gives every rank the accelerator's device type (`mstar/conductor/workers.py`). Letting `rank_devices` say `cpu` for a rank means a worker on a GPU host can claim no GPU. A CPU-only deployment doesn't need it.
-5. **A CPU end-to-end test**: a deployment whose LLM node is external, against the fake endpoint, through the conductor, the worker and the data worker, text out on the OpenAI chat route: streaming, a mid-stream error as a clean error, a client abort reaching the endpoint, and usage. It needs a tokenizer available offline, and a Linux host: the worker's `EventWakeup` is an `os.eventfd`, which macOS doesn't have.
-6. **A live A/B** of the same model served locally and from an endpoint, with token-level agreement at temperature 0 from logprobs, TTFT and tokens per second from `benchmark.runner`.
+1. **The prompt step, reviewed.** The refused first admit is the route built (see "The prompt step"), with a prompt step that emits nothing and the "admitted, not ready" answer as the alternatives.
+2. **A GPU-less rank.** `deployment_workers` gives every rank the accelerator's device type (`mstar/conductor/workers.py`). Letting `rank_devices` say `cpu` for a rank means a worker on a GPU host can claim no GPU. A CPU-only deployment doesn't need it.
+3. **A live A/B** of the same model served locally and from an endpoint, with token-level agreement at temperature 0 from logprobs, TTFT and tokens per second from `benchmark.runner`. The first thing to learn is whether the endpoint returns token ids at all; one that returns text alone fails each request with a message that says so.
+4. **Refusals before the workers start.** The hidden-state refusal runs on the external node's worker, so a bad config fails the deployment at worker start. The conductor's `validate_deployment` could report it with the other placement problems. A VLM could also serve its text walks from an endpoint and refuse media requests at intake, rather than needing a text-only snapshot.
+5. **A reply of no tokens.** An endpoint that ends a stream without a token (one that swallows its EOS id) fails the request, since the prompt step has to emit one. Emitting the model's stop id there would let it finish cleanly.
 
-Later: rate limits as admission (requests and tokens per minute beside `max_in_flight`), a local and an external replica of one node with overflow routing in `mstar/conductor/routing.py`, and adapters for endpoints that serve speech models.
+Later: rate limits as admission (requests and tokens per minute beside `max_in_flight`), a span of a row's landed tokens per step if the per-token step overhead caps the node, a local and an external replica of one node with overflow routing in `mstar/conductor/routing.py`, and adapters for endpoints that serve speech models.
