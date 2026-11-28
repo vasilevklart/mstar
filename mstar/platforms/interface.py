@@ -55,6 +55,16 @@ class Platform:
         """cuBLASLt's MXFP8 and NVFP4 GEMMs (``torch._scaled_mm``) run on this GPU."""
         return False
 
+    def compile_backend(self) -> str:
+        """The ``torch.compile`` backend the engine compiles forwards with.
+
+        Inductor, which writes Triton kernels on the GPU platforms. A stack
+        with its own graph compiler names its backend here; the compile levels,
+        modes and ``inductor_options`` are Inductor's, so it will need its own
+        arguments too.
+        """
+        return "inductor"
+
     def inductor_overrides(self, num_tokens: int | None = None) -> dict[str, object]:
         """``torch._inductor.config`` values to patch in while the engine
         compiles a forward for ``num_tokens`` tokens, a capture bucket's count,
@@ -193,3 +203,9 @@ class CpuPlatform(Platform):
 
     def is_cpu(self) -> bool:
         return True
+
+    def compile_backend(self) -> str:
+        # Inductor here writes C++ with OpenMP, not Triton. The engine compiles nothing
+        # on a CPU device (DeviceCapability.is_available is false), so this answers
+        # for code that compiles on the CPU itself.
+        return "inductor"

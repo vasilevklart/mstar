@@ -1,6 +1,6 @@
-"""``PlatformDispatch``, and the platform's inductor overrides at the engine's
-compile sites. ``current_platform`` is pointed at a chosen ``Platform``, so no
-accelerator is needed.
+"""``PlatformDispatch``, and the platform's compile backend and inductor overrides
+at the engine's compile sites. ``current_platform`` is pointed at a chosen
+``Platform``, so no accelerator is needed.
 """
 
 import functools
@@ -282,3 +282,64 @@ def test_compiled_submodule_forwards_take_overrides_for_any_token_count(
         assert platform.queries == [None, None]
     else:
         assert isinstance(mgmt.forward, functools.partial)
+
+
+# --- the compile backend ------------------------------------------------------
+
+
+class _OwnCompiler(CpuPlatform):
+    """A stack with its own graph compiler."""
+
+    def compile_backend(self) -> str:
+        return "own"
+
+
+class _WholeNode(_Submodule):
+    disable_torch_compile = False
+
+    def compile_regions(self):
+        return {}
+
+
+class _RegionNode(_WholeNode):
+    disable_torch_compile = True
+
+    def scale(self, x):
+        return 2 * x
+
+    def compile_regions(self):
+        return {"scale": [(torch.ones(1),)]}
+
+
+@pytest.fixture
+def compile_backends(monkeypatch):
+    """Swap ``torch.compile`` for one that hands ``fn`` back. Gives the backend each call named."""
+    named = []
+
+    def compile_(fn, backend="inductor", **kwargs):
+        named.append(backend)
+        return fn
+
+    monkeypatch.setattr(torch, "compile", compile_)
+    return named
+
+
+def test_captured_forwards_compile_with_the_platforms_backend(on_platform, compile_backends):
+    on_platform(_OwnCompiler())
+    _GraphRunner()._forward_for(_bucket(64))
+    assert compile_backends == ["own"]
+
+
+def test_eager_forwards_and_regions_compile_with_the_platforms_backend(on_platform, compile_backends):
+    on_platform(_OwnCompiler())
+    engine = Engine(graph_runtime=None, device_capability=SimpleNamespace(is_available=True))
+    engine._device = torch.device("cpu")
+    engine._submodules = {
+        "whole": make_mgmt(submodule=_WholeNode(), forward=None, forward_batched=None),
+        "regions": make_mgmt(submodule=_RegionNode(), forward=None, forward_batched=None),
+    }
+    engine._item_encoders = set()
+    engine._compile_submodules()
+    assert compile_backends == ["own", "own"], "forward and forward_batched of the node compiled whole"
+    engine._compile_regions()
+    assert compile_backends == ["own", "own", "own"]

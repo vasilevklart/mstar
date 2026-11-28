@@ -86,11 +86,11 @@ def compile_level() -> int:
 def compile_kwargs(
     config_mode: str | None, inductor_options: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """``torch.compile``'s arguments for a capture config whose ``compile_mode``
-    is ``config_mode`` and whose ``inductor_options`` are ``inductor_options``,
-    both checked when the config was built. None takes the compile level's
-    arguments. torch.compile takes a mode or options, not both, so options turn
-    the mode into the option set it stands for, with these over it."""
+    """``torch.compile``'s arguments, besides the platform's backend, for a capture
+    config whose ``compile_mode`` is ``config_mode`` and whose ``inductor_options``
+    are ``inductor_options``, both checked when the config was built. None takes
+    the compile level's arguments. torch.compile takes a mode or options, not both,
+    so options turn the mode into the option set it stands for, with these over it."""
     kwargs: dict[str, Any] = {"fullgraph": False, "dynamic": False}
     if config_mode is None:
         kwargs.update(COMPILE_LEVELS[compile_level()])
@@ -1419,7 +1419,8 @@ class AcceleratorGraphRunner:
             return forward
         if spec.config_idx not in self._compiled_forwards:
             self._compiled_forwards[spec.config_idx] = torch.compile(
-                forward, **compile_kwargs(spec.config.compile_mode, spec.config.inductor_options),
+                forward, backend=current_platform.compile_backend(),
+                **compile_kwargs(spec.config.compile_mode, spec.config.inductor_options),
             )
         return with_recompile_limit(with_inductor_overrides(
             self._compiled_forwards[spec.config_idx], spec.num_tokens,
@@ -2339,7 +2340,9 @@ class PiecewiseAcceleratorGraphRunner:
         fn = self._config.capture_fn
         if self._config.compile:
             fn = with_inductor_overrides(
-                torch.compile(fn, **compile_kwargs(self._config.compile_mode)),
+                torch.compile(
+                    fn, backend=current_platform.compile_backend(), **compile_kwargs(self._config.compile_mode),
+                ),
                 shape.total_tokens,
             )
 

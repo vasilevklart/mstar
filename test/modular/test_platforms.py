@@ -101,6 +101,12 @@ def test_cuda_cpu_device_has_no_capability(monkeypatch):
     assert not platform.has_cuda_capability(9, device=torch.device("cpu"))
 
 
+@pytest.mark.parametrize("platform", [CudaPlatform(), RocmPlatform(), XpuPlatform(), CpuPlatform()], ids=repr)
+def test_every_in_tree_platform_compiles_with_inductor(platform):
+    # Triton on the GPUs, C++ on the CPU
+    assert platform.compile_backend() == "inductor"
+
+
 @pytest.mark.parametrize(
     ("hip", "cuda", "xpu", "expected"),
     [

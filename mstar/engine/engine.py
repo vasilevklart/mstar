@@ -98,6 +98,7 @@ from mstar.model.submodule_base import (
     StopPolicy,
     engine_step,
 )
+from mstar.platforms import current_platform
 from mstar.platforms.compile import keep_split_scans_in_their_workspace, with_inductor_overrides
 from mstar.profile.worker import ExecTimings
 from mstar.utils import knobs
@@ -1039,8 +1040,8 @@ class Engine:
         ``recompile_limits`` entry (the capture runner's, whose code objects it shares).
 
         Compiles each submodule's ``forward`` and ``forward_batched`` with the
-        default mode (fullgraph=False, dynamic=None), which in general provides
-        performance gains without frequent slow recompiles.
+        platform's backend in its default mode (fullgraph=False, dynamic=None),
+        which in general provides performance gains without frequent slow recompiles.
 
         A node in ``_item_encoders`` is compiled with dynamic=True instead. Under
         the default it recompiles on its second input shape and the new graph
@@ -1052,6 +1053,7 @@ class Engine:
         if not self.device_capability.is_available:
             return
 
+        backend = current_platform.compile_backend()
         for node_name, submodule_mgmt in self._submodules.items():
             submodule = submodule_mgmt.submodule
             item_encoder = node_name in self._item_encoders
@@ -1068,11 +1070,13 @@ class Engine:
                     submodule.forward,
                     fullgraph=False,
                     dynamic=dynamic,
+                    backend=backend,
                 )), limit)
                 submodule_mgmt.forward_batched = with_recompile_limit(with_inductor_overrides(torch.compile(
                     submodule.forward_batched,
                     fullgraph=False,
                     dynamic=dynamic,
+                    backend=backend,
                 )), limit)
                 logger.info("Engine: torch.compile applied to %s", node_name)
             except Exception:
@@ -1113,7 +1117,9 @@ class Engine:
                 if isinstance(target, torch.nn.Module):
                     owner, name, target = target, "forward", target.forward
                 # an instance attribute shadows the method for every caller
-                setattr(owner, name, with_inductor_overrides(torch.compile(target, dynamic=True)))
+                setattr(owner, name, with_inductor_overrides(
+                    torch.compile(target, dynamic=True, backend=current_platform.compile_backend()),
+                ))
                 with torch.no_grad(), fp32_precision_scope(submodule_mgmt.fp32_precision), autocast_scope(
                     self._autocast_dtype_for(node_name), self._device.type, node_name,
                 ), _outside_steps(submodule_mgmt):
