@@ -46,6 +46,8 @@ class FakeEndpoint:
         self.script = script
         self.requests: list[tuple[str, dict, dict]] = []
         self.disconnected = threading.Event()
+        # the bodies of the requests whose client went away mid-answer
+        self.dropped: list[dict] = []
         self._loop = asyncio.new_event_loop()
         started = threading.Event()
         self._thread = threading.Thread(target=self._serve, args=(started,), daemon=True)
@@ -91,6 +93,7 @@ class FakeEndpoint:
                 payload = step if step == DONE else json.dumps(step)
                 await response.write(f"data: {payload}\n\n".encode())
         except (ConnectionResetError, asyncio.CancelledError):
+            self.dropped.append(body)
             self.disconnected.set()
             raise
         return response
