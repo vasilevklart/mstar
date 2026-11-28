@@ -5,12 +5,20 @@ Hook                       What it does here
 =========================  ====================================================================================
 ``ask`` / ``reserve``      the in-flight budget (``max_in_flight``): past it a request waits to start, as one
                            waits for KV pages, and starts once a request ahead of it is removed
-``commit``                 starts the stream of every row whose step carries a prompt (``ExternalStep.prompts``)
+``admit``                  starts the stream of a row whose step carries its prompt (``ExternalStep.prompts``)
+                           and has none yet, then refuses the step (``StreamStarted``, not terminal), so the
+                           worker re-queues it
 ``admit_retrieve``         a row with a stream is ready once it has a token to emit; a failed stream is a
                            terminal outcome, which fails the request with the endpoint's message
 ``plan``                   the token each row emits this step, and whether it is the row's last
+``commit``                 takes that token off the row
 ``remove_request``         cancels the stream: its connection closes, which is how the endpoint learns
 =========================  ====================================================================================
+
+The prompt step emits the reply's first token, as a local LLM's prefill does, so the model's walks, loop caps and
+stop checks hold unchanged. Its stream has to start before that step can run, and a resource sees a step's inputs
+only from its admit on: so the first admit of a prompt step starts the stream and turns the step away, and the
+re-queued step comes back through ``admit_retrieve``, ready once the first token has landed, like a decode step.
 
 A token is emitted only once the token after it has landed or the stream has ended, so the step that emits the
 last token knows it is the last (``ExternalPlan.last``) and the node's stop check can end the loop on it. An
@@ -36,6 +44,7 @@ from mstar.engine.resources.spec import NodeResourceSpec
 from mstar.engine.resources.step import (
     ADMIT_OK,
     ASKS,
+    AdmitFailedReason,
     AdmitOutcome,
     AdmitRuntimeError,
     ResourceStep,
@@ -49,8 +58,15 @@ logger = logging.getLogger(__name__)
 
 # not ready: the row's next token hasn't landed
 _WAITING = AdmitOutcome(ok=True, ready=False)
-# ``ExternalPlan.token_ids`` for a row that emits nothing this step (its prompt step)
-NO_TOKEN = -1
+
+
+@dataclass
+class StreamStarted(AdmitFailedReason):
+    """The step's admit started the stream of these rows, so the step can't run yet: it has no token for them.
+    Not terminal, so the worker re-queues the step (`Admission.requeue`), and ``admit_retrieve`` holds the rows back
+    until their first token lands."""
+
+    request_ids: frozenset = frozenset()
 
 
 @dataclass
@@ -71,8 +87,9 @@ class ExternalStreamSpec(NodeResourceSpec):
 
 @dataclass(frozen=True)
 class ExternalStep(ResourceStep):
-    """A step's work for the stream resource. A row in ``prompts`` starts its stream when the step commits, with
-    its ``settings``; every other row of the step emits its next landed token."""
+    """A step's work for the stream resource. A row in ``prompts`` that has no stream yet starts one at admit, with
+    its ``settings``, and the step is turned away until its first token lands; every row of a step that runs emits
+    its next landed token."""
 
     prompts: Mapping[Any, Sequence[int] | str | list[dict]] = field(default_factory=dict, hash=False)
     settings: Mapping[Any, SamplingSettings] = field(default_factory=dict, hash=False)
@@ -81,7 +98,7 @@ class ExternalStep(ResourceStep):
 class ExternalPlan(NamedTuple):
     """What a step's rows emit, in ``ctx.request_ids`` order, on the host."""
 
-    # the token each row emits; NO_TOKEN for a row that only starts its stream
+    # the token each row emits
     token_ids: torch.Tensor
     # whether that token is the row's last: the stream has ended and nothing else is left
     last: tuple[bool, ...]
@@ -108,7 +125,7 @@ class ExternalStream(Resource):
         self.endpoint = endpoint
         self._wake = wake
         self.streams = ExternalStreams(endpoint, on_change=self._on_change)
-        # rid -> its stream's state, from the commit that started it until it is removed
+        # rid -> its stream's state, from the admit that started it until it is removed
         self._rows: dict[Any, _Row] = {}
         # rids holding a slot of the budget, from `reserve` until removed
         self._reserved: set = set()
@@ -166,7 +183,7 @@ class ExternalStream(Resource):
         with self._lock:
             row = self._rows.get(rid)
             if row is None:
-                # no stream yet: this is the row's prompt step, which starts one
+                # no stream yet: this is the row's prompt step, whose admit starts one
                 return ADMIT_OK
             self._land(rid, row)
             if row.error is not None:
@@ -214,34 +231,41 @@ class ExternalStream(Resource):
 
     # Step lifecycle
 
-    def plan(self, step: ExternalStep, ctx: StepContext) -> ExternalPlan:
+    def admit(self, step: ExternalStep, ctx: StepContext) -> AdmitOutcome:
         prompts = step.prompts
+        if not prompts:
+            return ADMIT_OK
+        started = []
+        with self._lock:
+            for rid in ctx.request_ids:
+                if rid in prompts and rid not in self._rows:
+                    # started under the lock, so no readiness scan sees the row before its stream exists
+                    self.streams.start(rid, prompts[rid], step.settings[rid])
+                    self._rows[rid] = _Row()
+                    started.append(rid)
+        if not started:
+            # a prompt step re-queued after its streams started, now with a token for every row
+            return ADMIT_OK
+        return AdmitOutcome(ok=False, ready=False, reason=StreamStarted(
+            f"started {len(started)} stream(s) on {self.endpoint.base_url}; the step runs once their first "
+            "tokens land", frozenset(started),
+        ))
+
+    def plan(self, step: ExternalStep, ctx: StepContext) -> ExternalPlan:
         ids, last = [], []
         with self._lock:
             for rid in ctx.request_ids:
-                if rid in prompts:
-                    ids.append(NO_TOKEN)
-                    last.append(False)
-                    continue
                 row = self._rows[rid]
                 ids.append(row.pending[0])
                 last.append(row.ended and row.error is None and len(row.pending) == 1)
         return ExternalPlan(torch.tensor(ids, dtype=torch.long), tuple(last))
 
     def commit(self, step: ExternalStep, ctx: StepContext) -> None:
-        prompts = step.prompts
         with self._lock:
             for rid in ctx.request_ids:
-                if rid in prompts:
-                    if rid in self._rows:
-                        raise RuntimeError(f"request {rid} already has an external stream")
-                    # started under the lock, so no readiness scan sees the row before its stream exists
-                    self.streams.start(rid, prompts[rid], step.settings[rid])
-                    self._rows[rid] = _Row()
-                else:
-                    row = self._rows[rid]
-                    row.pending.popleft()
-                    row.emitted += 1
+                row = self._rows[rid]
+                row.pending.popleft()
+                row.emitted += 1
 
     # Request lifecycle
 
