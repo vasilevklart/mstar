@@ -29,6 +29,7 @@ from mstar.graph.runtime.base import (
     GraphRuntime,
 )
 from mstar.graph.runtime.utils import require_rust_extension
+from mstar.integrations.external.config import external_endpoints
 from mstar.model.base import Model, WorkerGraph
 from mstar.profile.worker import WorkerProfileInfo
 from mstar.utils import cpus, knobs
@@ -256,6 +257,13 @@ class Worker:
             device=self.device,
         )
 
+        # An external engine's node emits what its endpoint streamed, which only a readiness scan says has landed:
+        # nothing to run a step ahead of (`mstar.integrations.external`).
+        external = external_endpoints(model_config or {})
+        for worker_graph in my_worker_graphs if external else ():
+            for name, node in worker_graph.section.get_nodes().items():
+                if name in external:
+                    node.enable_async_scheduling = False
         layout = WorkerLayout.derive(
             model, my_worker_graphs, all_worker_graph_ids_to_nodes,
             sharding_config, parallel_groups, model_config,
@@ -332,6 +340,11 @@ class Worker:
             device_capability=self.device_capability,
             conductor_digests=declaration_digests,
         )
+        # a resource fed off the step thread (an external node's streams) wakes the loop when data lands for it
+        for resource in self.engine_manager.engine.resources.values():
+            bind_wake = getattr(resource, "bind_wake", None)
+            if bind_wake is not None:
+                bind_wake(self.wakeup_event.signal)
         self._graph_runtime.set_inline_streams(self.engine_manager.inline_streams.keys)
         self._never_publish_unshared(all_worker_graph_ids_to_instances)
 

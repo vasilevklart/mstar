@@ -896,6 +896,11 @@ class NodeSubmodule(torch.nn.Module, ABC):
     # setting, so a new eager shape never searches.
     capture_cudnn_benchmark: bool = False
 
+    # False on a node whose state lives outside this process, as an external engine's node does
+    # (``mstar.integrations.external``): the engine binds it none of the model's declared state, holds it to none
+    # of the model's rebuild policies, and resolves no checkpoint for a worker that runs only such nodes.
+    holds_model_state: bool = True
+
     # The keys of this node's resources whose step is its segments
     # (``Resource.steps_from_segments``: the LoRA pools, the sequence shard); set by `bind_node_resources`. The
     # engine adds a step of the segments under each to the node's step (``engine_step``),

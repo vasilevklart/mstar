@@ -18,6 +18,7 @@ from mstar.engine.state.analysis import declaration_digests, digest_mismatch
 from mstar.graph.base import GraphNode
 from mstar.graph.runtime.base import GraphRuntime, inline_column
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
+from mstar.integrations.external.config import external_endpoints
 from mstar.model.base import (
     Model,
     deployment_setup,
@@ -454,6 +455,14 @@ class EngineManager:
         walk_ladders, region_ladders = _split_token_ladders(ladders, model)
         setup = deployment_setup(model, model_config)
         specs = serving_resources(model, model_config, setup)
+        # nodes an endpoint serves (`mstar.integrations.external`): their submodule and stream resource replace the
+        # model's submodule and the state it declares for them
+        external: dict[str, NodeSubmodule] = {}
+        endpoints = external_endpoints(model_config)
+        if endpoints.keys() & node_names:
+            from mstar.integrations.external.serving import external_serving
+
+            external, specs = external_serving(model, endpoints, node_names, specs)
 
         # YAML autocast_dtype over the model's own, but never re-enabling
         # autocast for a model that pinned its numerics (see node_dtype)
@@ -468,6 +477,9 @@ class EngineManager:
         # Checked by the conductor's get_sharding_config before spawn.
         moe_parallel = node_moe_parallel_configs(model_config["node_groups"])
         for name in sorted(node_names):
+            if name in external:
+                submodules[name] = external[name]
+                continue
             # CFG parallelism is opt-in per node (``cfg_group``), and ``moe_parallel`` only for a
             # node group's ``ep_config``, so every other node keeps its existing get_submodule call
             extra = {}
@@ -495,7 +507,8 @@ class EngineManager:
             submodules, specs, model, node_names, side_stream_nodes(model_config["node_groups"]),
             parallel_groups, (device_capability or DeviceCapability.of(device)).is_accelerator,
         )
-        no_chunking = _unchunkable_nodes(submodules, model, parallel_groups)
+        # an external node's prompt goes to its endpoint whole
+        no_chunking = _unchunkable_nodes(submodules, model, parallel_groups) | frozenset(external)
 
         engine = Engine(
             graph_runtime=graph_runtime,

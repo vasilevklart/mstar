@@ -768,7 +768,9 @@ class Engine:
         declared_by: dict[str, frozenset[str]] = {}
         specs_by_key = resolve_spec_dependencies(specs)
         instance = {node: parallel_groups.get_joint_group_for_node(node).world_size for node in node_names}
-        checkpoint = model.checkpoint_path() if model is not None else None
+        # a worker whose every node keeps its state elsewhere (an external engine's) loads no weights
+        holds_state = not submodules or any(getattr(s, "holds_model_state", True) for s in submodules.values())
+        checkpoint = model.checkpoint_path() if model is not None and holds_state else None
         # a cache only another engine holds counts here at one rank: its own engine sizes it
         prefix_caches = opening_prefix_caches(specs, instance, checkpoint_named=checkpoint is not None)
 
@@ -914,7 +916,7 @@ class Engine:
                 region_ladders=(region_ladders or {}).get(node_name) or {},
             )
             submodule.bind_node_resources(resources)
-            handles = {} if model is None else node_handles(
+            handles = {} if model is None or not getattr(submodule, "holds_model_state", True) else node_handles(
                 model, node_name, resources, setup=self._state_setup, built=shared,
             )
             if handles:
@@ -935,7 +937,8 @@ class Engine:
         combined = model.combined_walk_of()
         for node, policy in model.rebuild_policies().items():
             mgmt = self._submodules.get(node)
-            if mgmt is None:
+            if mgmt is None or not getattr(mgmt.submodule, "holds_model_state", True):
+                # a node whose state lives elsewhere is never dropped here, so never rebuilt
                 continue
             refusing = sorted(key for key, resource in mgmt.resources.items() if not resource.supports_drop)
             if refusing:

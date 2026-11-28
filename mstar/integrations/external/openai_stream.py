@@ -69,6 +69,9 @@ class SamplingSettings:
     top_p: float | None = None
     seed: int | None = None
     stop: tuple[str, ...] = ()
+    # fields past OpenAI's that vLLM-style endpoints take (top_k, min_p, repetition_penalty, ...), sent as they are:
+    # an endpoint that doesn't take one refuses the request, which then fails with its message
+    extra: tuple[tuple[str, Any], ...] = ()
 
 
 def unsupported(settings: dict[str, Any]) -> str | None:
@@ -96,6 +99,7 @@ def request_body(
             body[key] = value
     if settings.stop:
         body["stop"] = list(settings.stop)
+    body.update(settings.extra)
     if endpoint.adapter == "openai_completions":
         if isinstance(prompt, str):
             body["prompt"] = prompt
