@@ -9,10 +9,9 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 import torch
-import triton
-import triton.language as tl
 
 from mstar.engine.resources.attn.workspace import Workspace
+from mstar.utils.triton_compat import tl, triton
 
 # Head dims the FlashInfer prefill kernels are instantiated for. An unsupported
 # one fails to BUILD (SM90: static_assert in hopper/prefill_sm90.cuh).

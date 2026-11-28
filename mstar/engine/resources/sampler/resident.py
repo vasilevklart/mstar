@@ -24,12 +24,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-import triton
-import triton.language as tl
 
 from mstar.engine.resources.resident import TRASH_SLOT
 from mstar.engine.resources.sampler.utils import SamplingConfig, ScalarField, scalar_values
 from mstar.utils.h2d import H2DMirror, PinnedStager
+from mstar.utils.triton_compat import tl, triton
 
 if TYPE_CHECKING:
     from mstar.engine.resources.resident import CapturedResidentStep, ResidentPlan, ResidentPlanner

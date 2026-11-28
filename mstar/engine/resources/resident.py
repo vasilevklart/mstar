@@ -31,13 +31,12 @@ from itertools import chain
 
 import numpy as np
 import torch
-import triton
-import triton.language as tl
 
 from mstar.engine.resources.base import Resource
 from mstar.engine.resources.step import BucketKey, SubmoduleStep
 from mstar.utils.h2d import PinnedStager
 from mstar.utils.profiler import PhaseLaps
+from mstar.utils.triton_compat import tl, triton
 
 logger = logging.getLogger(__name__)
 

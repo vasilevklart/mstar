@@ -24,12 +24,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
 import torch
-import triton
-import triton.language as tl
 
 from mstar.utils.device import DeviceCapability
 from mstar.utils.h2d import H2DMirror, PinnedStager, to_device_nonblocking
 from mstar.utils.knobs import sampler_slots
+from mstar.utils.triton_compat import tl, triton
 
 if TYPE_CHECKING:
     from mstar.engine.resources.sampler.config import LoopbackState

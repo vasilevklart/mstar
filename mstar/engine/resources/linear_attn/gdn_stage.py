@@ -12,11 +12,10 @@ from __future__ import annotations
 from typing import NamedTuple
 
 import torch
-import triton
-import triton.language as tl
 
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry
 from mstar.platforms import current_platform
+from mstar.utils.triton_compat import tl, triton
 
 _BLOCK_TOKENS = 16
 # `tl.load` over a head dim past this needs more registers than a warp keeps

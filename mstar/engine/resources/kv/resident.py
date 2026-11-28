@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import numpy as np
 import torch
-import triton
-import triton.language as tl
 
 from mstar.engine.resources.kv.plan import PagedIndptrs
 from mstar.engine.resources.resident import (
@@ -15,6 +13,7 @@ from mstar.engine.resources.resident import (
     advance_column,
     gather_column,
 )
+from mstar.utils.triton_compat import tl, triton
 
 _NO_INDICES = torch.empty(0, dtype=torch.int32)
 

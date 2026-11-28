@@ -7,10 +7,9 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import torch
-import triton
-import triton.language as tl
 
 from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
+from mstar.utils.triton_compat import tl, triton
 
 if TYPE_CHECKING:
     from mstar.engine.resources.context_parallel import ContextParallel

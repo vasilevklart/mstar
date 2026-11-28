@@ -21,11 +21,10 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 import torch
-import triton
-import triton.language as tl
 
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.platforms import current_platform
+from mstar.utils.triton_compat import tl, triton
 
 logger = logging.getLogger(__name__)
 
