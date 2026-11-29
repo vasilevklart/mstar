@@ -40,7 +40,7 @@ from mstar.engine.resources.sequence_shard import (
     conv_halo_plan,
 )
 from mstar.engine.resources.step import StepContext
-from mstar.platforms import current_platform
+from mstar.platforms import built_for_platform, current_platform
 from mstar.utils.h2d import to_device_nonblocking
 
 if TYPE_CHECKING:
@@ -65,7 +65,7 @@ def resolve_linear_attn_backend(
     """
     if backend is not LinearAttnBackend.AUTO:
         return backend
-    rocm = torch.version.hip is not None if device is None else device.type == "cuda" and current_platform.is_rocm()
+    rocm = built_for_platform().is_rocm() if device is None else device.type == "cuda" and current_platform.is_rocm()
     if rocm:
         return LinearAttnBackend.AITER
     return LinearAttnBackend.FLASHINFER
