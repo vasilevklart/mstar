@@ -340,8 +340,9 @@ class Worker:
             device_capability=self.device_capability,
             conductor_digests=declaration_digests,
         )
-        # a resource fed off the step thread (an external node's streams) wakes the loop when data lands for it
-        for resource in self.engine_manager.engine.resources.values():
+        # a resource fed off the step thread (an external node's streams) wakes the loop when data lands for it; only
+        # a worker that hosts an external node has one
+        for resource in self.engine_manager.engine.resources.values() if external.keys() & node_names else ():
             bind_wake = getattr(resource, "bind_wake", None)
             if bind_wake is not None:
                 bind_wake(self.wakeup_event.signal)
