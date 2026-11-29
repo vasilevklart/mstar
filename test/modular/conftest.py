@@ -6,10 +6,11 @@ Two stubs that exist purely so test imports survive on local macOS dev:
    (recompile_limit, specialize_int, etc.) that don't exist on older
    CUDA-less torch builds. We replace the config object with a sink.
 
-2. ``triton`` — mstar.engine.resources.sampler.utils does ``import triton`` at module
-   load. Triton is GPU-only and not installed on macOS. We inject a
-   minimal stub so the import succeeds; tests that exercise the kernels
-   themselves still need a real GPU.
+2. ``triton`` — the kernel modules that don't take it from ``mstar.utils.triton_compat``
+   (fused MoE, the FP8 and MLA kernels, Mamba2, ...) and a few tests do ``import triton``
+   at module load. Triton is GPU-only and not installed on macOS. We inject a
+   minimal stub so the import succeeds (triton_compat then hands out the stub too);
+   tests that exercise the kernels themselves still need a real GPU.
 
 And two autouse fixtures: one clears the cached platform around every test, and one
 keeps a test marked ``gpu_exclusive`` from sharing the GPU with any other test of the
