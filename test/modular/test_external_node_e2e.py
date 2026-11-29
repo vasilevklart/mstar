@@ -14,7 +14,8 @@ closed connection.
 
 Needs Linux (the worker's wake-up is an ``os.eventfd``), FastAPI, aiohttp, the ``mstar_rust`` extension, and
 Qwen3.5-0.8B's tokenizer in the Hugging Face cache: nothing is downloaded. Runs on the Python frontend, and also on
-mstar-server where one is found (``MSTAR_SERVER_BIN``). ``MSTAR_E2E_LOG_DIR`` keeps each server's log.
+mstar-server where one is found (``MSTAR_SERVER_BIN``). ``MSTAR_E2E_LOG_DIR`` keeps each server's log, and
+``MSTAR_E2E_ROUNDS`` sets how many rounds of 8 concurrent requests run (4).
 """
 from __future__ import annotations
 
@@ -314,20 +315,29 @@ def test_a_non_streamed_reply(served):
 
 
 def test_concurrent_requests_each_get_their_own_reply(served):
+    """Rounds of concurrent requests, so prompt rows and reply rows share steps: the endpoint gets each request's
+    prompt once, and each client gets its own request's reply."""
     server, endpoint, script = served
-    words = [f"w{i}" for i in range(6)]
-    replies: dict[str, str] = {}
 
-    def one(word):
+    def one(word, replies):
         status, events = server.stream(f"Echo. MARK-echo-{word} please", max_tokens=16)
         replies[word] = _content(events) if status == 200 else f"status {status}: {events}"
 
-    threads = [threading.Thread(target=one, args=(w,)) for w in words]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(120)
-    assert replies == {w: f"reply {w}" for w in words}
+    for round_ in range(int(os.environ.get("MSTAR_E2E_ROUNDS", "4"))):
+        words = [f"r{round_}w{i}" for i in range(8)]
+        replies: dict[str, str] = {}
+        threads = [threading.Thread(target=one, args=(w, replies)) for w in words]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(120)
+        sent = sorted(
+            prompt.split("MARK-echo-")[1].split()[0]
+            for prompt in (script.tokenizer.decode(body["prompt"]) for _, body, _ in endpoint.requests)
+            if f"MARK-echo-r{round_}w" in prompt
+        )
+        assert sent == sorted(words), f"round {round_}: the endpoint got prompts for {sent}"
+        assert replies == {w: f"reply {w}" for w in words}, f"round {round_}"
 
 
 def test_an_endpoint_error_mid_stream_reaches_the_client(served):
