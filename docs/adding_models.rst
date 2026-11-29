@@ -2270,7 +2270,9 @@ otherwise. A resource the node shares with other nodes is fine while they plan o
 sharer's host step marks the rows it moved, and an offload it causes frees the slot on
 every planner bound to the resource); it is refused if another sharer names resident
 walks too, or runs in lockstep. A GDN layer on a node whose steps can split refuses it (resident
-decode beside split prefills is untested); a sequence shard itself doesn't. Steps of other walks,
+decode beside split prefills is untested); a sequence shard itself doesn't. AITER's paged and
+cross attention (ROCm) take part without a table: each resident step stages their block table
+on the host from its KV plan. Steps of other walks,
 and eager steps, keep the host plan and leave the row
 stale, so the first resident step after them writes it. The sampler takes part on its
 own: its per-request scalars (temperature, top-k, top-p, seed, penalties) become cells

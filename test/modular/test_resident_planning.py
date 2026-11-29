@@ -1619,10 +1619,11 @@ def _decoder_host_step(res, rids, spans, context_spans, walk="prefill"):
     return SubmoduleStep(steps={"kv": kv, "ctx": cx, "rope": rope}, segments=list(segments)), ctx
 
 
-def _decoder_step(res, planner, rids, slot, bs, context_span=0):
+def _decoder_step(res, planner, rids, slot, bs, context_span=0, attend=None):
     """One captured decode step: ``kv`` appends a token a row, and ``ctx`` is read
     at span 0, or appended to as well at span 1. With a planner, the replay of a
-    resident capture; without one, the host plan of the same step."""
+    resident capture; without one, the host plan of the same step. ``attend(ctx)``
+    plans attention over the step's KV plans."""
     padded = tuple(rids) + tuple(-(i + 1) for i in range(bs - len(rids)))
     bucket = BucketKey(graph_walk=WALK, bs=bs, num_tokens=bs)
     lease = SlotLease(slot=slot, bucket=bucket)
@@ -1648,6 +1649,8 @@ def _decoder_step(res, planner, rids, slot, bs, context_span=0):
     ctx.plan_results["kv"] = res["kv"].plan(kv, ctx)
     ctx.plan_results["ctx"] = res["ctx"].plan(cx, ctx)
     res["rope"].plan(rope, ctx)
+    if attend is not None:
+        attend(ctx)
     if planner is not None:
         planner.flush(ctx.resident_plan)
         planner.gather(captured)
@@ -1970,6 +1973,64 @@ def test_cross_attention_over_its_own_context_pool_runs_on_the_planner():
     )
     FlashInferCrossManager.resident_gather(manager, step)
     assert step.host_planned and not step.reads_tables and not step.lengths_only
+
+
+def _aiter_attentions() -> dict:
+    """ROCm's AITER self-attention over ``kv`` and cross attention over the context in ``ctx``,
+    on the decoder pools' pages. Only their plans run here."""
+    from mstar.engine.resources.attn.aiter import AiterCrossManager, AiterPagedAttentionManager
+
+    def config(max_seq_len):
+        return PagedKVConfig(
+            num_layers=1, num_kv_heads=1, head_dim=64, max_seq_len=max_seq_len, max_num_pages=64, page_size=PAGE,
+        )
+
+    return {
+        "attn": AiterPagedAttentionManager("kv", CPU, torch.bfloat16, config(512)),
+        "cross": AiterCrossManager("ctx", "kv", "main", CPU, torch.bfloat16, config(64)),
+    }
+
+
+def test_aiter_attention_runs_resident_steps_on_their_host_plan(monkeypatch):
+    """AITER's attention reads no table, so a resident node (Qwen3.5's, Whisper's decoder on ROCm)
+    plans it from each step's KV plan (``host_planned``): every step stages the kernel rows the
+    host plan of that step does, for the self-attention and the cross attention over the context,
+    whose queries pack off the resident rows."""
+    from mstar.engine.resources.attn import aiter as aiter_mod
+    from mstar.engine.resources.attn.config import AttentionStep
+
+    monkeypatch.setattr(aiter_mod, "aiter_paged_unavailable_reason", lambda: None)
+    live, ref = _decoder() | _aiter_attentions(), _decoder() | _aiter_attentions()
+    planner, why = build_planner("n", (WALK,), live, {}, CPU, max_bs=4)
+    assert planner is not None, why
+    prompts = {1: (3, 9), 2: (6, 13), 3: (8, 1)}
+    for res in (live, ref):
+        for rid, (prompt, context) in prompts.items():
+            res["kv"].ingest_request(rid, KVReqConfig())
+            res["ctx"].ingest_request(rid, KVReqConfig())
+            res["rope"].ingest_request(rid, None)
+            _decoder_host_step(res, [rid], [prompt], [context])
+
+    def attend(res):
+        def plan(ctx):
+            res["attn"].plan(AttentionStep(), ctx)
+            res["cross"].plan(AttentionStep(causal=False), ctx)
+        return plan
+
+    for t in range(10):
+        a = _decoder_step(live, planner, [1, 2, 3], slot=t % 2, bs=4, attend=attend(live))
+        _decoder_step(ref, None, [1, 2, 3], slot=t % 2, bs=4, attend=attend(ref))
+        assert a.captured.host_planned and a.captured.bucket not in planner.host_plan_free
+        for key in ("attn", "cross"):
+            got, want = live[key]._current_plans["main"], ref[key]._current_plans["main"]
+            assert got.cu_seqlens_q.tolist() == want.cu_seqlens_q.tolist() == [0, 1, 2, 3, 4]
+            lens = want.seqused_k.tolist()
+            assert got.seqused_k.tolist() == lens
+            for row, n in enumerate(lens):
+                assert got.block_table[row, : -(-n // PAGE)].tolist() == want.block_table[row, : -(-n // PAGE)].tolist()
+        # a row's own stream grows a token a step, its context doesn't
+        assert live["attn"]._current_plans["main"].seqused_k.tolist()[:3] == [4 + t, 7 + t, 9 + t]
+        assert live["cross"]._current_plans["main"].seqused_k.tolist()[:3] == [9, 13, 1]
 
 
 # ---- refusals ----

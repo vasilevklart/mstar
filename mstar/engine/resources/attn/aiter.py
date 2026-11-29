@@ -23,19 +23,22 @@ import functools
 import importlib
 import inspect
 import logging
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
 
 from mstar.engine.resources.attn.base import AttentionManager, EagerSlotKey, flashinfer_kwargs
 from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
-from mstar.engine.resources.attn.cross import CrossAttentionManager
+from mstar.engine.resources.attn.cross import CrossAttentionManager, FlashInferCrossManager
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutputs, PagedIndptrs
 from mstar.engine.resources.step import SlotLease, StepContext
 from mstar.utils.h2d import PinnedStager
+
+if TYPE_CHECKING:
+    from mstar.engine.resources.resident import CapturedResidentStep
 
 logger = logging.getLogger(__name__)
 
@@ -312,7 +315,7 @@ def single_query_rows(qo_indptr: np.ndarray) -> bool:
 
 
 class _UnifiedPlans:
-    """Staging and the kernel call, shared by both AITER managers."""
+    """Staging, the kernel call and the resident hook, shared by both AITER managers."""
 
     _device: torch.device
     _dtype: torch.dtype
@@ -358,6 +361,13 @@ class _UnifiedPlans:
             plan.max_seqlen_q, plan.max_seqlen_k, self._scale,
         )
         return out if out.dtype == q.dtype else out.to(q.dtype)
+
+    def resident_gather(self, step: "CapturedResidentStep") -> None:
+        # The kernel reads the block table `plan` stages from the step's KV plan, not the
+        # planner's tables, so the KV pools keep building that plan on the host each resident
+        # step, as for FlashInfer where its wrapper can't gather. The K/V writes, positions,
+        # recurrent slots and sampler cells still come off the tables.
+        step.host_planned = True
 
 
 # marks a plan label that the non-causal fallback runs this step
@@ -417,6 +427,10 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
     def force_double_buffer(self):
         # plan copies into device buffers that a replay reads
         return True
+
+    def resident_refusal(self) -> str | None:
+        # nothing to keep per request; a resident step runs on its host plan (`resident_gather`)
+        return None
 
     def _noncausal_fallback(self) -> AttentionManager:
         if self._fallback is None:
@@ -609,6 +623,8 @@ class AiterCrossManager(_UnifiedPlans, CrossAttentionManager):
         self._current_plans: dict[str, _Staged] = {}
         self._preplan_plans: dict[str, _Staged] = {}
         self._preplanned = False
+        # a resident step's query indptr, by row count (`CrossAttentionManager._query_packings`)
+        self._resident_qo_indptr: dict[int, torch.Tensor] = {}
 
     @property
     def supports_preplan(self):
@@ -617,6 +633,9 @@ class AiterCrossManager(_UnifiedPlans, CrossAttentionManager):
     @property
     def force_double_buffer(self):
         return True
+
+    # FlashInfer's rule: a context in the query's own pool would be a second stream on a row
+    resident_refusal = FlashInferCrossManager.resident_refusal
 
     def plan(self, step: AttentionStep, ctx: StepContext):
         refuse_context_only(step, type(self).__name__)

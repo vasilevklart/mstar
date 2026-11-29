@@ -705,9 +705,13 @@ def test_rocm_paged_and_cross_managers_declare_what_flashinfers_do(rocm, kind):
         # the node's sequence shard is a dependency, as for FlashInfer's (`AttentionManager.depends_on`)
         aiter._shard_key = flashinfer._shard_key = "seq"
         assert aiter.depends_on() == flashinfer.depends_on() == {"kv", "seq"}
-    # it keeps no resident table, so a resident node runs its steps without one, and the
-    # base class's resident query packing (FlashInfer's `_resident_qo_indptr`) is never reached
-    assert aiter.resident_refusal() is not None
+    # a resident node (Qwen3.5's, Whisper's decoder) keeps its resident planning, as on FlashInfer:
+    # `test_resident_planning.py` runs the steps. Cross attention refuses a context in its own
+    # query pool, as FlashInfer's does.
+    assert aiter.resident_refusal() is None and flashinfer.resident_refusal() is None
+    if kind == "cross":
+        aiter._query_kv_cache_name = aiter._kv_cache_name
+        assert "second stream" in aiter.resident_refusal()
 
 
 def test_yaml_names_the_aiter_backends():
