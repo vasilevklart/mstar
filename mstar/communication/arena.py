@@ -403,8 +403,10 @@ class ArenaShmCommunicationManager(SharedMemoryCommunicationManager):
         )
         from mstar_rust import SegmentedShmArena, ShmArena
 
-        # A CPU consumer's reads (the API server's outputs) copy on these.
+        # A CPU consumer's reads (the API server's outputs, a CPU worker's inputs) copy on these. By the device's type:
+        # a worker passes a torch.device, which never equals the string "cpu".
         self._host_copier = HostCopier(copy_workers)
+        self._reads_to_host = torch.device(device).type == "cpu"
 
         self._ShmArena = ShmArena
         supported = _arena_supported(device)
@@ -1179,7 +1181,7 @@ class ArenaShmCommunicationManager(SharedMemoryCommunicationManager):
     # copy per item.
     def _read_many_from_arena(self, infos: list[TensorPointerInfo]) -> list[torch.Tensor]:
         out: list[torch.Tensor | None] = [None] * len(infos)
-        if self.device != "cpu":
+        if not self._reads_to_host:
             groups: dict[tuple, list[int]] = {}
             for k, info in enumerate(infos):
                 if 0 < info.nbytes <= self._gather_item_bytes:
@@ -1203,10 +1205,10 @@ class ArenaShmCommunicationManager(SharedMemoryCommunicationManager):
         if info.nbytes == 0:
             t = torch.empty(
                 info.dims, dtype=info.dtype)
-            return t.to(self.device) if self.device != "cpu" else t
+            return t if self._reads_to_host else t.to(self.device)
         view = self._peer_view(info.shm_segment)
         start = info.shm_offset + info.offset  # offset = TP-shard read offset
-        if self.device == "cpu":
+        if self._reads_to_host:
             # A CPU consumer owns a copy past reclaim. clone() would split it
             # over torch's intra-op pool, sized for small ops; the copier keeps
             # an image one memcpy and slices a video over threads of its own.
