@@ -15,10 +15,15 @@ from mstar.engine.resources.linear_attn.wrappers import (
     GDNPrefillWrapper,
 )
 from mstar.engine.resources.recurrent import DeltaNetGeometry
+from mstar.platforms import current_platform
 from mstar.utils.causal_conv1d import PAD_SLOT_ID
 
 _CUDA = torch.device("cuda")
 _needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+# FlashInfer's chunked GDN prefill: amd-flashinfer doesn't ship it
+_needs_nvidia = pytest.mark.skipif(
+    not torch.cuda.is_available() or current_platform.is_rocm(), reason="FlashInfer's GDN kernels need an NVIDIA GPU",
+)
 
 
 def _geometry(head_k_dim=128, head_v_dim=128):
@@ -233,7 +238,7 @@ def test_stage_skips_the_norm_when_asked():
     assert torch.equal(got.q, q)
 
 
-@_needs_gpu
+@_needs_nvidia
 def test_chunked_kernel_agrees_through_either_path():
     """The same step through both wrappers, captured bucket width and all."""
     torch.manual_seed(0)

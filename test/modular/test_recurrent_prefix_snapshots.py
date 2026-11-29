@@ -24,7 +24,12 @@ from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig, opening_prefix_caches
 from mstar.engine.resources.kv.keys import chain
 from mstar.engine.resources.kv.manager import KVManager
-from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnSpec, LinearAttnVariant
+from mstar.engine.resources.linear_attn.config import (
+    LinearAttnBackend,
+    LinearAttnConfig,
+    LinearAttnSpec,
+    LinearAttnVariant,
+)
 from mstar.engine.resources.linear_attn.gdn import GDNManager
 from mstar.engine.resources.linear_attn.gdn_kernels import FlashInferGDNKernels
 from mstar.engine.resources.recurrent.config import (
@@ -339,8 +344,11 @@ def _specs(prefix_slots: int) -> dict[str, NodeResourceSpec]:
             page_size=PAGE, prefix_cache_salt="a salt", prefix_cache_tp=True,
         )),
         "state": RecurrentStateSpec(resource_key="state", nodes={"LLM"}, config=state),
+        # FlashInfer's kernels keep the state checkpoints these cases open caches over.
+        # Under AUTO an AMD GPU picks AITER's, which refuse them, so the node stays shut
+        # (test_the_engine_keeps_a_node_shut_over_a_resource_that_refuses_to_restore).
         "gdn": LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
-            recurrent_state="state", variant=LinearAttnVariant.GDN,
+            recurrent_state="state", variant=LinearAttnVariant.GDN, backend=LinearAttnBackend.FLASHINFER,
         )),
     }
 
@@ -394,8 +402,9 @@ def _pool_specs(
             num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
             max_slots=4, prefix_slots=prefix_slots, kv_cache=kv_cache,
         )),
+        # pinned as in _specs: AUTO on an AMD GPU refuses the checkpoints
         LinearAttnSpec(resource_key=f"gdn{suffix}", nodes=nodes, config=LinearAttnConfig(
-            recurrent_state=f"state{suffix}", variant=LinearAttnVariant.GDN,
+            recurrent_state=f"state{suffix}", variant=LinearAttnVariant.GDN, backend=LinearAttnBackend.FLASHINFER,
         )),
     ]
 
