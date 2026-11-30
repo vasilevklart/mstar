@@ -114,6 +114,7 @@ On ROCm, MIOpen, AITER and FlyDSL keep caches of their own, and a cold MIOpen da
 | `Mooncake TransferEngine is required for RDMA/TCP protocol` or `... initialize failed` | `mstar-serve` defaults to RDMA, which needs Mooncake and an RDMA NIC. | `--tensor-comm-protocol SHM` on one host, or `mstar serve <model> --config <path>`. |
 | `ModuleNotFoundError: No module named '...'` | The model's extra is missing. | Install the extra from [Supported models](/models): `uv pip install --torch-backend=auto -e ".[<extra>]"`. |
 | `Detected worker device type: cpu` | No GPU visible. | Check `nvidia-smi` and `CUDA_VISIBLE_DEVICES`. |
+| `CUDA driver error: 301` while a worker sizes a capture, on ROCm | Too many open files: Inductor's autotune needs more than a soft limit of 1,024. | `ulimit -n 65536` before `mstar serve` ([Check the ROCm install](/installation#rocm-verify)). |
 | `Worker worker_1 (pid N) exited with ...` | Setup failed: fewer GPUs than the config's ranks (`--gpus 0` for a 2-GPU config), or out of memory. | Read the error above it; match `--gpus` to the config. |
 | `mstar-server: could not listen on http://0.0.0.0:8000`, exit code 3 | Port taken; found only after loading. | Another `--port`. |
 | `another mstar deployment already holds ...` | Two servers on one IPC socket prefix. | Another `--port` or `--socket-path-prefix`. |

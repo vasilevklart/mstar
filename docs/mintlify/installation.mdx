@@ -149,7 +149,7 @@ AMD preview, for AMD Instinct MI300X and MI325X (`gfx942`) only. [AMD](/hardware
 
 | Component | Version |
 |---|---|
-| ROCm | 7.2 on the host, with the amdgpu driver from that release. torch brings its own HIP runtime, RCCL, hipBLASLt and MIOpen. The host's ROCm provides `hipcc`, which AITER, AMD's FlashInfer and the MoE align op use to build kernels at run time. |
+| ROCm | 7.2.x on the host (7.2.0 and 7.2.4 were used), with the amdgpu driver from that release. torch brings its own HIP runtime, RCCL, hipBLASLt and MIOpen. The host's ROCm provides `hipcc`, which AITER, AMD's FlashInfer and the MoE align op use to build kernels at run time. |
 | PyTorch | `torch 2.12.1+rocm7.2`, `torchvision 0.27.1+rocm7.2`, `torchaudio 2.11.0+rocm7.2` and torch's Triton, `triton-rocm 3.7.1` |
 | AITER | `amd-aiter 0.1.25`, the release wheel for ROCm 7.2, with `flydsl 0.3.4.1` |
 | FlashInfer | `amd-flashinfer 0.6.18+amd.2`, AMD's ROCm fork. It installs as `flashinfer`. |
@@ -160,7 +160,8 @@ AMD preview, for AMD Instinct MI300X and MI325X (`gfx942`) only. [AMD](/hardware
 Put the host's ROCm on `PATH`, so the run-time kernel builds find `hipcc`, then install torch from PyTorch's ROCm index. Do not pass `--torch-backend=auto` or export `UV_TORCH_BACKEND` for these installs.
 
 ```bash
-export ROCM_PATH=/opt/rocm-7.2.0 ROCM_HOME=/opt/rocm-7.2.0 PATH=/opt/rocm-7.2.0/bin:$PATH
+ROCM=/opt/rocm-7.2.0   # your ROCm 7.2.x
+export ROCM_PATH=$ROCM ROCM_HOME=$ROCM PATH=$ROCM/bin:$PATH
 
 git clone https://github.com/mstar-project/mstar.git
 cd mstar
@@ -169,6 +170,8 @@ source .venv/bin/activate
 uv pip install torch==2.12.1 torchvision==0.27.1 torchaudio==2.11.0 \
     --index-url https://download.pytorch.org/whl/rocm7.2
 ```
+
+On a host with another ROCm (DigitalOcean's MI325X image ships ROCm 7.14), run every step inside AMD's `rocm/dev-ubuntu-24.04:7.2.4-complete` container and set `ROCM=/opt/rocm-7.2.4`. Pass the GPUs through with AMD's usual flags, `docker run --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host`.
 
 ### Step 2: M\* without the CUDA-only packages {#rocm-mstar}
 
@@ -215,7 +218,7 @@ Install AITER's release wheel, not a source or editable build. The wheel ships A
 ```bash
 uv pip install -c rocm-constraints.txt pybind11 ninja pandas einops psutil packaging "flydsl==0.3.4.1"
 WHEEL=amd_aiter-0.1.25+rocm7.2.manylinux.2.28-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
-curl -sSLO "https://github.com/ROCm/aiter/releases/download/v0.1.25/${WHEEL/+/%2B}"
+curl -sSL -o "$WHEEL" "https://github.com/ROCm/aiter/releases/download/v0.1.25/${WHEEL/+/%2B}"
 sha256sum "$WHEEL"   # 544469800fdfd81a31493f7f635472d9c05ca4b14c69202fa91394076eea1333
 python -m pip install --no-deps "$WHEEL"
 ```
@@ -293,8 +296,11 @@ On a node with an MI300X or MI325X:
 python -c "from mstar.platforms import current_platform; print(current_platform, current_platform.arch())"
 # RocmPlatform() gfx942
 python -c "import aiter, flashinfer.rocm; print('aiter and amd-flashinfer import')"
+ulimit -n 65536
 mstar serve qwen3_5_0.8b --gpus 0
 ```
+
+Raise the open-file limit in every shell that serves. At a soft limit of 1,024, the default on many hosts, Inductor's autotune runs out of file descriptors while the worker sizes its captures, and the start fails with `CUDA driver error: 301`.
 
 Then check [`/health`](/quickstart#check-health) from another shell. The first start compiles Inductor, Triton, FlyDSL and FlashInfer kernels with empty caches and takes several times longer than a warm one. In a checkout, `pytest test/rocm -q` checks the ROCm kernels against torch references; it skips without an AMD GPU.
 
