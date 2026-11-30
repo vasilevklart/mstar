@@ -195,6 +195,20 @@ def launch_both(tokens, max_rank, dtype, cfg):
     return launched
 
 
+def test_the_shared_memory_limit_is_the_one_triton_launches_against():
+    """The configs are sized by Triton's own limit: on NVIDIA torch's opt-in one, on AMD the
+    per-block LDS (ROCm torch's device properties have no opt-in limit)."""
+    import triton
+
+    from mstar.platforms import current_platform
+
+    index = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(index)
+    want = props.shared_memory_per_block if current_platform.is_rocm() else props.shared_memory_per_block_optin
+    assert tb._smem_limit(index) == want
+    assert want == triton.runtime.driver.active.utils.get_device_properties(index)["max_shared_mem"]
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
 @pytest.mark.parametrize("gpu", SMEM_LIMITS)
 def test_launch_config_fits_shared_memory(gpu, dtype, monkeypatch):
