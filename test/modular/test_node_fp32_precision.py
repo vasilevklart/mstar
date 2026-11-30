@@ -454,6 +454,37 @@ def test_capture_cudnn_benchmark_covers_sizing_only(monkeypatch):
     assert seen[-1] == ("forward", False)
 
 
+def test_capture_cudnn_benchmark_searches_nothing_on_rocm(monkeypatch):
+    """On ROCm torch hands ``cudnn.benchmark`` to MIOpen's find as its exhaustive
+    search, which tunes each solver per conv shape, so a node's sizing there keeps
+    the process setting; MIOpen's find still times its solvers."""
+    seen: list[tuple[str, bool]] = []
+
+    class _Tuned(_Recorder):
+        capture_cudnn_benchmark = True
+
+    class _Sizer:
+        def __init__(self, label):
+            self.label = label
+
+        def size_captures(self):
+            seen.append((self.label, torch.backends.cudnn.benchmark))
+            return {}
+
+        def size_lent_captures(self, wanted):
+            return {}
+
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    monkeypatch.setattr(engine_module, "current_platform", SimpleNamespace(is_rocm=lambda: True))
+    engine = _engine({"tuned": _Tuned()})
+    monkeypatch.setattr(engine, "_device", torch.device("cuda"))
+    monkeypatch.setattr(engine, "_gpu_memory_fraction", None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1 << 30, 1 << 31))
+    engine._plan_captures({"tuned": _Sizer("tuned")}, {"tuned": {"blocks": _Sizer("tuned/region")}})
+    assert seen == [("tuned", False), ("tuned/region", False)]
+
+
 @pytest.mark.parametrize("fails", [False, True])
 def test_a_capped_deployment_holds_the_cudnn_search_to_its_share(monkeypatch, fails):
     """The search tries workspaces as large as the device has free: with
