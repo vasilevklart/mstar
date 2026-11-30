@@ -176,6 +176,8 @@ python -c "import flashinfer.rocm"   # only the fork has this module
 
 Its kernels compile with `hipcc` on first use, into `~/.cache/flashinfer` (`FLASHINFER_WORKSPACE_BASE` moves it). The fork supports `gfx942` and `gfx950` GPUs only.
 
+Convolutions run on MIOpen, which times the kernels for each new convolution size and keeps its picks in a user database (`MIOPEN_USER_DB_PATH`, else `~/.config/miopen`, or the temp directory when that is on a network filesystem) and the compiled kernels in `~/.cache/miopen` (`MIOPEN_CUSTOM_CACHE_DIR`). Before a node that sets `capture_cudnn_benchmark` (Kokoro, Fish S2 Pro) sizes its captures, M\* adds the picks it ships for the GPU and torch's MIOpen build (`mstar/kernels/tables/miopen`: Kokoro's, for MI300X and MI325X with torch 2.12.1's ROCm 7.2 wheel) to that database, only for the sizes it lacks. Keep both directories across restarts and containers, setting `MIOPEN_USER_DB_PATH` if your home is on a network filesystem.
+
 ## omnivoice (OmniVoice) {#omnivoice-omnivoice}
 
 `omnivoice` is only needed for **OmniVoice**, and it is **not** pulled in by `.[omnivoice]` or `.[all]` — you install it as a separate step:
