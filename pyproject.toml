@@ -60,7 +60,7 @@ Issues = "https://github.com/mstar-project/mstar/issues"
 
 [project.scripts]
 mstar = "mstar.cli.main:main"
-mstar-serve = "mstar.api_server.entrypoint:main"
+mstar-serve = "mstar.cli.main:mstar_serve"
 
 [project.optional-dependencies]
 # OmniVoice reuses the reference package for weight loading, the rule-based

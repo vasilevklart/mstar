@@ -14,6 +14,8 @@ def launched(monkeypatch):
     fake = types.ModuleType("mstar.api_server.entrypoint")
     fake.main = calls.append
     monkeypatch.setitem(sys.modules, "mstar.api_server.entrypoint", fake)
+    # the wiring, whatever this install can serve (test_serve_check covers that)
+    monkeypatch.setattr(cli, "why_it_cannot_serve", lambda: None)
     return calls
 
 

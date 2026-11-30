@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 import mstar
+from mstar.utils.serve_check import why_it_cannot_serve
 from mstar.utils.socket_prefix import per_port_socket_prefix
 
 # Model name -> default config (relative to the repo's configs/).
@@ -256,7 +257,14 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
     return "\n".join(lines)
 
 
+def _refuse_an_install_that_cannot_serve() -> None:
+    problem = why_it_cannot_serve()
+    if problem is not None:
+        sys.exit(f"mstar: {problem}")
+
+
 def _serve(args: argparse.Namespace) -> None:
+    _refuse_an_install_that_cannot_serve()
     config = _resolve_config(args.model, args.config)
     if args.gpus is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
@@ -386,6 +394,20 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     args.func(args)
+
+
+# What argparse reads as help: -h, --help and its unambiguous prefixes (--h is also --host's)
+_HELP = frozenset({"-h", "--he", "--hel", "--help"})
+
+
+def mstar_serve(argv: list[str] | None = None) -> None:
+    """The ``mstar-serve`` command: the server's entry point, once this install can serve. Its help needs no
+    extension, so it runs either way."""
+    if not _HELP & set(sys.argv[1:] if argv is None else argv):
+        _refuse_an_install_that_cannot_serve()
+    from mstar.api_server.entrypoint import main as serve_main
+
+    serve_main(argv)
 
 
 if __name__ == "__main__":
