@@ -56,9 +56,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       # Version-specific rather than abi3, matching the extension that
-      # `maturin develop` builds and the tests exercise. PR and manual runs
-      # build one CPython per architecture; the check expects one wheel each.
-      CIBW_BUILD: ${{ github.event_name == 'release' && 'cp312-manylinux_* cp313-manylinux_* cp314-manylinux_*' || 'cp312-manylinux_*' }}
+      # `maturin develop` builds and the tests exercise. A release and a manual
+      # run build every CPython the classifiers list, so the release preflight
+      # (PACKAGING.md) builds the exact commit before it is tagged; PR runs build
+      # one CPython per architecture. The check expects one wheel each.
+      CIBW_BUILD: ${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch') && 'cp312-manylinux_* cp313-manylinux_* cp314-manylinux_*' || 'cp312-manylinux_*' }}
     steps:
       - uses: actions/checkout@v4
         with:

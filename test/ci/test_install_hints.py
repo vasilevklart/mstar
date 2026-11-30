@@ -11,6 +11,8 @@ import tomllib
 import unittest
 from pathlib import Path
 
+from packaging.utils import canonicalize_name
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -20,16 +22,31 @@ def published() -> dict[str, set[str]]:
     extras = {}
     for path in projects:
         project = tomllib.loads(path.read_text())["project"]
-        extras[project["name"]] = set(project.get("optional-dependencies", {}))
+        extras[project["name"]] = {canonicalize_name(extra) for extra in project.get("optional-dependencies", {})}
     return extras
 
 
 class InstallHintTests(unittest.TestCase):
+    def setUp(self):
+        self.extras = published()
+        names = "|".join(sorted(map(re.escape, self.extras), key=len, reverse=True))
+        extra = r"[\w.-]+"
+        self.hint = re.compile(rf"(?<![\w.-])({names}|mstar)\[\s*({extra}(?:\s*,\s*{extra})*)\s*\]")
+
+    def invalid_hints(self, line):
+        for name, asked in self.hint.findall(line):
+            declared = self.extras.get(name, set())
+            if any(canonicalize_name(extra.strip()) not in declared for extra in asked.split(",")):
+                yield f"{name}[{asked}]"
+
+    def test_quoted_comma_and_space_extras(self):
+        for dist in self.extras:
+            with self.subTest(dist=dist):
+                self.assertEqual(list(self.invalid_hints(f'pip install "{dist}[bagel, Qwen3-TTS]"')), [])
+                unknown = f"{dist}[bagel, not-an-extra]"
+                self.assertEqual(list(self.invalid_hints(f'pip install "{unknown}"')), [unknown])
+
     def test_hints_name_a_published_distribution_and_its_extras(self):
-        extras = published()
-        names = "|".join(sorted(map(re.escape, extras), key=len, reverse=True))
-        # `name[extra,...]` for a published name or the bare import name
-        hint = re.compile(rf"(?<![\w.-])({names}|mstar)\[([a-z0-9_]+(?:,[a-z0-9_]+)*)\]")
         tracked = subprocess.run(
             ["git", "ls-files"], cwd=REPO_ROOT, capture_output=True, text=True, check=True,
         ).stdout.splitlines()
@@ -40,10 +57,9 @@ class InstallHintTests(unittest.TestCase):
             except (UnicodeDecodeError, OSError):  # binary, or removed in the working tree
                 continue
             wrong += [
-                f"{rel}:{number}: {name}[{asked}]"
+                f"{rel}:{number}: {hint}"
                 for number, line in enumerate(lines, 1)
-                for name, asked in hint.findall(line)
-                if not set(asked.split(",")) <= extras.get(name, set())
+                for hint in self.invalid_hints(line)
             ]
         self.assertEqual(wrong, [], "say mstar-ai[<extra>], with an extra pyproject.toml defines")
 

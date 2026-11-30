@@ -92,13 +92,82 @@ release:
 
 1. Bump the version in all three pyproject files, and the aliases' `mstar-ai==` pin with it
    (test/ci/test_alias_packages.py checks both), and land it on `main`.
-2. Publish a GitHub Release with a matching tag (e.g. `v0.3.0`). The workflow
-   refuses a tag that does not match the version.
-3. The `Publish to PyPI` workflow builds the engine and the alias packages
+2. From a clean checkout of that commit, record `candidate_sha=$(git rev-parse HEAD)`
+   and run the preflight below. Every step must pass.
+3. Publish the reviewed notes with `gh release create "v${V}" --target "$candidate_sha"
+   --notes-file "$notes_file"`, where `notes_file` is the release notes file.
+   This tags the tested commit even if `main` has advanced.
+4. The `Publish to PyPI` workflow builds the engine and the alias packages
    and uploads them over Trusted Publishing (OIDC, no token stored in the
    repo), in one `pypi` job that one reviewer of the `pypi` environment
    approves: the Linux Rust wheels above first, then the sdist and the pure
    wheel, then the aliases.
+
+### Preflight
+
+Run these checks on `candidate_sha` with `V` set to the new version and `P`
+to the previous one.
+
+1. **The tag is new.** `git ls-remote --exit-code origin "refs/tags/v${V}"`
+   exits 2 (no such ref). A tag is never moved or reused, even after a failed
+   release run.
+2. **Run `python3 -m unittest discover -s test/ci`.** The source checks compare
+   documented config paths, default model names and extras with the checkout,
+   and the release and manual wheel selectors with the Python classifiers.
+3. **The candidate packages build, from that commit.** `gh workflow run
+   release.yml --ref <branch>`, with the branch at the commit to tag, builds
+   and tests every CPython on x86_64 and aarch64 and publishes nothing. Check
+   that the successful run's `headSha` (`gh run view <run> --json headSha --jq .headSha`)
+   equals `$candidate_sha`, then download each wheel artifact into an empty `dist/` with its
+   own `gh run download <run> -n <artifact> -D dist` (several `-n` in one call
+   put each in a subfolder). Build the sdist, the pure wheel and the aliases
+   into the same `dist/` as in *Local build* below.
+4. **Check installs and upgrades on a CPU-only Linux box.** Set `dist` to the
+   absolute path of the candidate `dist/` and work outside the checkout.
+   - In a fresh venv on each listed Python, install `"mstar-ai==$V"` with
+     `--find-links "$dist"`. Check for a manylinux `Tag:` in its `WHEEL` file.
+   - Set `alias=mstar-project`, then repeat with `alias=mstar-serve` in a
+     separate fresh venv. Install both packages at `P` from PyPI only. This
+     first install ignores configured indexes and find-links directories.
+
+     ```sh
+     PIP_CONFIG_FILE=/dev/null python -m pip --isolated install --index-url https://pypi.org/simple \
+       "$alias==$P" "mstar-ai==$P"
+     check_pair() {
+       python - "$alias" "$1" <<'PY'
+     import sys
+     from importlib.metadata import version
+
+     alias, expected = sys.argv[1:]
+     actual = (version(alias), version("mstar-ai"))
+     assert actual == (expected, expected), (alias, actual, expected)
+     PY
+     }
+     check_pair "$P"
+     ```
+
+     After that assertion passes, run the notes' alias upgrade command with
+     only `--find-links "$dist"` added. Run `check_pair "$V"` and `python -m pip check`.
+   - Separately install `"mstar-ai[all]==$P"` from PyPI in a fresh venv and
+     verify `version("mstar-ai") == P`. Run the notes' upgrade command with
+     `--find-links "$dist"`, assert `version("mstar-ai") == V` and run `python -m pip check`.
+   - Check that every documented `--config configs/<name>.yaml` resolves from
+     an empty directory (a server needs a GPU to go further).
+5. **Run the README examples on a GPU with cold caches.** Install `V` from
+   `dist/` in a fresh venv using the README's extras, plus `openai` for its
+   OpenAI-client example. Copy the SDK examples into a temporary directory
+   outside the checkout and run them there; save the image the `generate_image`
+   example returns as `cat.png`, which the next example reads. Check the
+   installed version and that `mstar.__file__` points into the venv. Wait for
+   `mstar serve bagel`'s `/health` to return 200, and run each example against
+   the model it names, including Orpheus for speech.
+6. **The notes cover every breaking change since `P`:** every PR labeled
+   `breaking`, and every `MSTAR_*` variable that `P` read and `V` doesn't, are
+   in the notes or `docs/upgrading.rst`. The notes' install line installs a
+   runtime (`[all]` or a model's extra), not bare `mstar-ai`.
+7. **Known blockers are resolved, not noted.** A derisk or review that says a
+   step will fail goes to the release owner before the tag, and the release
+   waits for it.
 
 One-time PyPI setup: each project needs a pending Trusted Publisher (owner
 `mstar-project`, repo `mstar`, workflow `release.yml`, environment `pypi`).
@@ -126,7 +195,7 @@ engine, so they need no separate upload.
 
 `python -m build` makes only the pure-Python wheel. The Linux Rust wheels need
 cibuildwheel (Docker) with the workflow's `CIBW_*` settings. The workflow
-builds and checks them without publishing, for CPython 3.12 only, on any pull
-request that touches `rust/`, the build files or the workflow, and from the
-Actions tab on any branch (`Run workflow`); only a published Release builds
-all three versions and runs the publishing job.
+builds and checks them without publishing: for CPython 3.12 on any pull
+request that touches `rust/`, the build files or the workflow, and for every
+listed CPython from the Actions tab on any branch (`Run workflow`). Only a
+published Release runs the publishing job.
