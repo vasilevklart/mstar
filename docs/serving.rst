@@ -1018,6 +1018,10 @@ To keep it, persist these (all under ``~/.cache`` by default):
 ``$XDG_CACHE_HOME`` defaults to ``~/.cache``. M* sets both variables unless you export them,
 and ``TRITON_CACHE_DIR`` follows an exported ``TORCHINDUCTOR_CACHE_DIR``.
 
+On ROCm, MIOpen, AITER and FlyDSL keep caches of their own, and a cold MIOpen database
+makes the first convolution of each size search for a kernel.
+:ref:`installation:Caches on ROCm` lists them and how to keep them.
+
 In a container, mount these from a volume rather than only ``~/.cache/huggingface``.
 Inductor keys compiled graphs and ``-O1``'s picks on the torch build. On CUDA and ROCm,
 compiled graphs (and ``-O2``'s GEMM timings) also key on the Triton build, the device (its

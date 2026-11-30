@@ -272,6 +272,7 @@ Notes
   the expert shape, and default tiles otherwise. The server logs the sweep command
   for each shape it serves untuned; see "Tuned kernel configs" in :doc:`adding_models`.
 - To add a new family, see :doc:`adding_models`.
+- For AMD GPUs, see `Running on AMD GPUs`_.
 - Unset sampling knobs take the checkpoint's ``generation_config.json``, then the
   model's config. BAGEL and Orpheus are the exception: their files are the
   backbone's chat presets (Qwen2.5-7B-Instruct, Llama-3.2-3B), so only
@@ -2669,3 +2670,55 @@ own scaling follows PEFT: an ``alpha`` key in the weights, else the ``lora_alpha
 fused result — M* merges in fp32 with one rounding, PEFT fuses in bf16).
 A DoRA adapter (PEFT's ``lora_magnitude_vector`` or Kohya's ``dora_scale``) is refused,
 since its magnitudes would be dropped from the merge.
+
+Running on AMD GPUs
+-------------------
+
+AMD preview. M* runs on AMD Instinct MI300X and MI325X (``gfx942``) through PyTorch's ROCm
+build, with the same model code and configs as on NVIDIA. Other AMD GPUs are not
+supported. The install is in :ref:`installation:AMD GPUs (ROCm)`, and
+:ref:`architecture:Hardware platforms` lists the kernels each resource runs there.
+
+These keys have been served on an MI300X or an MI325X, one GPU each, on their default
+configs unless the row names one:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
+
+   * - Model keys
+     - On AMD GPUs
+   * - ``qwen3_5_0.8b``
+     - Text input. Prefix caching is off, because AITER's gated DeltaNet kernels keep no
+       state checkpoints.
+   * - ``qwen3_tts``
+     - Speech from text.
+   * - ``orpheus``
+     - Speech from text.
+   * - ``qwen3_omni``, on ``configs/qwen3omni_colocated.yaml``
+     - Text input, text and speech output, on one GPU.
+   * - ``whisper_large``
+     - Transcription of WAV uploads, and of FLAC, OGG and MP3, which go through the same
+       decoder.
+   * - ``flux2_klein``, ``z_image_turbo``
+     - Images from text.
+   * - ``wan22``
+     - Video from text.
+
+Other keys are not part of the preview. Not run on an AMD GPU yet: ``qwen3_5_2b``,
+``qwen3_5_4b``, ``qwen3_5_9b``, ``qwen3_tts_1p7b`` and ``qwen3_tts_voicedesign``, which
+share an architecture with keys above; ``qwen3_omni`` on its default config; image input
+to Qwen3.5 and Qwen3-Omni; and FLUX.2 klein's edits.
+
+Not in the preview yet:
+
+- Video input, and audio uploads in containers other than WAV, FLAC, OGG and MP3. Those
+  decode through torchcodec, which has no ROCm build. WAV, FLAC, OGG and MP3 decode with
+  libsndfile (``soundfile``).
+- AITER's fused MoE kernels. MoE layers run M*'s Triton kernels.
+- Tensor parallelism. No TP config has been run on an AMD GPU yet.
+- Speculative decoding.
+- MI355X (``gfx950``).
+- Configs with ``mps: true``, which most ``_split`` configs and ``minicpm_o.yaml`` set to
+  share one GPU between workers. They are refused off NVIDIA.
+- The shared-memory arena. Workers send tensors through files instead.
