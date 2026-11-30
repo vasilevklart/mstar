@@ -78,6 +78,7 @@ from mstar.profile.display import pretty_print_profile
 from mstar.profile.format import OutputInfo, RequestProfile, RequestTiming
 from mstar.utils import cpus, knobs, profiler
 from mstar.utils.client_errors import client_error_text, scrub_paths
+from mstar.utils.config_path import resolve_config_path
 from mstar.utils.exitcode import describe_exitcode
 from mstar.utils.gc_freeze import freeze_after_setup
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
@@ -3221,6 +3222,7 @@ def main(argv: list[str] | None = None):
     # The Rust frontend gets the key explicitly.
     keep_api_key_from_children(api_key)
 
+    args.config = resolve_config_path(args.config) or args.config
     with open(args.config) as f:
         config = yaml.safe_load(f)
 

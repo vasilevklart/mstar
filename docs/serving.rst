@@ -139,7 +139,10 @@ mstar-serve
      - Description
    * - ``--config`` *(required)*
      - —
-     - Path to the YAML config.
+     - Path to the YAML config. ``configs/<name>.yaml`` with no such file finds the config M* ships under that
+       name, so the commands on these pages work from a pip install; to change one, copy it from the repo's
+       ``configs/``, or from a pip install's
+       ``python -c "import mstar.default_configs as d; print(d.__path__[0])"``.
    * - ``--host`` / ``--port``
      - ``0.0.0.0`` / ``8000``
      - Bind address / HTTP port.

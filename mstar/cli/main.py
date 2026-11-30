@@ -16,10 +16,11 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
+import stat
 import sys
 from pathlib import Path
 
-import mstar
+from mstar.utils.config_path import resolve_config_path, shipped_config
 from mstar.utils.socket_prefix import per_port_socket_prefix
 
 # Model name -> default config (relative to the repo's configs/).
@@ -98,42 +99,33 @@ DEFAULT_CONFIGS["qwen3_5_27b"] = "qwen3_5_27b_tp4.yaml"
 DEFAULT_CONFIGS["qwen3_8_27b"] = "qwen3_8_27b_tp4.yaml"
 
 
-def _repo_root() -> Path:
-    # mstar package lives at <repo>/mstar/ ; configs/ sits at <repo>/configs/.
-    return Path(mstar.__file__).resolve().parent.parent
-
-
 def _resolve_config(model: str, override: str | None) -> str:
     if override:
-        p = Path(override)
-        if not p.exists():
-            sys.exit(f"error: --config path not found: {override}")
-        return str(p)
+        try:
+            found = resolve_config_path(override)
+            if found is None:
+                sys.exit(f"error: --config path not found: {override}")
+            # Follow links before announcing startup. A FIFO can supply the YAML too.
+            if stat.S_ISDIR(os.stat(found).st_mode):
+                sys.exit(f"error: --config is a directory: {found}")
+        except OSError as exc:
+            sys.exit(f"error: --config: {exc}")
+        return found
     if model not in DEFAULT_CONFIGS:
         avail = ", ".join(sorted(DEFAULT_CONFIGS))
         sys.exit(f"error: unknown model {model!r}. Known models: {avail}\n"
                  f"       (or pass --config <path.yaml> for a custom deployment)")
     name = DEFAULT_CONFIGS[model]
-    # A pip install ships the default configs as package data under
-    # mstar/default_configs/; find them there first so `mstar serve <model>`
-    # works without a checkout. (A source checkout has only the marker there
-    # and falls through to the repo configs/ below.)
-    try:
-        from importlib.resources import files
-        packaged = files("mstar.default_configs") / name
-        if packaged.is_file():
-            return str(packaged)
-    except (ModuleNotFoundError, FileNotFoundError, TypeError):
-        pass
-    # Repo checkout: <repo>/configs/.
-    candidate = _repo_root() / "configs" / name
-    if candidate.exists():
-        return str(candidate)
+    # A pip install ships the default configs as package data, so `mstar serve
+    # <model>` works without a checkout.
+    found = shipped_config(name)
+    if found is not None:
+        return found
     # Fall back to a CWD-relative configs/ (e.g. running from a checkout).
     cwd_candidate = Path("configs") / name
     if cwd_candidate.exists():
         return str(cwd_candidate)
-    sys.exit(f"error: default config for {model!r} not found at {candidate}")
+    sys.exit(f"error: default config {name} for {model!r} is neither in this install nor in ./configs/")
 
 
 def _client_host(host: str) -> str:

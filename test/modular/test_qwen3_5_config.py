@@ -1,6 +1,7 @@
 """Qwen3_5Config reads a Qwen3.8-27B ``config.json`` (the Qwen3.5 architecture),
 and qwen3_8_27b is wired to the Qwen3.5 model."""
 import json
+from pathlib import Path
 
 from mstar.model.qwen3_5.config import FULL_ATTENTION, LINEAR_ATTENTION, Qwen3_5Config
 
@@ -76,11 +77,13 @@ def test_from_hf_reads_qwen3_8(tmp_path):
 
 def test_qwen3_8_27b_is_wired_to_qwen3_5():
     from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, Qwen3_5Adapter
-    from mstar.cli.main import DEFAULT_CONFIGS, _repo_root
+    from mstar.cli.main import DEFAULT_CONFIGS
     from mstar.model.registry import MODEL_REGISTRY, model_init_kwargs
+    from mstar.utils.config_path import shipped_config
 
     assert MODEL_REGISTRY["qwen3_8_27b"] == MODEL_REGISTRY["qwen3_5_27b"]
     assert model_init_kwargs("qwen3_8_27b")["model_path_hf"] == "Qwen/Qwen3.8-27B"
     assert isinstance(ADAPTER_REGISTRY["qwen3_8_27b"], Qwen3_5Adapter)
-    yaml_path = _repo_root() / "configs" / DEFAULT_CONFIGS["qwen3_8_27b"]
-    assert yaml_path.read_text().startswith('model: "qwen3_8_27b"\n')
+    yaml_path = shipped_config(DEFAULT_CONFIGS["qwen3_8_27b"])
+    assert yaml_path is not None
+    assert Path(yaml_path).read_text().startswith('model: "qwen3_8_27b"\n')

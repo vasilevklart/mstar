@@ -107,7 +107,7 @@ client.images.generate(model="bagel", prompt="a cat")                   # image 
 ```
 
 Runnable scripts and `curl` examples live in [`examples/`](https://github.com/mstar-project/mstar/tree/main/examples). Power users can launch any
-deployment with an explicit config: `mstar-serve --config configs/<model>.yaml`.
+deployment with an explicit config: `mstar-serve --config configs/<model>.yaml` (a pip install finds the configs it ships under that name).
 
 _Note_: The **first request(s) on a fresh environment can be slow** — often tens of seconds to a few minutes. mstar ``torch.compile``s the model on first use, and that compilation happens lazily on the first request that exercises each path.
 
