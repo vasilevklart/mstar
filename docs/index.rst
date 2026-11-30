@@ -24,6 +24,7 @@ vision-language-action policies, and world models — through a **Python SDK**, 
 
    installation
    quickstart
+   upgrading
 
 .. toctree::
    :maxdepth: 2

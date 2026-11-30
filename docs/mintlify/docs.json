@@ -17,7 +17,7 @@
     "groups": [
       {
         "group": "Get started",
-        "pages": ["index", "installation", "quickstart", "reference"]
+        "pages": ["index", "installation", "quickstart", "upgrading", "reference"]
       },
       {
         "group": "User guide",
