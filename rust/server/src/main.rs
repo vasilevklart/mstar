@@ -1900,6 +1900,10 @@ async fn generate_finish(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
+    if output_modalities.is_empty() {
+        // The bridge would interpret an empty list as a request for text.
+        return detail_error(400, "output_modalities names no output; leave it out for text");
+    }
     // The prompt in request order: each file, then the text, as Python's
     // /generate lays it out.
     let has_text = text.is_some();

@@ -69,6 +69,15 @@ def test_generate_aggregates_when_streaming_is_false(monkeypatch, multipart):
     assert response.json() == {"request_id": "r", "outputs": {}}
 
 
+@pytest.mark.parametrize("multipart", [False, True], ids=["urlencoded", "multipart"])
+def test_generate_refuses_an_explicitly_empty_output_field(monkeypatch, multipart):
+    server, response = _post_text(monkeypatch, multipart, output_modalities="")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "output_modalities names no output; leave it out for text"}
+    assert server.streaming is None
+
+
 def test_generate_accepts_streaming_only_output_without_streaming_field(monkeypatch):
     server = _RecordingServer()
     monkeypatch.setattr(entrypoint, "api_server", server)
@@ -170,7 +179,8 @@ class _UploadServer(_RecordingServer):
     ([("clip.wav", b"RIFF")], {"input_modalities": "video_frame"}, "'video_frame' is an output-only modality"),
     ([("clip.wav", b"RIFF")], {"model_kwargs": "{"}, "model_kwargs must be valid JSON"),
     ([("clip.wav", b"RIFF")], {"model_kwargs": "[1]"}, "model_kwargs must be a JSON object"),
-], ids=["unknown-file", "video-frame-input", "bad-json", "not-an-object"])
+    ([("clip.wav", b"RIFF")], {"output_modalities": ","}, "output_modalities names no output; leave it out for text"),
+], ids=["unknown-file", "video-frame-input", "bad-json", "not-an-object", "no-output"])
 def test_a_refused_generate_leaves_no_upload_behind(monkeypatch, tmp_path, files, fields, detail):
     """A request refused after its files are saved is never submitted, so the
     deferred cleanup never sees them; the refusal deletes them."""

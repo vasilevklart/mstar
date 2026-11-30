@@ -2833,12 +2833,16 @@ async def generate(
             detail=f"/generate takes multipart/form-data or urlencoded fields, not {content_type}",
         )
 
+    form = await request.form()
     # FastAPI 0.147+ reads an omitted bool form field as False (an unchecked
     # HTML checkbox) instead of its declared default, for Optional[bool] too.
-    if "streaming" not in await request.form():
+    if "streaming" not in form:
         streaming = True
 
     out_mods = [m.strip() for m in output_modalities.split(",") if m.strip()]
+    # FastAPI also supplies the "text" default for an explicitly empty form field.
+    if form.get("output_modalities") == "" or not out_mods:
+        raise HTTPException(status_code=400, detail="output_modalities names no output; leave it out for text")
     streaming_only = STREAMING_ONLY_MODALITIES.intersection(out_mods)
     if streaming_only and not streaming:
         names = ", ".join(sorted(streaming_only))

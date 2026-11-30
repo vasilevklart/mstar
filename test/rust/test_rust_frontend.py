@@ -302,7 +302,8 @@ class _GeneratePython:
         return kwargs["request_id"] or "rid"
 
     async def collect_results(self, request_id, raw_request=None):
-        return [_Chunk("text", b"ok")]
+        # Match the chunks from _StubAPIServer so the HTTP responses can be compared.
+        return [_Chunk("text", b"Hello "), _Chunk("text", b"world")]
 
 
 _GENERATE_FILES = [("a.png", b"\x89PNG-a"), ("b.wav", b"RIFF-b"), ("c.png", b"\x89PNG-c")]
@@ -678,6 +679,41 @@ def test_generate_refuses_video_frame_with_a_400_before_submitting(stack, fields
         urllib.request.urlopen(req, timeout=15)
     assert (e.value.code, json.loads(e.value.read())) == (400, {"detail": detail})
     assert stub.submitted == []
+
+
+@pytest.mark.parametrize("multipart", [False, True], ids=["urlencoded", "multipart"])
+def test_generate_defaults_to_text_only_when_output_modalities_is_omitted(monkeypatch, tmp_path, multipart):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from mstar.api_server import entrypoint
+
+    python = _GeneratePython(tmp_path)
+    monkeypatch.setattr(entrypoint, "api_server", python)
+    client = TestClient(entrypoint.app)
+    rust = _StubAPIServer()
+    with _model_stack("qwen3_omni", rust) as (port, upload_dir):
+        for value in ("", ",", None):
+            fields = {"text": "hi", "streaming": "false", "request_id": "modalities"}
+            if value is not None:
+                fields["output_modalities"] = value
+            if multipart:
+                body, ctype = _multipart(fields, [("clip.wav", b"RIFF")])
+            else:
+                body, ctype = urllib.parse.urlencode(fields).encode(), "application/x-www-form-urlencoded"
+
+            py = client.post("/generate", content=body, headers={"Content-Type": ctype})
+            assert _post_raw(port, "/generate", body, ctype) == (py.status_code, py.json())
+            if value is None:
+                assert py.status_code == 200
+                (py_submit,) = python.submitted
+                (rust_submit,) = rust.submitted
+                assert py_submit["output_modalities"] == rust_submit["out"] == ["text"]
+            else:
+                assert py.status_code == 400
+                assert py.json() == {"detail": "output_modalities names no output; leave it out for text"}
+                assert python.submitted == rust.submitted == []
+                assert list(tmp_path.iterdir()) == list(Path(upload_dir).iterdir()) == []
 
 
 def test_generate_accepts_both_content_types(stack):
