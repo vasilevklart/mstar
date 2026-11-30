@@ -152,14 +152,14 @@ torchcodec does not declare its torch version, so pin the release built for your
 
 Build both images from the root of a checkout.
 
-The CUDA image is the `serve` stage of `mstar/integrations/dynamo/docker/Dockerfile`: torch 2.10.0 for CUDA 13, `.[all]`, `qwen-tts`, flash-attn, the `mstar_rust` extension and Mooncake's CUDA 13 build. Its header lists the build arguments for a CUDA 12 host. The image does not build `mstar-server`, so serve from it with `--python-frontend`, the deprecated FastAPI frontend:
+The CUDA image is the `serve` stage of `mstar/integrations/dynamo/docker/Dockerfile`: torch 2.10.0 for CUDA 13, `.[all]`, `qwen-tts`, flash-attn, the `mstar_rust` extension, `mstar-server` in `/usr/local/bin` and Mooncake's CUDA 13 build. Its header lists the build arguments for a CUDA 12 host. The build stops if `mstar serve` would not find that `mstar-server`:
 
 ```bash
 docker build -f mstar/integrations/dynamo/docker/Dockerfile --target serve -t mstar-serve .
 docker run --rm -it --gpus all --ipc=host -p 8000:8000 \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
   -v mstar-cache:/root/.cache/mstar \
-  mstar-serve mstar serve bagel --python-frontend
+  mstar-serve mstar serve bagel
 ```
 
 The named `mstar-cache` volume keeps compiled kernels across containers without leaving root-owned files in `$HOME/.cache/mstar`.
