@@ -740,3 +740,23 @@ def test_a_forced_call_over_a_schema_xgrammar_cant_build_is_a_400(schema):
     tag = tool_call_grammar("qwen_3_5", {"tools": tools, "tool_choice": "required"}, False)
     with pytest.raises(ValueError, match="^tools: "):
         request_grammar({GRAMMAR_TOOLS_KWARG: tag})
+
+
+def test_a_strict_tool_nested_past_the_cap_is_refused_before_its_grammar_is_built():
+    """A strict tool's schema is built into the tag's grammar, on the conductor's loop, as a
+    structured_outputs json schema is, so it gets the same depth cap; a tool that isn't strict
+    holds no schema, and under none nothing is built."""
+    def params(depth):  # an object whose one property nests ``depth`` levels of JSON in all
+        return {"type": "object", "properties": {
+            "x": json.loads('{"type":"array","items":' * (depth - 3) + '{"type":"integer"}' + "}" * (depth - 3))}}
+
+    def kwargs(depth, strict=True, **kw):
+        return {"tools": [{"type": "function", "function": {"name": "deep", "strict": strict,
+                                                            "parameters": params(depth)}}], **kw}
+
+    assert tool_call_grammar("qwen_3_5", kwargs(MAX_JSON_DEPTH, tool_choice="required"), False) is not None
+    for kw in ({"tool_choice": "required"}, {}):  # forced, and a strict tool under auto
+        with pytest.raises(ValueError, match=f"nest {MAX_JSON_DEPTH + 1} levels deep; at most {MAX_JSON_DEPTH}"):
+            tool_call_grammar("qwen_3_5", kwargs(MAX_JSON_DEPTH + 1, **kw), False)
+    assert tool_call_grammar("qwen_3_5", kwargs(100, strict=False, tool_choice="required"), False) is not None
+    assert tool_call_grammar("qwen_3_5", kwargs(100, tool_choice="none"), False) is None

@@ -842,7 +842,8 @@ the prompt (vLLM's ``exclude_tools_when_tool_choice_none``) and asks for no call
 written anyway stays text. Calls are found
 only after the reasoning, and a call cut off by ``max_tokens`` stays text, with
 ``finish_reason`` ``length``. Refused with a 400: ``functions`` / ``function_call`` (send
-``tools``), and ``tools`` with a JSON ``response_format`` unless ``tool_choice`` is ``none``. On
+``tools``), ``tools`` with a JSON ``response_format`` unless ``tool_choice`` is ``none``, and a
+strict tool whose ``parameters`` nest more than 64 levels deep (not checked under ``none``). On
 ``/generate``, ``tools`` and ``tool_choice`` in ``model_kwargs`` reach the prompt and the grammar
 the same way; the reply comes back as generated. Through Dynamo, tools are refused.
 

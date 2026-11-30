@@ -204,6 +204,14 @@ def tool_call_grammar(tool_format: str | None, model_kwargs: dict, reasoning: bo
         return None
     shaped = [{"type": "function", "function": {**tool["function"], "strict": s}}
               for tool, s in zip(tools, strict, strict=True)]
+    for tool, s in zip(tools, strict, strict=True):
+        # a strict tool's schema is built into the tag's grammar as a structured_outputs json one is
+        # (`grammar_request`), on the conductor's loop
+        if s and (depth := _json_depth(json.dumps(tool["function"].get("parameters") or {}))) > MAX_JSON_DEPTH:
+            raise ValueError(
+                f"tool {tool['function'].get('name')!r}'s parameters nest {depth} levels deep; "
+                f"at most {MAX_JSON_DEPTH} are served for a strict tool"
+            )
     try:
         import xgrammar as xgr
     except ImportError as e:
