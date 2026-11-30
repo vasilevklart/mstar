@@ -46,7 +46,11 @@ Keep these directories on writable persistent storage. The conductor logs the re
 | Inductor graphs and autotune picks | `$XDG_CACHE_HOME/mstar/torchinductor` | `TORCHINDUCTOR_CACHE_DIR` |
 | Triton kernels | `<Inductor cache>/triton` | `TRITON_CACHE_DIR` |
 | FlashInfer JIT builds | `~/.cache/flashinfer` | `FLASHINFER_WORKSPACE_BASE` (default: home) |
+| MIOpen's convolution picks (ROCm) | `~/.config/miopen`, or the temp directory when home is on a network filesystem | `MIOPEN_USER_DB_PATH` |
+| MIOpen's compiled kernels (ROCm) | `~/.cache/miopen` | `MIOPEN_CUSTOM_CACHE_DIR` |
 | Weights | `$XDG_CACHE_HOME/huggingface` | `HF_HOME` |
+
+On ROCm, MIOpen times its kernels for each new convolution size on first use, which can take most of a first start for a conv-heavy model. Before a node that sets `capture_cudnn_benchmark` (Kokoro, Fish S2 Pro) sizes its captures, M\* adds the picks it ships for the GPU and torch's MIOpen build (`mstar/kernels/tables/miopen`: Kokoro's, for MI300X and MI325X with torch 2.12.1's ROCm 7.2 wheel) to MIOpen's picks, for the sizes those lack.
 
 `XDG_CACHE_HOME` defaults to `~/.cache`. In a container with a persistent `/cache` mount, set the paths before starting the server:
 

@@ -890,7 +890,9 @@ class NodeSubmodule(torch.nn.Module, ABC):
     # (``accelerator_graph_runner``), and eager steps keep the process
     # setting, so a new eager shape never searches. Not on ROCm: there torch
     # passes the flag to MIOpen's find as its exhaustive search, which tunes
-    # each solver for every conv shape, so the sizing keeps the process setting.
+    # each solver for every conv shape, so the sizing keeps the process setting,
+    # and the engine first adds the shipped find results to MIOpen's user db
+    # (``mstar.kernels.miopen_db``).
     capture_cudnn_benchmark: bool = False
 
     # The keys of this node's resources whose step is its segments
