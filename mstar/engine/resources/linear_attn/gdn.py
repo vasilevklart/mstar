@@ -24,7 +24,7 @@ from mstar.engine.resources.linear_attn.base import (
     scatter_rows,
 )
 from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnStep
-from mstar.engine.resources.linear_attn.gdn_kernels import FlashInferGDNKernels, GDNKernels, gdn_kernel
+from mstar.engine.resources.linear_attn.gdn_kernels import GDNKernels, gdn_kernel
 from mstar.engine.resources.linear_attn.wrappers import (
     GDNDecodeWrapper,
     GDNMixedWrapper,
@@ -399,11 +399,8 @@ class GDNManager(LinearAttnManager):
         passes on (its final, or for a middle piece the piece's transition from the identity with
         no values and its offset from zeros, which needs equal key and value dims), runs a row
         continuing into it from the state it gets, and every row's final state is gathered into
-        every replica."""
-        if not isinstance(self._kernels, FlashInferGDNKernels):
-            raise ValueError("a split step whose heads don't divide over the SP ranks passes state with "
-                             "FlashInfer's chunked kernel, which the 'aiter' backend doesn't have; "
-                             "pick an SP size that divides each rank's heads")
+        every replica. FlashInfer's kernels only: the spec refuses every split step on AITER at
+        startup (`LinearAttnSpec.split_step_refusals`)."""
         group, plan = split.seq_range.group, split.hand_off
         alpha = torch.exp(-torch.exp(a_log.float()) * torch.nn.functional.softplus(a.float() + dt_bias.float()))
         beta = torch.sigmoid(b.float())
