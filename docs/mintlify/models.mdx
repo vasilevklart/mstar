@@ -749,19 +749,19 @@ With the klein defaults every served image was within 53 dB of the eager path on
 
 AMD preview. M\* runs on AMD Instinct MI300X and MI325X (`gfx942`) through PyTorch's ROCm build, with the same model code and configs as on NVIDIA. Other AMD GPUs are not supported. The install is in [AMD GPUs (ROCm)](/installation#rocm), and [Hardware platforms](/architecture#hardware-platforms) lists the kernels each resource runs there.
 
-These keys have been served on one GPU each, on their default configs unless the row names one. The last column names the GPU. A row marked "before AITER attention" was served before AITER became the attention kernel `auto` picks on ROCm (#685, [Kernels on AMD GPUs](/architecture#amd-kernels)), and has not been served since:
+These keys have been served on one GPU each, on their default configs unless the row names one. The last column names the GPU, and the AMD preview PRs merged onto main in the tree that served the key:
 
 | Model keys | On AMD GPUs | Served on |
 |---|---|---|
-| `qwen3_5_0.8b` | Text input. Prefix caching is off, because AITER's gated DeltaNet kernels keep no state checkpoints. | MI300X |
-| `qwen3_tts` | Speech from text. | MI325X |
-| `orpheus` | Speech from text. | MI300X |
-| `qwen3_omni`, on `configs/qwen3omni_colocated.yaml` | Text input, text and speech output, on one GPU. | MI325X, before AITER attention |
-| `whisper_large` | Transcription of WAV uploads, and of FLAC, OGG and MP3, which go through the same decoder. | MI300X |
-| `flux2_klein` | Images from text. | MI325X, before AITER attention |
-| `wan22` | Video from text. | MI325X, before AITER attention |
+| `qwen3_5_0.8b` | Text input. Prefix caching is off, because AITER's gated DeltaNet kernels keep no state checkpoints. | MI300X, with #683, #685 and #686 |
+| `qwen3_tts` | Speech from text. | MI325X, with #685 and #1231 |
+| `orpheus` | Speech from text. | MI300X, with #685, and with #683 and #685 |
+| `qwen3_omni`, on `configs/qwen3omni_colocated.yaml` | Text input, text and speech output, on one GPU. | MI325X, with #685 and #1231 |
+| `whisper_large` | Transcription of WAV uploads, and of FLAC, OGG and MP3, which go through the same decoder. | MI300X, with #685 |
+| `flux2_klein`, `z_image_turbo` | Images from text. | MI325X, with #685, #689 and #690 |
+| `wan22` | Video from text. | MI325X, with #685, #689 and #690 |
 
-Other keys are not part of the preview. Not run on an AMD GPU yet: `qwen3_5_2b`, `qwen3_5_4b`, `qwen3_5_9b`, `qwen3_tts_1p7b` and `qwen3_tts_voicedesign`, which share an architecture with keys above; `qwen3_omni` on its default config; `z_image_turbo` on its default config (it has served only with compilation and graph capture off); image input to Qwen3.5 and Qwen3-Omni; and FLUX.2 klein's edits.
+Other keys are not part of the preview. Not run on an AMD GPU yet: `qwen3_5_2b`, `qwen3_5_4b`, `qwen3_5_9b`, `qwen3_tts_1p7b` and `qwen3_tts_voicedesign`, which share an architecture with keys above; `qwen3_omni` on its default config; image input to Qwen3.5 and Qwen3-Omni; and FLUX.2 klein's edits.
 
 Not in the preview yet:
 
