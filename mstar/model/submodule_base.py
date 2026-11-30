@@ -893,7 +893,9 @@ class NodeSubmodule(torch.nn.Module, ABC):
     # heuristic pick. The engine applies it around capture sizing, which runs
     # the warm-up forwards; the capture itself turns it off
     # (``accelerator_graph_runner``), and eager steps keep the process
-    # setting, so a new eager shape never searches.
+    # setting, so a new eager shape never searches. Not on ROCm: there torch
+    # passes the flag to MIOpen's find as its exhaustive search, which tunes
+    # each solver for every conv shape, so the sizing keeps the process setting.
     capture_cudnn_benchmark: bool = False
 
     # The keys of this node's resources whose step is its segments
