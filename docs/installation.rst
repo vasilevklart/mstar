@@ -537,8 +537,19 @@ install torch from PyTorch's ROCm index. Do not pass ``--torch-backend=auto`` or
 
 On a host with another ROCm (DigitalOcean's MI325X image ships ROCm 7.14), run every step
 inside AMD's ``rocm/dev-ubuntu-24.04:7.2.4-complete`` container and set
-``ROCM=/opt/rocm-7.2.4``. Pass the GPUs through with AMD's usual flags,
-``docker run --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host``.
+``ROCM=/opt/rocm-7.2.4``. Pass the GPUs through with AMD's usual flags, and mount a host
+directory for model weights (``HF_HOME``) and the caches of Step 3 and
+`Caches on ROCm`_, which would otherwise go with the container:
+
+.. code-block:: bash
+
+   docker run -it --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host \
+       -v /path/on/host:/data rocm/dev-ubuntu-24.04:7.2.4-complete
+
+The image has Python 3.12 and a C++ compiler, but no git, curl, uv or Rust. Install git
+and curl with ``apt-get``, then `uv <https://docs.astral.sh/uv/getting-started/installation/>`__
+and `rustup <https://rustup.rs>`__, which installs the Rust toolchain that
+``rust-toolchain.toml`` pins for Step 5.
 
 Step 2: M* without the CUDA-only packages
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -617,7 +628,7 @@ use.
    uv pip install -c rocm-constraints.txt pybind11 ninja pandas einops psutil packaging "flydsl==0.3.4.1"
    WHEEL=amd_aiter-0.1.25+rocm7.2.manylinux.2.28-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
    curl -sSL -o "$WHEEL" "https://github.com/ROCm/aiter/releases/download/v0.1.25/${WHEEL/+/%2B}"
-   sha256sum "$WHEEL"   # 544469800fdfd81a31493f7f635472d9c05ca4b14c69202fa91394076eea1333
+   echo "544469800fdfd81a31493f7f635472d9c05ca4b14c69202fa91394076eea1333  $WHEEL" | sha256sum -c -
    python -m pip install --no-deps "$WHEEL"
 
 Keep pybind11 on 3.0.x. AITER compiles the kernels it does not ship against the
@@ -685,13 +696,14 @@ its convolution find database and kernels, by default in ``~/.config/miopen`` an
 ``~/.cache/miopen`` (``MIOPEN_USER_DB_PATH``, ``MIOPEN_CUSTOM_CACHE_DIR``). With an empty
 database, the first convolution of each size searches for its fastest kernel, which is
 slow, so models with convolutions (vocoders, VAEs) spend much of a first start there.
-Kokoro, whose vocoder runs each capture bucket's convolution sizes, was still searching
-after 15 minutes on its shipped config on an MI325X; with three frame buckets at batch 1,
-the vocoder uncompiled and ``MIOPEN_FIND_MODE=FAST``, it started in a few minutes.
-``MIOPEN_FIND_MODE=FAST`` alone is not a substitute for a saved database: it does not skip
-a search the model asks for (``cudnn.benchmark``), and the kernels it falls back to can be
-slower. The saved copy below carries MIOpen's database with the Inductor cache, so a start
-from it skips the search.
+Kokoro's vocoder runs each capture bucket's convolution sizes. On an MI325X, its shipped
+config was stopped after 11 minutes with the vocoder still compiling, and with the
+vocoder uncompiled (``compile_decoder: false``) it had not started after 15 minutes; with
+three frame buckets at batch 1, the vocoder uncompiled and ``MIOPEN_FIND_MODE=FAST``, it
+started in a few minutes. ``MIOPEN_FIND_MODE=FAST`` alone is not a substitute for a saved
+database: it does not skip a search the model asks for (``cudnn.benchmark``), and the
+kernels it falls back to can be slower. The saved copy below carries MIOpen's database
+with the Inductor cache, so a start from it should skip the search.
 
 Keep one saved copy of the Inductor and MIOpen caches per GPU model and per torch, HIP and
 Triton version, since autotuning results are measured on the GPU that made them. MIOpen's
