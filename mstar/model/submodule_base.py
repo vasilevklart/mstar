@@ -888,7 +888,9 @@ class NodeSubmodule(torch.nn.Module, ABC):
     # heuristic pick. The engine applies it around capture sizing, which runs
     # the warm-up forwards; the capture itself turns it off
     # (``accelerator_graph_runner``), and eager steps keep the process
-    # setting, so a new eager shape never searches.
+    # setting, so a new eager shape never searches. On ROCm the cuDNN flag stays
+    # off (``fp32_precision.cudnn_benchmark``); the allocator cap of
+    # ``gpu_memory_fraction`` during sizing still applies.
     capture_cudnn_benchmark: bool = False
 
     # The keys of this node's resources whose step is its segments

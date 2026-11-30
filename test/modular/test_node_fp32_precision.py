@@ -18,6 +18,7 @@ sys.path.insert(0, ".")
 import mstar.engine.engine as engine_module  # noqa: E402
 from mstar.conductor.request_info import CurrentForwardPassInfo  # noqa: E402
 from mstar.distributed.communication import CommGroup, JointGroups  # noqa: E402
+from mstar.engine import fp32_precision  # noqa: E402
 from mstar.engine.engine import Engine, ExecutingBatch  # noqa: E402
 from mstar.engine.resources import StepContext  # noqa: E402
 from mstar.model.submodule_base import NodeInputs, NodeSubmodule  # noqa: E402
@@ -102,6 +103,11 @@ def _engine_default():
     finally:
         torch.set_float32_matmul_precision("high")
         torch.backends.cudnn.allow_tf32 = True
+
+
+def _platform(monkeypatch, rocm: bool) -> None:
+    """Pin the platform ``cudnn_benchmark`` sees, so a test holds on either build."""
+    monkeypatch.setattr(fp32_precision, "current_platform", SimpleNamespace(is_rocm=lambda: rocm))
 
 
 def test_a_node_s_forward_runs_under_its_declared_precision():
@@ -395,9 +401,10 @@ def test_the_setting_holds_under_the_graph_runtime():
 
 
 @pytest.mark.parametrize("before", [False, True])
-def test_cudnn_benchmark_is_scoped(before, torch_flag) -> None:
+def test_cudnn_benchmark_is_scoped(before, torch_flag, monkeypatch) -> None:
     from mstar.engine.fp32_precision import cudnn_benchmark
 
+    _platform(monkeypatch, rocm=False)
     torch_flag(torch.backends.cudnn, "benchmark", before)
     with cudnn_benchmark(True):
         assert torch.backends.cudnn.benchmark
@@ -406,6 +413,19 @@ def test_cudnn_benchmark_is_scoped(before, torch_flag) -> None:
         raise RuntimeError
     assert torch.backends.cudnn.benchmark is before
     with cudnn_benchmark(False):
+        assert torch.backends.cudnn.benchmark is before
+    assert torch.backends.cudnn.benchmark is before
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_cudnn_benchmark_does_nothing_on_rocm(before, torch_flag, monkeypatch) -> None:
+    """On ROCm torch hands ``cudnn.benchmark`` to MIOpen's find as its exhaustive search, which
+    tunes every solver for each new conv shape: Kokoro's sizing, the Cosmos3 VAE decode's opt-in."""
+    from mstar.engine.fp32_precision import cudnn_benchmark
+
+    _platform(monkeypatch, rocm=True)
+    torch_flag(torch.backends.cudnn, "benchmark", before)
+    with cudnn_benchmark(True):
         assert torch.backends.cudnn.benchmark is before
     assert torch.backends.cudnn.benchmark is before
 
@@ -437,6 +457,7 @@ def test_capture_cudnn_benchmark_covers_sizing_only(monkeypatch):
             return {}
 
     monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    _platform(monkeypatch, rocm=False)
     engine = _engine({"tuned": _Tuned(), "plain": _Recorder()})
     monkeypatch.setattr(engine, "_device", torch.device("cuda"))
     monkeypatch.setattr(engine, "_gpu_memory_fraction", None)
@@ -451,6 +472,40 @@ def test_capture_cudnn_benchmark_covers_sizing_only(monkeypatch):
     monkeypatch.setattr(engine, "_device", torch.device("cpu"))
     _step(engine, "tuned")
     assert seen[-1] == ("forward", False)
+
+
+def test_capture_cudnn_benchmark_searches_nothing_on_rocm(monkeypatch):
+    """On ROCm torch hands ``cudnn.benchmark`` to MIOpen's find as its exhaustive
+    search, which tunes each solver per conv shape, so a node's sizing there keeps
+    the process setting; MIOpen's find still times its solvers, once per shape."""
+    seen: list[tuple[str, object]] = []
+
+    class _Tuned(_Recorder):
+        capture_cudnn_benchmark = True
+
+    class _Sizer:
+        def __init__(self, label):
+            self.label = label
+
+        def size_captures(self):
+            seen.append((self.label, torch.backends.cudnn.benchmark))
+            return {}
+
+        def size_lent_captures(self, wanted):
+            return {}
+
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    _platform(monkeypatch, rocm=True)
+    engine = _engine({"tuned": _Tuned(), "plain": _Recorder()})
+    monkeypatch.setattr(engine, "_device", torch.device("cuda"))
+    monkeypatch.setattr(engine, "_gpu_memory_fraction", None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1 << 30, 1 << 31))
+    engine._plan_captures(
+        {node: _Sizer(node) for node in ("tuned", "plain")},
+        {node: {"blocks": _Sizer(f"{node}/region")} for node in ("tuned", "plain")},
+    )
+    assert seen == [("tuned", False), ("tuned/region", False), ("plain", False), ("plain/region", False)]
 
 
 @pytest.mark.parametrize("fails", [False, True])

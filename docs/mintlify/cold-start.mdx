@@ -48,6 +48,8 @@ Keep these directories on writable persistent storage. The conductor logs the re
 | FlashInfer JIT builds | `~/.cache/flashinfer` | `FLASHINFER_WORKSPACE_BASE` (default: home) |
 | Weights | `$XDG_CACHE_HOME/huggingface` | `HF_HOME` |
 
+M\* never turns on `torch.backends.cudnn.benchmark` on ROCm: torch passes it to MIOpen as an exhaustive search that tunes every kernel for each convolution size, which takes hours for Kokoro.
+
 `XDG_CACHE_HOME` defaults to `~/.cache`. In a container with a persistent `/cache` mount, set the paths before starting the server:
 
 ```bash
