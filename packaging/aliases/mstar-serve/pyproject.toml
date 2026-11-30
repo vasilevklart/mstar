@@ -16,6 +16,7 @@ dependencies = ["mstar-ai"]
 # forward to the real package instead of silently installing the bare engine.
 # Keep in sync with mstar-ai's [project.optional-dependencies].
 [project.optional-dependencies]
+grammar = ["mstar-ai[grammar]"]
 omnivoice = ["mstar-ai[omnivoice]"]
 command_a_plus = ["mstar-ai[command_a_plus]"]
 dev = ["mstar-ai[dev]"]
