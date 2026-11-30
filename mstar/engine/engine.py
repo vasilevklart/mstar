@@ -99,6 +99,7 @@ from mstar.model.submodule_base import (
     StopPolicy,
     engine_step,
 )
+from mstar.platforms import current_platform
 from mstar.platforms.compile import keep_split_scans_in_their_workspace, with_inductor_overrides
 from mstar.profile.worker import ExecTimings
 from mstar.utils import knobs
@@ -1297,10 +1298,14 @@ class Engine:
             pools: dict[str, dict] = {}
             for node_name, submodule_mgmt in self._submodules.items():
                 # sizing runs the forwards and captures, so under the node's precision too,
-                # and it runs a node's only warm-up forwards, where cuDNN can time its convs
+                # and it runs a node's only warm-up forwards, where cuDNN can time its convs.
+                # Not on ROCm: there torch hands cudnn.benchmark to MIOpen's find as its
+                # exhaustive search, which tunes each solver for every new conv shape, and
+                # MIOpen's find times its solvers without it
+                search = submodule_mgmt.submodule.capture_cudnn_benchmark and not current_platform.is_rocm()
                 with fp32_precision_scope(submodule_mgmt.fp32_precision), \
                         _search_cap(submodule_mgmt, self._gpu_memory_fraction, self._device), \
-                        cudnn_benchmark(submodule_mgmt.submodule.capture_cudnn_benchmark):
+                        cudnn_benchmark(search):
                     pools[node_name] = size(ag_runners[node_name])
                     # one pool for all of a node's regions (see `_build_piecewise_runners`)
                     pools[f"{node_name} piecewise"] = {
