@@ -1,10 +1,10 @@
-<p align="center"><img src="assets/mstar-logo.svg" alt="M*" width="300"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mstar-project/mstar/main/assets/mstar-logo.svg" alt="M*" width="300"></p>
 
 <h3 align="center">A serving system for composite, any-to-any multimodal models</h3>
 
 <p align="center"><a href="https://m-star-labs.mintlify.site/quickstart"><b>Quickstart</b></a> &nbsp;·&nbsp; <a href="https://m-star-labs.mintlify.site/models"><b>Models</b></a> &nbsp;·&nbsp; <a href="https://m-star-labs.mintlify.site"><b>Docs</b></a> &nbsp;·&nbsp; <a href="https://m-star.org/"><b>Blog</b></a> &nbsp;·&nbsp; <a href="https://arxiv.org/abs/2606.12688"><b>Paper</b></a></p>
 
-<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-7b61ff.svg" alt="License: Apache 2.0"></a> <img src="https://img.shields.io/badge/python-3.12-22d3ee.svg" alt="Python 3.12"> <a href="https://m-star-labs.mintlify.site"><img src="https://img.shields.io/badge/docs-online-3b82f6.svg" alt="Docs"></a> <a href="https://arxiv.org/abs/2606.12688"><img src="https://img.shields.io/badge/paper-arXiv-b31b1b.svg" alt="Paper (arXiv)"></a></p>
+<p align="center"><a href="https://github.com/mstar-project/mstar/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-7b61ff.svg" alt="License: Apache 2.0"></a> <img src="https://img.shields.io/badge/python-3.12-22d3ee.svg" alt="Python 3.12"> <a href="https://m-star-labs.mintlify.site"><img src="https://img.shields.io/badge/docs-online-3b82f6.svg" alt="Docs"></a> <a href="https://arxiv.org/abs/2606.12688"><img src="https://img.shields.io/badge/paper-arXiv-b31b1b.svg" alt="Paper (arXiv)"></a></p>
 
 **M\*** (M-star) serves composite multimodal models, built from components such as vision encoders, transformer backbones, diffusion heads, audio codecs and action generators, with text, image, audio, video and robot actions in and out. Each model is a dataflow graph of its components, each request is a walk over that graph, and a YAML config places the components on GPUs.
 
@@ -49,8 +49,8 @@ print(client.chat("What is the capital of France?").text)
 
 - Another model: install its extra and run `mstar serve <key>`. The [model matrix](https://m-star-labs.mintlify.site/models) gives each key's GPUs and extra.
 - Your own layout: `mstar serve <model> --config <path>`. See [Serving](https://m-star-labs.mintlify.site/serving).
-- PyPI has `mstar-ai` 0.2.1, which has neither the Rust runtime nor `mstar-server` and knows 14 of the 61 model keys. Install from source until the next release.
-- [Installation](https://m-star-labs.mintlify.site/installation) covers extras, CUDA matching, Docker and troubleshooting. Runnable scripts are in [`examples/`](examples/).
+- PyPI has `mstar-ai` 0.3.0. Its Linux wheels for CPython 3.12 to 3.14 carry the Rust runtime and `mstar-server`, so `uv pip install --torch-backend=auto "mstar-ai[bagel]"` serves without the clone and the Rust builds. Coming from 0.2.1, read [Upgrading to 0.3.0](https://m-star-labs.mintlify.site/upgrading).
+- [Installation](https://m-star-labs.mintlify.site/installation) covers extras, CUDA matching, Docker and troubleshooting. Runnable scripts are in [`examples/`](https://github.com/mstar-project/mstar/tree/main/examples).
 
 ## Supported models
 
@@ -101,7 +101,7 @@ See [Architecture](https://m-star-labs.mintlify.site/architecture) and the [pape
 
 ## Contributing
 
-Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). To add a model, follow [Adding a model](https://m-star-labs.mintlify.site/adding_models).
+Issues and pull requests are welcome; see [CONTRIBUTING.md](https://github.com/mstar-project/mstar/blob/main/CONTRIBUTING.md). To add a model, follow [Adding a model](https://m-star-labs.mintlify.site/adding_models).
 
 ## Citation
 
@@ -124,4 +124,4 @@ M\* builds on [vLLM](https://github.com/vllm-project/vllm) (paged attention, con
 
 ## License
 
-[Apache License 2.0](LICENSE).
+[Apache License 2.0](https://github.com/mstar-project/mstar/blob/main/LICENSE).

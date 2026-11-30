@@ -15,13 +15,14 @@ mstar --help
 
 `mstar-project` and `mstar-serve` are alias packages (under
 `packaging/aliases/`) that carry no code and only depend on `mstar-ai`, so
-`pip install mstar-project` resolves to the same thing. They forward 17 of
-mstar-ai's 32 extras, `all` among them, so `pip install "mstar-project[all]"`
-installs `mstar-ai[all]`; an extra they do not list installs the bare engine.
-The docs and every install hint therefore name `mstar-ai`
-(`test/ci/test_install_hints.py` checks that each hint's extras exist on the
-name it uses). When you add an extra to
-mstar-ai, add it to both alias files too.
+`pip install mstar-project` resolves to the same thing. They forward every
+mstar-ai extra under the same name, so `pip install "mstar-project[all]"`
+installs `mstar-ai[all]`. An extra missing from them installs the bare
+engine; 0.3.0 added the 15 extras that mstar-ai had gained since 0.2.1. The
+docs and every install hint name `mstar-ai`
+(`test/ci/test_install_hints.py` checks that each hint's
+extras exist on the name it uses). When you add an extra to mstar-ai, add it
+to both alias files too; `test/ci/test_alias_packages.py` fails until you do.
 PyPI treats `mstar-ai`, `mstar_ai`, `mstar.ai` and `MSTAR-AI` as one name.
 
 ## Default configs
@@ -47,7 +48,8 @@ including `pip install -e .`, is pure Python, and a checkout builds the Rust
 parts with maturin and cargo (docs/mintlify/installation.mdx). pip picks the
 matching manylinux wheel and falls back to the pure one elsewhere, which can
 import mstar but cannot serve until the extension and `mstar-server` are built
-(docs/mintlify/installation.mdx). Releases up to 0.2.1 have no Rust wheels.
+(docs/mintlify/installation.mdx). Releases up to 0.2.1 have no Rust wheels;
+0.3.0 is the first with them.
 
 - **Compiler.** `rust-toolchain.toml` at the repo root pins the Rust version
   for CI, the release wheels and local builds. Bump it there.
@@ -90,7 +92,7 @@ packages carry the same version in `packaging/aliases/*/pyproject.toml`. To
 release:
 
 1. Bump the version in all three pyproject files and land it on `main`.
-2. Publish a GitHub Release with a matching tag (e.g. `v0.2.1`). The workflow
+2. Publish a GitHub Release with a matching tag (e.g. `v0.3.0`). The workflow
    refuses a tag that does not match the version.
 3. The `Publish to PyPI` workflow builds the engine and the alias packages
    and uploads them over Trusted Publishing (OIDC, no token stored in the

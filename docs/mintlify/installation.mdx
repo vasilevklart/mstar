@@ -68,7 +68,7 @@ source .venv/bin/activate
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
 ```
 
-The distribution is `mstar-ai`; the import package is `mstar`. PyPI has 0.2.1, whose wheels have neither `mstar_rust` nor `mstar-server`, and its `mstar serve` knows 14 of the 61 model keys. Install from source until a newer release is out. The alias names `mstar-project` and `mstar-serve` forward only some extras, so install `mstar-ai`.
+The distribution is `mstar-ai`; the import package is `mstar`. `mstar-project` and `mstar-serve` are alias packages that install `mstar-ai` and forward every extra under the same name. 0.3.0 has Linux wheels for CPython 3.12 to 3.14 (x86_64 and aarch64), which carry the `mstar_rust` extension and `mstar-server`, so this install serves without a Rust build. Anywhere else pip installs a pure-Python wheel that imports but cannot serve; install from source there. A checkout also has what landed on `main` after the release.
 
 Coming from 0.2.1? [Upgrading to 0.3.0](/upgrading) lists what breaks for a deployment, a client or out-of-tree model code, and what to do about each change.
 
@@ -90,6 +90,11 @@ The Extra column of [Supported models](/models#matrix) names the extra each mode
 | `all` | Most model extras in one environment. |
 
 `all` includes `audio`, `vad`, `audioseal`, `ruff` and `pytest`, and requires `transformers>=5.18`. It leaves out `metrics`, `eval`, `dynamo`, `bagel_xpu`, the torch pins of `asr`, and packages only Chatterbox and Chatterbox Multilingual use; add the model's own extra for those, for example `-e ".[all,chatterbox]"`. Command A+ also needs `huggingface-hub>=1.5` from `command_a_plus`.
+
+Two packages don't install on every Python that M\* supports, so their extras leave them out there instead of making pip fall back to an older `mstar-ai`:
+
+- misaki, Kokoro's G2P, declares support only below Python 3.13. On 3.13 and 3.14, `kokoro` and `all` leave it out, and Kokoro serves only requests that pass `phonemes` ([Kokoro](/models/kokoro#serve)). Serve Kokoro from Python 3.12.
+- tensordict 0.10.0, which only the Waypoint parity tests use, has no Python 3.14 wheel. On 3.14, `waypoint` and `all` leave it out; Waypoint still serves.
 
 The `asr` extra pins torch 2.10, torchaudio 2.10 and torchcodec 0.10, so it moves the environment's torch to 2.10.
 
@@ -186,7 +191,7 @@ python -c "from mstar.api_server.rust_frontend import find_server_binary; print(
 python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.device_count())"
 ```
 
-The first fails on a PyPI 0.2.1 install, so it tells that install from a checkout, which reports the same version number. The second prints the `mstar-server` that `mstar serve` will run, or the error it would stop with. The third should show a CUDA build of torch and enough GPUs for your config (on XPU, use `torch.xpu.device_count()`). Then serve a model and check [`/health`](/quickstart#check-health).
+The first fails on an install without the extension: the pure-Python wheel, or PyPI's 0.2.1. The second prints the `mstar-server` that `mstar serve` will run, or the error it would stop with. The third should show a CUDA build of torch and enough GPUs for your config (on XPU, use `torch.xpu.device_count()`). Then serve a model and check [`/health`](/quickstart#check-health).
 
 ## Troubleshooting {#troubleshooting}
 
