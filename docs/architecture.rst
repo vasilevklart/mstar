@@ -153,7 +153,13 @@ level for the models whose captures pin it, such as Orpheus.
 
 Paged attention needs AMD's FlashInfer build at a power-of-two page size of 64 or less,
 where AITER's kernel reads past a row's last token without masking it. The default page
-size is 128.
+size is 128. ``auto`` also takes AMD's FlashInfer build for an attention with a sliding
+window (declared, or kept by its cache), an ``sm_scale``, a ``context_parallel`` cache or
+a node whose steps split over SP ranks; without the build, these stop the server at
+startup with an error naming ``amd-flashinfer``. A non-causal step with several queries
+per row and block-causal ragged attention need it only once they run, so a missing build
+stops them at capture warmup if their walk is captured, and otherwise at the first request
+that reaches them.
 
 Accelerator graphs capture as on NVIDIA. AITER's chunked GDN prefill cannot be captured,
 so Qwen3.5's prefill buckets up to ``linear_attn.max_captured_prefill_tokens`` (512 by
