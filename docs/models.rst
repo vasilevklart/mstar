@@ -775,6 +775,7 @@ reproduces across server processes and the cold start more than halves. One-row
 decode pays for that at the larger sizes (c=1 at 9B on B300: 270 against 286 tok/s;
 at 27B TP4 on H200: 151 against 169) and gains at 4B on B300 (372 against 353); from
 c=4 up it makes no difference.
+
 On AMD GPUs the gated DeltaNet layers run AITER's kernels (``linear_attn.backend:
 auto``): FlyDSL decode, a chunked eager prefill, and for captured prefill
 buckets up to ``linear_attn.max_captured_prefill_tokens`` (512 by default) a
