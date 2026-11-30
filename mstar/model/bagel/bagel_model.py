@@ -1470,6 +1470,16 @@ class BagelModel(Model):
             for key in IMAGE_KNOBS:
                 if model_kwargs.get(key) is not None:  # an explicit null is the default
                     params[key] = model_kwargs[key]
+
+        # The first output selects the plan. Only an image plan with reasoning also produces text.
+        distinct = tuple(dict.fromkeys(output_modalities))
+        image_with_reasoning = distinct == ("image", "text") and params["think_mode"]
+        if distinct not in (("text",), ("image",)) and not image_with_reasoning:
+            asked = ", ".join(output_modalities) or "none"
+            raise ValueError(
+                "BAGEL makes one output per request, text or an image (with think_mode, an image and "
+                f"its reasoning text: image, text); this request asked for {asked}"
+            )
         return params
 
     def _cfg_window(self, target_output: str, model_kwargs: dict) -> CFGWindow | None:
