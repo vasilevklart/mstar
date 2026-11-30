@@ -780,7 +780,12 @@ auto``): FlyDSL decode, a chunked eager prefill, and for captured prefill
 buckets up to ``linear_attn.max_captured_prefill_tokens`` (512 by default) a
 sequential kernel; text and vision prefill buckets above that run eagerly. Prefix
 caching is off for these layers on AMD GPUs: AITER's kernels keep no state checkpoints,
-so the recurrent pool keeps no snapshot slots and the node's caches stay shut.
+so the recurrent pool keeps no snapshot slots and the node's caches stay shut. Their steps
+don't split over SP ranks either: AITER's prefill updates the state pool in place only
+where it is contiguous, which a block of heads isn't, and has no chunked kernel to hand
+state on with, so an ``llm_shard`` ``exchange`` that splits steps (``ulysses`` or
+``all_gather``) is refused at startup. With KV stored by position and the default
+``exchange``, steps run copied and are not refused.
 
 ``temperature``, ``top_p``, ``max_tokens`` and ``seed`` are the standard fields.
 ``top_k``, ``min_p``, ``repetition_penalty``, ``penalize_prompt`` and
