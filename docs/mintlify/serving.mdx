@@ -42,7 +42,7 @@ Common flags:
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--gpus` | unchanged | Sets `CUDA_VISIBLE_DEVICES`, for example `0,1`. |
+| `--gpus` | unchanged | Sets `CUDA_VISIBLE_DEVICES`, for example `0,1`, and on ROCm `HIP_VISIBLE_DEVICES` too ([Picking GPUs](/hardware#amd-gpus)). |
 | `--port` | `8000` | HTTP port. |
 | `--host` | `0.0.0.0` | Bind address. |
 | `--api-key` | `MSTAR_API_KEY`, else none | Require a bearer key on every route but `/health` and `/metrics` ([API key](/serving#api-key)). |
@@ -91,7 +91,7 @@ To run a config without `mstar serve`, call `mstar-serve`. It defaults to RDMA t
 mstar-serve --config my_qwen.yaml --tensor-comm-protocol SHM
 ```
 
-`mstar-serve` has no `--gpus` or `-O`; set `CUDA_VISIBLE_DEVICES` and `MSTAR_COMPILE_LEVEL` instead. Its `--upload-dir` defaults to `/tmp/mstar_uploads`, one directory for every user on the host.
+`mstar-serve` has no `--gpus` or `-O`; set `CUDA_VISIBLE_DEVICES` (and `HIP_VISIBLE_DEVICES` on ROCm) and `MSTAR_COMPILE_LEVEL` instead. Its `--upload-dir` defaults to `/tmp/mstar_uploads`, one directory for every user on the host.
 
 ## Config files {#config-files}
 

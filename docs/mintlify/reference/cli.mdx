@@ -44,7 +44,7 @@ It prints example calls for the model before the model loads. The server accepts
 mstar-serve --config <yaml> [options]
 ```
 
-It takes the flags of `mstar serve` except `model`, `--gpus` and `-O` (set `CUDA_VISIBLE_DEVICES` and `MSTAR_COMPILE_LEVEL` instead), plus `--mooncake-port`. These differ:
+It takes the flags of `mstar serve` except `model`, `--gpus` and `-O` (set `CUDA_VISIBLE_DEVICES`, and `HIP_VISIBLE_DEVICES` on ROCm, and `MSTAR_COMPILE_LEVEL` instead), plus `--mooncake-port`. These differ:
 
 | Flag | Default | Meaning |
 |---|---|---|
