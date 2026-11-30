@@ -138,6 +138,19 @@ class LinearAttnSpec(NodeResourceSpec):
         if shard.axis == 1 or shard.stripe_pool is not None:
             how = "each row (axis 1)" if shard.axis == 1 else f"by KV {shard.stripe_pool!r}'s stored positions"
             return [f"{name} splits a step's rows into contiguous pieces, and node {node!r}'s shard splits {how}"]
+        if self.config.variant is LinearAttnVariant.GDN:
+            from mstar.engine.resources.linear_attn.base import resolve_linear_attn_backend
+
+            # from the torch build, as every process answers (`restore_refusal` too)
+            if resolve_linear_attn_backend(self.config.backend) is LinearAttnBackend.AITER:
+                # AITER's prefill raises on a non-contiguous initial_state when it updates it in place,
+                # and has no chunked kernel to hand state on with
+                return [
+                    f"{name} runs AITER's GDN kernels, which update the state pool in place only where it is "
+                    "contiguous (a Ulysses block of heads isn't) and have no chunked kernel to hand state on "
+                    f"with, so node {node!r} can't split its steps: run it on TP ranks alone, or on FlashInfer's "
+                    "GDN kernels (linear_attn.backend: flashinfer) where they exist"
+                ]
         hands_state = self.split_exchange(pool, tp, sp) == "state_passing"
         if hands_state and sp >= 3 and self.config.variant is not LinearAttnVariant.MAMBA2:
             dk, dv = _unsharded_head_dims(pool)

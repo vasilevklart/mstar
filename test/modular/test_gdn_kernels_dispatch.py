@@ -52,7 +52,8 @@ from mstar.engine.resources.recurrent import (
     RecurrentStateConfig,
     RecurrentStateSpec,
 )
-from mstar.engine.resources.spec import CombinedSplit
+from mstar.engine.resources.sequence_shard import SeqShardSpec, sequence_parallel_refusals
+from mstar.engine.resources.spec import CombinedSplit, resolve_spec_dependencies
 from mstar.engine.resources.step import SlotLease
 from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform, XpuPlatform
 
@@ -389,6 +390,50 @@ def test_a_split_walk_on_flashinfer_skips_only_the_decode_halfs_norm(on_platform
     twin = mixed._decode._kernel._kernels
     assert (twin.qk_l2norm, twin.sm_scale, twin.has_sink) == (False, 0.05, True)
     assert manager._kernels.qk_l2norm
+
+
+# --- split steps over SP ranks ---------------------------------------------------
+
+
+def _split_node(backend=LinearAttnBackend.AUTO) -> dict:
+    """Qwen3.5's GDN pool and resource on ``llm``, behind a sequence shard of packed tokens."""
+    return resolve_spec_dependencies([
+        pool_spec(),
+        LinearAttnSpec(
+            BACKEND, {"llm"},
+            LinearAttnConfig(recurrent_state=POOL, variant=LinearAttnVariant.GDN, backend=backend),
+        ),
+        SeqShardSpec("shard", {"llm"}, ("main",), 0),
+    ])
+
+
+@pytest.mark.parametrize(("sp", "exchange"), [(2, "ulysses"), (3, "state_passing")])
+def test_aiter_refuses_every_split_step_at_startup(on_platform, monkeypatch, sp, exchange):
+    """AITER's prefill updates the pool in place only where the state is contiguous, which a
+    Ulysses block of heads isn't, and state passing needs FlashInfer's chunked kernel. So on a
+    ROCm build the spec refuses both exchanges before anything is built, on a process that sees
+    no GPU too."""
+    on_platform(CpuPlatform())
+    monkeypatch.setattr(torch.version, "hip", "6.4")
+    specs = _split_node()
+    linear = specs[BACKEND]
+    assert linear.split_exchange(specs[POOL].config, 1, sp) == exchange
+    (refusal,) = linear.split_step_refusals("llm", specs["shard"], 1, sp, specs)
+    assert "runs AITER's GDN kernels" in refusal and "node 'llm' can't split its steps" in refusal
+    # the engine's and the validator's startup check
+    assert refusal in sequence_parallel_refusals(specs.values(), "llm", 1, sp)
+
+
+@pytest.mark.parametrize(("hip", "backend"), [
+    (None, LinearAttnBackend.AUTO), (None, LinearAttnBackend.FLASHINFER), ("6.4", LinearAttnBackend.FLASHINFER),
+], ids=["cuda-auto", "cuda-flashinfer", "rocm-flashinfer"])
+@pytest.mark.parametrize("sp", [2, 3], ids=["ulysses", "state_passing"])
+def test_gdn_on_flashinfer_takes_split_steps(on_platform, monkeypatch, hip, backend, sp):
+    on_platform(CpuPlatform())
+    monkeypatch.setattr(torch.version, "hip", hip)
+    specs = _split_node(backend)
+    assert specs[BACKEND].split_step_refusals("llm", specs["shard"], 1, sp, specs) == []
+    assert sequence_parallel_refusals(specs.values(), "llm", 1, sp) == []
 
 
 # --- Mamba-2 ---------------------------------------------------------------------
