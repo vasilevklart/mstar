@@ -143,6 +143,11 @@ class _DenseRaggedPrefillBase(_RaggedPrefillBase):
         if not self.accelerator_graph:
             return out
         self._check_rows(q.shape[0])
+        # the zeroing goes by flat offset, and at a head dim that isn't a multiple of 8
+        # AITER's varlen returns a slice of its padded output: copied whole there, and at
+        # any other head dim, already contiguous, the graph records the zeroing alone
+        if not out.is_contiguous():
+            out = out.contiguous()
         return zero_unplanned_rows(out, self._qo_indptr_buf)
 
 

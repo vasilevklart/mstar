@@ -215,6 +215,43 @@ def test_a_ragged_wrapper_does_not_replan_an_unchanged_layout(monkeypatch):
     assert len(planned) == 4
 
 
+def test_a_captured_dense_step_at_a_head_dim_aiter_pads_zeroes_a_contiguous_output(monkeypatch):
+    """On ROCm the DENSE wrappers run AITER's varlen, which pads a head dim that isn't a
+    multiple of 8 and returns a slice of its padded output. The flat zeroing of a captured
+    step can't take that slice, so the step copies it whole first, and keeps the kernel's
+    values."""
+    import mstar.engine.resources.attn.ragged.dense_wrappers as dw
+
+    def padding_varlen(q, k, v, cu_q, cu_k, max_q, max_k, causal, softmax_scale):
+        # as `aiter.flash_attn_varlen_func`: up to a multiple of 8, then sliced back
+        d = q.shape[-1]
+        return torch.nn.functional.pad(q * 2, [0, -d % 8])[..., :d]
+
+    def zero_rows_from_total(out, qo_indptr):
+        # `zero_unplanned_rows` in torch (the Triton one needs a GPU), which zeroes by
+        # flat offset and so takes a contiguous output only
+        assert out.is_contiguous(), "the tail is zeroed by flat offset"
+        out[int(qo_indptr[-1]):] = 0
+        return out
+
+    # ROCm as the wrappers see it: no FA3, AITER's varlen
+    rocm = SimpleNamespace(is_rocm=lambda: True, arch=lambda device=None: "gfx942")
+    monkeypatch.setattr(dw, "current_platform", rocm)
+    monkeypatch.setattr(dw, "flash_attn_func", None)
+    monkeypatch.setattr(dw, "fa3_fixed_into", None)
+    monkeypatch.setattr(dw, "flash_attn_varlen_func", padding_varlen)
+    monkeypatch.setattr(dw, "zero_unplanned_rows", zero_rows_from_total)
+    w = DenseRaggedPrefillWrapper(
+        num_qo_heads=4, num_kv_heads=4, head_dim=36, max_num_segments=2, max_total_tokens=64,
+        device=torch.device("cpu"), accelerator_graph=True,
+    )
+    w.plan(torch.tensor([0, 30], dtype=torch.int32))
+    q = torch.randn(64, 4, 36, dtype=torch.bfloat16)
+    out = w.run(q, q, q)
+    assert out.shape == q.shape and out.is_contiguous()
+    assert torch.equal(out[:30], q[:30] * 2) and not out[30:].any()
+
+
 def test_cross_pair_with_both_sides_split_is_refused_at_its_first_split_step():
     # a hand-written spec: only the split step knows both labels split (load checks state-contract reads)
     from mstar.engine.resources.sequence_shard import SeqRange, SeqShardPlan

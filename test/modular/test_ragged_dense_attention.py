@@ -37,6 +37,7 @@ from mstar.engine.resources.attn.ragged.dense_wrappers import (
 )
 from mstar.engine.resources.attn.ragged.wrappers import zero_unplanned_rows
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
+from mstar.platforms import current_platform
 
 _FA3_REASON = _fa3_unavailable_reason()
 
@@ -60,10 +61,10 @@ def cu(seg_lens: list[int]) -> torch.Tensor:
     return torch.tensor(out, dtype=torch.int32)
 
 
-def qkv(total: int, seed: int = 0):
+def qkv(total: int, seed: int = 0, head_dim: int = HEAD_DIM):
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
     return tuple(
-        torch.randn(total, HEADS, HEAD_DIM, dtype=DTYPE, device=DEVICE, generator=gen)
+        torch.randn(total, HEADS, head_dim, dtype=DTYPE, device=DEVICE, generator=gen)
         for _ in range(3)
     )
 
@@ -76,7 +77,7 @@ def ref(q, k, v, cu_seqlens, causal=False):
         if end <= start:
             continue
         qs, ks, vs = (t[start:end].transpose(0, 1).unsqueeze(0).float() for t in (q, k, v))
-        o = F.scaled_dot_product_attention(qs, ks, vs, scale=HEAD_DIM ** -0.5, is_causal=causal)
+        o = F.scaled_dot_product_attention(qs, ks, vs, scale=q.shape[-1] ** -0.5, is_causal=causal)
         out[start:end] = o.squeeze(0).transpose(0, 1).to(out.dtype)
     return out
 
@@ -95,9 +96,9 @@ def wrapper(**overrides) -> DenseRaggedPrefillWrapper:
     return DenseRaggedPrefillWrapper(**kwargs)
 
 
-def graph_wrapper() -> DenseRaggedPrefillWrapper:
+def graph_wrapper(**overrides) -> DenseRaggedPrefillWrapper:
     return wrapper(
-        max_num_segments=MAX_SEGMENTS, max_total_tokens=MAX_TOKENS, accelerator_graph=True,
+        max_num_segments=MAX_SEGMENTS, max_total_tokens=MAX_TOKENS, accelerator_graph=True, **overrides,
     )
 
 
@@ -278,7 +279,7 @@ def test_an_unmeasured_architecture_or_head_dim_keeps_varlen(monkeypatch):
 
 def capture_wrapper(w):
     static = tuple(
-        torch.zeros(MAX_TOKENS, HEADS, HEAD_DIM, dtype=DTYPE, device=DEVICE) for _ in range(3)
+        torch.zeros(MAX_TOKENS, HEADS, w.head_dim, dtype=DTYPE, device=DEVICE) for _ in range(3)
     )
     w.plan(cu([MAX_TOKENS // MAX_SEGMENTS] * MAX_SEGMENTS))
     stream = torch.cuda.Stream()
@@ -296,7 +297,7 @@ def capture_wrapper(w):
 
 def replay(w, graph, static, out, seg_lens, seed=0):
     total = sum(seg_lens)
-    q, k, v = qkv(total, seed=seed)
+    q, k, v = qkv(total, seed=seed, head_dim=w.head_dim)
     layout = cu(seg_lens)
     w.plan(layout)
     for buf, real in zip(static, (q, k, v), strict=True):
@@ -329,6 +330,20 @@ def test_graph_replay_zeros_rows_past_the_layout():
     total = sum(seg_lens)
     close(*replay(w, graph, static, out, seg_lens, seed=1))
     assert (out[total:] == 0).all()
+
+
+def test_a_captured_step_at_a_head_dim_aiter_pads_replays_and_zeros_past_the_layout():
+    """AITER's varlen pads head dim 100 to 104 and returns a slice of its padded output,
+    which a captured step copies whole before zeroing the rows past its plan."""
+    if not current_platform.is_rocm():
+        pytest.skip("FA3 takes a head dim in multiples of 8 only")
+    w = graph_wrapper(head_dim=100)
+    graph, static, out = capture_wrapper(w)
+    assert out.is_contiguous()
+    close(*replay(w, graph, static, out, [128] * 4))
+    seg_lens = [100, 60, 30, 0]
+    close(*replay(w, graph, static, out, seg_lens, seed=1))
+    assert (out[sum(seg_lens):] == 0).all()
 
 
 @pytest.mark.parametrize("first_zero", [0, 190, 191, MAX_TOKENS], ids=["all", "mid", "unaligned", "none"])
