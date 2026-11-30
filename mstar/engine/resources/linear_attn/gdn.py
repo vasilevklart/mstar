@@ -373,7 +373,10 @@ class GDNManager(LinearAttnManager):
         """A split step's prompt rows by head (``sequence_shard.ulysses``): every token of a block
         of heads, the chunked half run on it over the replica's block of the state, and the
         block's final states gathered into every replica. The decode run's tokens ride the
-        exchange; the chunked half (planned eagerly past the run) doesn't read them."""
+        exchange; the chunked half (planned eagerly past the run) doesn't read them. FlashInfer's
+        kernels only: the block is a view strided along heads, which AITER's prefill won't update
+        in place, and the spec refuses every split step on AITER at startup
+        (`LinearAttnSpec.split_step_refusals`)."""
         group = split.seq_range.group
         heads = state_layer.shape[1] // group.world_size
         lo, hi = group.rank * heads, (group.rank + 1) * heads
