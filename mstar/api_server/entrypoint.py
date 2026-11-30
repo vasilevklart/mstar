@@ -28,10 +28,12 @@ import torch
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from mstar.api_server import media_io, ws_frames
 from mstar.api_server.auth import (
@@ -2250,6 +2252,36 @@ async def request_validation_error(request: Request, exc: RequestValidationError
             }},
         )
     return JSONResponse(status_code=400, content={"detail": jsonable_encoder(exc.errors())})
+
+
+NO_ROUTE = (
+    "no route serves this path: this server takes POST /generate and the /v1 routes its model's OpenAI adapter "
+    "serves (GET /v1/models names the model)"
+)
+
+
+# Plain HTTP requests to these WebSocket routes get Starlette's default 404 on both frontends.
+SOCKET_PATHS = frozenset({"/", "/generate/ws", "/v1/realtime"})
+
+
+def _route_path(path: str, root: str) -> str:
+    """Strip the configured prefix at a path boundary. A bare prefix routes to the root socket."""
+    rest = path[len(root):] if root and path.startswith(root) else None
+    if rest == "":
+        return "/"
+    return rest if rest and rest.startswith("/") else path
+
+
+@app.exception_handler(404)
+async def no_route(request: Request, exc: StarletteHTTPException):
+    # Axum matches the raw URI, so an encoded slash does not name a WebSocket route.
+    raw_path = request.scope.get("raw_path")
+    path = raw_path.decode("ascii", "surrogateescape") if raw_path is not None else request.scope["path"]
+    if "endpoint" in request.scope or _route_path(path, request.scope.get("root_path", "")) in SOCKET_PATHS:
+        return await http_exception_handler(request, exc)
+    return openai_error(404, NO_ROUTE)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -2263,6 +2295,7 @@ api_server: APIServer | None = None
 # Mount the OpenAI-compatible routes (/v1/*) alongside the native /generate.
 # The router resolves the loaded model's adapter lazily per request, so models
 # without an adapter simply return a 404 there and keep working via /generate.
+from mstar.api_server.openai.router import _error as openai_error  # noqa: E402
 from mstar.api_server.openai.router import router as openai_router  # noqa: E402
 
 app.include_router(openai_router)

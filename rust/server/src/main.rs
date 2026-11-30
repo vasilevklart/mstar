@@ -235,6 +235,8 @@ async fn main() {
         .route("/generate/ws", any(ws::generate::generate_ws))
         .route("/v1/realtime", any(realtime::realtime))
         .merge(api)
+        // inside the key check and the refusal counter, which labels it `unmatched`
+        .fallback(not_found)
         .layer(DefaultBodyLimit::max(body_limit_mb << 20))
         .layer(axum::middleware::from_fn_with_state(
             api_key,
@@ -467,6 +469,16 @@ fn is_length_limit(e: &axum::Error) -> bool {
         source = err.source();
     }
     false
+}
+
+/// The 404 of a path no route serves says what a client can call instead; the Python frontend's (entrypoint.py
+/// `NO_ROUTE`) says the same, as test_serving_metrics and test_rust_frontend check.
+const NO_ROUTE: &str = "no route serves this path: this server takes POST /generate and the /v1 routes its \
+    model's OpenAI adapter serves (GET /v1/models names the model)";
+
+/// A path no route serves: a 404 in the OpenAI envelope, where axum's own has an empty body.
+async fn not_found() -> Response {
+    error(404, NO_ROUTE, error_type(404))
 }
 
 fn error(status: u16, message: &str, type_: &str) -> Response {

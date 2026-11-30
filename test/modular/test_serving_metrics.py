@@ -407,6 +407,31 @@ def _in_flight_id(served, client):
     return client.post("/generate", data={"text": "hi", "request_id": "X"}, headers=_KEY)
 
 
+def test_a_path_no_route_serves_is_a_404_saying_what_to_call():
+    client = TestClient(entrypoint.app)
+    for reply in (client.post("/v1/completions?x=1", json={}), client.get("/generate%2Fws")):
+        assert reply.status_code == 404
+        assert reply.json() == {"error": {
+            "message": "no route serves this path: this server takes POST /generate and the /v1 routes its model's "
+                       "OpenAI adapter serves (GET /v1/models names the model)",
+            "type": "invalid_request_error", "code": 404,
+        }}
+    # /healthz raises its own 404 unless the server has an openpi policy.
+    assert client.get("/healthz").json() == {"detail": "Not Found"}
+    for socket in ("/", "/generate/ws", "/v1/realtime"):
+        assert client.get(socket).json() == {"detail": "Not Found"}, socket
+
+
+@pytest.mark.parametrize(("path", "root", "routed"), [
+    ("/tenant/v1/realtime", "/tenant", "/v1/realtime"),
+    ("/tenant", "/tenant", "/"),  # the bare prefix: mstar-server routes it to the openpi socket at "/"
+    ("/tenantx/a", "/tenant", "/tenantx/a"),
+    ("/a", "", "/a"),
+])
+def test_a_route_path_drops_the_root_path_as_mstar_server_does(path, root, routed):
+    assert entrypoint._route_path(path, root) == routed
+
+
 @pytest.mark.parametrize("send,status,route", [
     (lambda s, c: c.post("/generate", data={"text": "hi"}), 401, "/generate"),
     (lambda s, c: c.post("/no/such/route"), 401, "unmatched"),

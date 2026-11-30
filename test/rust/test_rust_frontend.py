@@ -388,6 +388,23 @@ def test_malformed_json_body_is_400_in_the_openai_envelope(stack):
     assert body["error"]["type"] == "invalid_request_error"
 
 
+def test_both_frontends_return_the_same_hint_for_unmatched_routes(stack):
+    pytest.importorskip("fastapi")
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from mstar.api_server import entrypoint
+
+    port, *_ = stack
+    with TestClient(entrypoint.app) as python, httpx.Client(base_url=f"http://127.0.0.1:{port}") as rust:
+        for method, path in (("POST", "/v1/completions?x=1"), ("GET", "/generate%2Fws")):
+            py = python.request(method, path)
+            rs = rust.request(method, path)
+            assert py.status_code == rs.status_code == 404, path
+            assert py.json() == rs.json(), path
+            assert "POST /generate" in py.json()["error"]["message"], path
+
+
 def test_refused_ingest_is_a_400_not_a_hang(stack):
     port, stub, _bridge, _proc = stack
     with pytest.raises(urllib.error.HTTPError) as e:
@@ -1384,7 +1401,7 @@ def test_refusals_reach_the_api_server_registry():
     with _model_stack("qwen3_omni", stub, env=env) as (port, _up):
         assert call("POST", "/v1/chat/completions", chat, headers={}) == 401
         assert call("GET", "/no/such/route", headers={}) == 401
-        assert call("GET", "/no/such/route") == 404
+        assert call("POST", "/v1/completions?x=1", b"{}") == 404
         assert call("GET", "/generate") == 405
         assert call("POST", "/v1/chat/completions", b"x" * 2**21) == 413
         assert call("POST", "/v1/chat/completions", b"{not json") == 400
