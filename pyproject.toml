@@ -12,7 +12,9 @@ name = "mstar-ai"
 version = "0.3.0"
 description = "Multimodal inference engine"
 readme = "README.md"
-license = {file = "LICENSE"}
+# PEP 639: the SPDX expression, where {file = ...} put the whole text in the License field. LICENSE and the
+# Linux wheels' LICENSES-THIRD-PARTY-*.txt reach dist-info/licenses through setuptools' default license-file glob.
+license = "Apache-2.0"
 requires-python = ">=3.12"
 authors = [{name = "mstar-project"}]
 keywords = ["inference", "multimodal", "llm", "serving", "engine"]
