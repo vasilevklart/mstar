@@ -46,18 +46,25 @@ AMD preview. M\* runs on AMD Instinct MI300X and MI325X (`gfx942`) through PyTor
 
 ### Models in the preview {#amd-models}
 
+These keys have been served on an MI300X or an MI325X, one GPU each, on their default configs unless the row names one:
+
 | Model keys | On AMD GPUs |
 |---|---|
-| `qwen3_5_0.8b`, `qwen3_5_2b`, `qwen3_5_4b`, `qwen3_5_9b` | Text and image input. Prefix caching is off, because AITER's gated DeltaNet kernels keep no state checkpoints. |
-| `qwen3_tts`, `qwen3_tts_1p7b`, `qwen3_tts_voicedesign` | Speech from text. |
-| `qwen3_omni` | Text and image input, text and speech output. |
-| `flux2_klein`, `z_image_turbo` | Images from text, and FLUX.2 klein's edits. |
+| `qwen3_5_0.8b` | Text input. Prefix caching is off, because AITER's gated DeltaNet kernels keep no state checkpoints. |
+| `qwen3_tts` | Speech from text. |
+| `orpheus` | Speech from text. |
+| `qwen3_omni`, on `configs/qwen3omni_colocated.yaml` | Text input, text and speech output, on one GPU. |
+| `whisper_large` | Transcription of WAV uploads, and of FLAC, OGG and MP3, which go through the same decoder. |
+| `flux2_klein`, `z_image_turbo` | Images from text. |
+| `wan22` | Video from text. |
 
-Other keys are not part of the preview. Not in it yet:
+Other keys are not part of the preview. Not run on an AMD GPU yet: `qwen3_5_2b`, `qwen3_5_4b`, `qwen3_5_9b`, `qwen3_tts_1p7b` and `qwen3_tts_voicedesign`, which share an architecture with keys above; `qwen3_omni` on its default config; image input to Qwen3.5 and Qwen3-Omni; and FLUX.2 klein's edits.
 
-- Audio and video input, so the speech recognition models, `qwen3_tts_base` and audio or video requests to the models above. Media decoding goes through torchcodec, which has no ROCm build.
+Not in the preview yet:
+
+- Video input, and audio uploads in containers other than WAV, FLAC, OGG and MP3. Those decode through torchcodec, which has no ROCm build. WAV, FLAC, OGG and MP3 decode with libsndfile (`soundfile`).
 - AITER's fused MoE kernels. MoE layers run M\*'s Triton kernels.
-- The fused TP all-reduce and RMSNorm on AITER. AITER's release wheels round to bf16 by truncation on `gfx942` and fail the server's startup check, so TP runs RCCL and then a separate norm.
+- Tensor parallelism. No TP config has been run on an AMD GPU yet.
 - Speculative decoding.
 - MI355X (`gfx950`).
 - Configs with `mps: true`, which most `_split` configs and `minicpm_o.yaml` set to share one GPU between workers. They are refused off NVIDIA.
@@ -75,7 +82,7 @@ Each engine resource picks its kernels when the server builds it. A resource who
 | Dense attention (`backend: dense`) | FlashAttention-3 (`fa3-fwd`) | AITER's `flash_attn_varlen_func` |
 | Gated DeltaNet (Qwen3.5) | FlashInfer | AITER, with FlyDSL for decode |
 | RMSNorm, fused add and RMSNorm, RoPE, sampling | FlashInfer | AMD's FlashInfer build |
-| TP all-reduce, add and RMSNorm | FlashInfer's fused all-reduce | RCCL, then a separate norm |
+| TP all-reduce, add and RMSNorm | FlashInfer's fused all-reduce | Not run on AMD GPUs yet |
 | MoE routed experts | M\*'s Triton kernels and tuned tables | The same Triton kernels, with tables for MI300X and MI325X |
 
 A backend named in the config is used as named, and one that cannot run on the platform stops the server at startup. When neither AITER nor AMD's FlashInfer imports, the worker stops at startup and names what to install.

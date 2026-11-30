@@ -198,7 +198,7 @@ END
 uv pip install -c rocm-constraints.txt --overrides rocm-overrides.txt -e ".[all,qwen3_tts]"
 ```
 
-The never-true marker drops a package from the resolution. Pick the extras for the models you serve ([Supported models](/models#matrix)), but leave out `asr`, which pins torch 2.10.
+The never-true marker drops a package from the resolution. Pick the extras for the models you serve ([Supported models](/models#matrix)), but leave out `asr`, which pins torch 2.10. `all` already brings what Whisper needs to read audio uploads (soundfile, torchaudio, transformers).
 
 | Package left out | Why | Instead |
 |---|---|---|
@@ -206,7 +206,7 @@ The never-true marker drops a package from the resolution. Pick the extras for t
 | `flashinfer-python` | Upstream FlashInfer builds its kernels with `nvcc` | `amd-flashinfer` ([Step 4](#rocm-flashinfer)) |
 | `triton` | PyPI's build is for NVIDIA and would replace the `triton` module torch brings | `triton-rocm`, installed with torch |
 | `mooncake-transfer-engine` | Links the CUDA runtime | SHM tensor transport, the `mstar serve` default, on one node |
-| `torchcodec` | Its wheels link the CUDA runtime | None: audio and video input are not in the preview |
+| `torchcodec` | Its wheels link the CUDA runtime | soundfile, for WAV, FLAC, OGG and MP3 uploads. Video input and other audio containers are not in the preview |
 | `vllm-xpu-kernels` | Intel GPUs only | |
 
 `flash-attn` and `flash-attn-4` ([Manual installs](#manual-installs)) have no ROCm build that M\* uses. Skip them, and install `qwen-tts` from that table as on NVIDIA.
