@@ -8,6 +8,7 @@ description: "Install M* and configure model dependencies, accelerators, and ten
 - **Python 3.12+**.
 - **Linux with an NVIDIA GPU** and a recent **CUDA** toolkit for the GPU model families, or **Intel GPUs with XPU PyTorch** for BAGEL (see [Using Docker image on Intel GPU](/installation#using-docker-image-on-intel-gpu)). A CPU-only machine can exercise the graph/worker plumbing in *dummy mode* (submodules return `None`) for development and the modular tests, but not real model inference.
 - Enough GPU memory for the model you intend to serve — several families (e.g. BAGEL-7B, Qwen3-Omni-30B) are multi-GPU-class models.
+- AMD Instinct MI300X and MI325X are an AMD preview with their own install ([AMD GPUs (ROCm)](/installation#rocm)).
 
 ## Install from PyPI {#install-from-pypi}
 
@@ -270,6 +271,167 @@ uv pip install -e ".[all]" "torchcodec==0.10.*"
 ```
 
 Check your driver's CUDA version with `nvidia-smi` and pick the closest build at [https://pytorch.org/get-started/locally/](https://pytorch.org/get-started/locally/). Keep all three packages on the same `2.10` / `0.25` line — `torchvision` and `torchaudio` are versioned in lockstep with `torch`. `torchcodec` doesn't declare its `torch` version, so the resolver otherwise picks the newest release (0.17 at the time of writing), which fails to load next to torch 2.10; 0.10 is the release built against it. The `[asr]` extra pins that set itself (`torch` 2.10 with `torchaudio` 2.10 and `torchcodec` 0.10, as in the Docker images), so installing it puts `torch` on 2.10.
+
+## AMD GPUs (ROCm) {#rocm}
+
+AMD preview, for AMD Instinct MI300X and MI325X (`gfx942`) only. [Running on AMD GPUs](/models#running-on-amd-gpus) lists the models it covers. Model code and configs are the same as on NVIDIA; the GPU libraries differ.
+
+| Component | Version |
+|---|---|
+| ROCm | 7.2.x on the host (7.2.0 and 7.2.4 were used), with the amdgpu driver from that release. torch brings its own HIP runtime, RCCL, hipBLASLt and MIOpen. The host's ROCm provides `hipcc`, which AITER, AMD's FlashInfer and the MoE align op use to build kernels at run time. |
+| PyTorch | `torch 2.12.1+rocm7.2`, `torchvision 0.27.1+rocm7.2`, `torchaudio 2.11.0+rocm7.2` and torch's Triton, `triton-rocm 3.7.1` |
+| AITER | `amd-aiter 0.1.25`, the release wheel for ROCm 7.2, with `flydsl 0.3.4.1` |
+| FlashInfer | `amd-flashinfer 0.6.18+amd.2`, AMD's ROCm fork. It installs as `flashinfer`. |
+| pybind11 | 3.0.x |
+
+### Step 1: ROCm and torch {#rocm-torch}
+
+Put the host's ROCm on `PATH`, so the run-time kernel builds find `hipcc`, then install torch from PyTorch's ROCm index. Do not pass `--torch-backend=auto` or export `UV_TORCH_BACKEND` for these installs.
+
+```bash
+ROCM=/opt/rocm-7.2.0   # your ROCm 7.2.x
+export ROCM_PATH=$ROCM ROCM_HOME=$ROCM PATH=$ROCM/bin:$PATH
+
+git clone https://github.com/mstar-project/mstar.git
+cd mstar
+uv venv --python 3.12 --seed
+source .venv/bin/activate
+uv pip install torch==2.12.1 torchvision==0.27.1 torchaudio==2.11.0 \
+    --index-url https://download.pytorch.org/whl/rocm7.2
+```
+
+On a host with another ROCm (DigitalOcean's MI325X image ships ROCm 7.14), run every step inside AMD's `rocm/dev-ubuntu-24.04:7.2.4-complete` container and set `ROCM=/opt/rocm-7.2.4`. Pass the GPUs through with AMD's usual flags, `docker run --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host`.
+
+### Step 2: M\* without the CUDA-only packages {#rocm-mstar}
+
+Several extras pull in CUDA builds (table below). A uv overrides file leaves them out, and a constraints file keeps the extras from replacing the ROCm torch:
+
+```bash
+cat > rocm-constraints.txt <<'END'
+torch==2.12.1+rocm7.2
+torchvision==0.27.1+rocm7.2
+torchaudio==2.11.0+rocm7.2
+triton-rocm==3.7.1
+pybind11==3.0.4
+END
+
+cat > rocm-overrides.txt <<'END'
+fa3-fwd; sys_platform == "never"
+flashinfer-python; sys_platform == "never"
+triton; sys_platform == "never"
+mooncake-transfer-engine; sys_platform == "never"
+torchcodec; sys_platform == "never"
+vllm-xpu-kernels; sys_platform == "never"
+END
+
+uv pip install -c rocm-constraints.txt --overrides rocm-overrides.txt -e ".[all,qwen3_tts]"
+```
+
+The never-true marker drops a package from the resolution. Pick the extras for the models you serve ([Optional dependencies](/installation#optional-dependencies)), but leave out `asr`, which pins torch 2.10. `all` already brings what Whisper needs to read audio uploads (soundfile, torchaudio, transformers).
+
+| Package left out | Why | Instead |
+|---|---|---|
+| `fa3-fwd` | FlashAttention-3 for Hopper, a CUDA binary | AITER's `flash_attn_varlen_func` for dense attention |
+| `flashinfer-python` | Upstream FlashInfer builds its kernels with `nvcc` | `amd-flashinfer` ([Step 4](/installation#rocm-flashinfer)) |
+| `triton` | PyPI's build is for NVIDIA and would replace the `triton` module torch brings | `triton-rocm`, installed with torch |
+| `mooncake-transfer-engine` | Links the CUDA runtime | SHM tensor transport, the `mstar serve` default, on one node |
+| `torchcodec` | Its wheels link the CUDA runtime | soundfile, for WAV, FLAC, OGG and MP3 uploads. Video input and other audio containers are not in the preview |
+| `vllm-xpu-kernels` | Intel GPUs only | |
+
+`flash-attn` and `flash-attn-4` ([flash-attn (LingBot-World)](/installation#flash-attn-lingbot-world), [flash-attn-4](/installation#flash-attn-4-waypoint-fa3-sm90-kernel)) have no ROCm build that M\* uses. Skip them, and install `qwen-tts` as on NVIDIA ([qwen-tts (Qwen3-TTS)](/installation#qwen-tts-qwen3-tts)).
+
+### Step 3: AITER {#rocm-aiter}
+
+Install AITER's release wheel, not a source or editable build. The wheel ships AITER's kernels prebuilt for `gfx942` and `gfx950`. A source install compiles each kernel module the first time it is called, which takes minutes per module, and some first calls happen only on a live request. Kernels the wheel does not cover still compile on first use.
+
+```bash
+uv pip install -c rocm-constraints.txt pybind11 ninja pandas einops psutil packaging "flydsl==0.3.4.1"
+WHEEL=amd_aiter-0.1.25+rocm7.2.manylinux.2.28-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+curl -sSL -o "$WHEEL" "https://github.com/ROCm/aiter/releases/download/v0.1.25/${WHEEL/+/%2B}"
+sha256sum "$WHEEL"   # 544469800fdfd81a31493f7f635472d9c05ca4b14c69202fa91394076eea1333
+python -m pip install --no-deps "$WHEEL"
+```
+
+Keep pybind11 on 3.0.x. AITER compiles the kernels it does not ship against the environment's pybind11 headers, and refuses a module built with another pybind11 ABI than its prebuilt core. pybind11 3.1 changed that ABI.
+
+By default AITER loads its prebuilt modules from the installed package and compiles missing ones into the package directory (`~/.aiter` if that is not writable). A few template kernels build under `AITER_ROOT_DIR` (default `~/.aiter`), and FlyDSL reads the kernel cache bundled in the wheel. To keep these out of a shared or read-only environment, give each AITER version and GPU architecture its own directories. Once `AITER_JIT_DIR` is set, AITER imports modules only from there, so copy the wheel's prebuilt modules in first, and seed `FLYDSL_RUNTIME_CACHE_DIR` the same way:
+
+```bash
+C=$HOME/.cache/aiter/0.1.25-rocm7.2/gfx942      # any persistent path
+export AITER_JIT_DIR=$C/jit AITER_ROOT_DIR=$C/root FLYDSL_RUNTIME_CACHE_DIR=$C/flydsl
+
+AITER_PKG=$(python -c "import importlib.util, os; print(os.path.dirname(importlib.util.find_spec('aiter').origin))")
+mkdir -p "$AITER_JIT_DIR" "$AITER_ROOT_DIR" "$FLYDSL_RUNTIME_CACHE_DIR"
+cp -n "$AITER_PKG"/jit/*.so "$AITER_JIT_DIR"/
+cp -rn "$AITER_PKG"/jit/flydsl_cache/. "$FLYDSL_RUNTIME_CACHE_DIR"/
+```
+
+Export the same three variables wherever M\* runs. AITER and FlashInfer detect the GPU's architecture; to build on a machine without one, set `GPU_ARCHS=gfx942` for AITER and `FLASHINFER_ROCM_ARCH_LIST=gfx942` for FlashInfer.
+
+### Step 4: FlashInfer, AMD's fork {#rocm-flashinfer}
+
+On ROCm M\* runs RMSNorm, the fused add and RMSNorm, RoPE and sampling on AMD's FlashInfer, so every autoregressive model needs it. It is Python plus HIP sources and compiles nothing at install time:
+
+```bash
+git clone --branch "v0.6.18+amd.2" https://github.com/ROCm/flashinfer.git amd-flashinfer
+# the version override skips a slow walk over every git tag
+SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER=0.6.18+amd.2 \
+    uv pip install -c rocm-constraints.txt --overrides rocm-overrides.txt ./amd-flashinfer
+```
+
+Its kernels compile with `hipcc` on first use, into `~/.cache/flashinfer` (`FLASHINFER_WORKSPACE_BASE` moves it). A FlashInfer attention spec whose `flashinfer_backend` is `auto` runs the `fa2` kernels on ROCm. The fork supports `gfx942` and `gfx950` GPUs only.
+
+### Step 5: Rust {#rocm-rust}
+
+Build `mstar_rust` and `mstar-server` as on NVIDIA ([Rust extension](/installation#rust-extension), [The Rust HTTP frontend](/installation#the-rust-http-frontend)):
+
+```bash
+uv pip install maturin
+maturin develop --release -m rust/Cargo.toml
+cargo build --release --manifest-path rust/server/Cargo.toml
+```
+
+### Caches on ROCm {#rocm-caches}
+
+Besides the [compile cache](/serving#restarts-and-the-compile-cache), MIOpen keeps its convolution find database and kernels, by default in `~/.config/miopen` and `~/.cache/miopen` (`MIOPEN_USER_DB_PATH`, `MIOPEN_CUSTOM_CACHE_DIR`). With an empty database, the first convolution of each size searches for its fastest kernel, which is slow, so models with convolutions (vocoders, VAEs) spend much of a first start there. Kokoro, whose vocoder runs each capture bucket's convolution sizes, was still searching after 15 minutes on its shipped config on an MI325X; with three frame buckets at batch 1, the vocoder uncompiled and `MIOPEN_FIND_MODE=FAST`, it started in a few minutes. `MIOPEN_FIND_MODE=FAST` alone is not a substitute for a saved database: it does not skip a search the model asks for (`cudnn.benchmark`), and the kernels it falls back to can be slower. The saved copy below carries MIOpen's database with the Inductor cache, so a start from it skips the search.
+
+Keep one saved copy of the Inductor and MIOpen caches per GPU model and per torch, HIP and Triton version, since autotuning results are measured on the GPU that made them. MIOpen's lock files are node-local, so on a home shared between nodes give each job node-local copies, and write the saved copy back from one job at a time:
+
+```bash
+export TORCHINDUCTOR_CACHE_DIR=/tmp/$USER/inductor   # Triton's cache follows it
+export MIOPEN_USER_DB_PATH=/tmp/$USER/miopen MIOPEN_CUSTOM_CACHE_DIR=/tmp/$USER/miopen
+SAVED=/shared/compile-cache/mi300x-torch2.12.1-rocm7.2-triton3.7.1
+
+# job start
+for d in inductor miopen; do
+    mkdir -p /tmp/$USER/$d
+    [ -f $SAVED/$d.tar ] && tar -xf $SAVED/$d.tar -C /tmp/$USER/$d
+done
+
+# job end, one job at a time
+mkdir -p $SAVED
+for d in inductor miopen; do
+    tar -cf $SAVED/$d.tar.new -C /tmp/$USER/$d . && mv $SAVED/$d.tar.new $SAVED/$d.tar
+done
+```
+
+The rename means a job that starts during a save gets the old copy or the new one, never half of one. MIOpen keeps one database file per architecture, so save only from a job that started from the saved copy; a cold job's copy would replace it instead of adding to it. AITER's, FlyDSL's and FlashInfer's caches persist where steps 3 and 4 put them.
+
+### Check the ROCm install {#rocm-verify}
+
+On a node with an MI300X or MI325X:
+
+```bash
+python -c "from mstar.platforms import current_platform; print(current_platform, current_platform.arch())"
+# RocmPlatform() gfx942
+python -c "import aiter, flashinfer.rocm; print('aiter and amd-flashinfer import')"
+ulimit -n 65536
+mstar serve qwen3_5_0.8b --gpus 0
+```
+
+Raise the open-file limit in every shell that serves. At a soft limit of 1,024, the default on many hosts, Inductor's autotune runs out of file descriptors while the worker sizes its captures, and the start fails with `CUDA driver error: 301`.
+
+Then check [`/health`](/quickstart#check-health) from another shell. The first start compiles Inductor, Triton, FlyDSL and FlashInfer kernels with empty caches and takes several times longer than a warm one. In a checkout, `pytest test/rocm -q` checks the ROCm kernels against torch references; it skips without an AMD GPU.
 
 ## Verify the install {#verify-the-install}
 
