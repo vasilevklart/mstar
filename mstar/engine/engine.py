@@ -78,6 +78,7 @@ from mstar.engine.state.analysis import host_field_holders, split_read_problems
 from mstar.engine.state.contract import Array
 from mstar.engine.state.state_op import bind_state_ops
 from mstar.graph.runtime.base import GraphRuntime
+from mstar.kernels.miopen_db import seed_user_db
 from mstar.model.base import keyed_labels
 from mstar.model.submodule_base import (
     EMPTY_INPUT_METADATA,
@@ -1245,6 +1246,12 @@ class Engine:
         """
         if self._device is None or self._device.type != "cuda":
             return None
+        if current_platform.is_rocm() and any(
+            m.submodule.capture_cudnn_benchmark for m in self._submodules.values()
+        ):
+            # MIOpen's find, in the sizing below, picks each conv problem's solver; seeded
+            # from the shipped table it runs the exhaustively tuned ones without searching
+            seed_user_db(self._device)
         def planned(size: Callable[[Any], dict]) -> tuple[dict[str, dict], int, CapturePlan]:
             """A plan over what ``size`` says each runner's buckets cost."""
             pools: dict[str, dict] = {}
@@ -1253,7 +1260,8 @@ class Engine:
                 # and it runs a node's only warm-up forwards, where cuDNN can time its convs.
                 # Not on ROCm: there torch hands cudnn.benchmark to MIOpen's find as its
                 # exhaustive search, which tunes each solver for every new conv shape, and
-                # MIOpen's find times its solvers without it
+                # MIOpen's find times its solvers without it (at the shipped table's tuning
+                # where `seed_user_db` added one)
                 search = submodule_mgmt.submodule.capture_cudnn_benchmark and not current_platform.is_rocm()
                 with fp32_precision_scope(submodule_mgmt.fp32_precision), \
                         _search_cap(submodule_mgmt, self._gpu_memory_fraction, self._device), \

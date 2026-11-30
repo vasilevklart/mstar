@@ -438,6 +438,7 @@ def test_capture_cudnn_benchmark_covers_sizing_only(monkeypatch):
             return {}
 
     monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    monkeypatch.setattr(engine_module, "current_platform", SimpleNamespace(is_rocm=lambda: False))
     engine = _engine({"tuned": _Tuned(), "plain": _Recorder()})
     monkeypatch.setattr(engine, "_device", torch.device("cuda"))
     monkeypatch.setattr(engine, "_gpu_memory_fraction", None)
@@ -454,14 +455,17 @@ def test_capture_cudnn_benchmark_covers_sizing_only(monkeypatch):
     assert seen[-1] == ("forward", False)
 
 
-def test_capture_cudnn_benchmark_searches_nothing_on_rocm(monkeypatch):
+@pytest.mark.parametrize("tuned", [True, False])
+def test_capture_cudnn_benchmark_searches_nothing_on_rocm(monkeypatch, tuned):
     """On ROCm torch hands ``cudnn.benchmark`` to MIOpen's find as its exhaustive
     search, which tunes each solver per conv shape, so a node's sizing there keeps
-    the process setting; MIOpen's find still times its solvers."""
-    seen: list[tuple[str, bool]] = []
+    the process setting; MIOpen's find still times its solvers. Before the sizing
+    of a node that asks for the search, MIOpen's user db is seeded from the
+    shipped table, once; with no such node it is left alone."""
+    seen: list[tuple[str, object]] = []
 
-    class _Tuned(_Recorder):
-        capture_cudnn_benchmark = True
+    class _Node(_Recorder):
+        capture_cudnn_benchmark = tuned
 
     class _Sizer:
         def __init__(self, label):
@@ -476,13 +480,18 @@ def test_capture_cudnn_benchmark_searches_nothing_on_rocm(monkeypatch):
 
     monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
     monkeypatch.setattr(engine_module, "current_platform", SimpleNamespace(is_rocm=lambda: True))
-    engine = _engine({"tuned": _Tuned()})
+    monkeypatch.setattr(engine_module, "seed_user_db", lambda device: seen.append(("seed", device)))
+    engine = _engine({"node": _Node(), "plain": _Recorder()})
     monkeypatch.setattr(engine, "_device", torch.device("cuda"))
     monkeypatch.setattr(engine, "_gpu_memory_fraction", None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1 << 30, 1 << 31))
-    engine._plan_captures({"tuned": _Sizer("tuned")}, {"tuned": {"blocks": _Sizer("tuned/region")}})
-    assert seen == [("tuned", False), ("tuned/region", False)]
+    engine._plan_captures(
+        {node: _Sizer(node) for node in ("node", "plain")},
+        {node: {"blocks": _Sizer(f"{node}/region")} for node in ("node", "plain")},
+    )
+    sized = [("node", False), ("node/region", False), ("plain", False), ("plain/region", False)]
+    assert seen == ([("seed", torch.device("cuda"))] if tuned else []) + sized
 
 
 @pytest.mark.parametrize("fails", [False, True])
