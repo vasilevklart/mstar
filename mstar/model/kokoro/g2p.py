@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import re
+import sys
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -175,9 +176,12 @@ def chunk_phoneme_strings(
 
 
 def install_hint(lang: str) -> str:
+    if sys.version_info >= (3, 13):
+        # misaki 0.9.4 declares Requires-Python <3.13, so no pip command installs it here
+        return "Python 3.12 (its G2P, misaki 0.9.4, installs only on Python < 3.13)"
     extra = {"j": "misaki[ja]", "z": "misaki[zh]"}.get(lang, "misaki[en]")
-    # the [kokoro] extra's floor. Without it, pip on Python 3.13+ installs misaki 0.7.4.
-    return f"pip install '{extra}>=0.9.4'"
+    # the [kokoro] extra's floor
+    return f"`pip install '{extra}>=0.9.4'`"
 
 
 class G2PFrontend:
@@ -212,7 +216,7 @@ class G2PFrontend:
             except ImportError:
                 present = False
             if not present:
-                self._unavailable[lang] = f"Kokoro G2P for language {lang!r} needs `{install_hint(lang)}`"
+                self._unavailable[lang] = f"Kokoro G2P for language {lang!r} needs {install_hint(lang)}"
             return present
         try:
             self.backend(lang)
@@ -256,7 +260,7 @@ class G2PFrontend:
 
                 backend = espeak.EspeakG2P(language=LANG_NAMES[lang])
         except ImportError as exc:
-            self._unavailable[lang] = f"Kokoro G2P for language {lang!r} needs `{install_hint(lang)}`: {exc}"
+            self._unavailable[lang] = f"Kokoro G2P for language {lang!r} needs {install_hint(lang)}: {exc}"
             raise ImportError(self._unavailable[lang]) from exc
         except OSError as exc:
             # spaCy raises OSError when its tagger model is not installed; misaki

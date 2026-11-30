@@ -36,12 +36,10 @@ For custom layouts, disaggregation, and tensor parallelism, see :doc:`serving`.
 
 .. note::
 
-   The **first request(s) on a fresh environment can be slow** — often tens of seconds to a
-   few minutes. mstar ``torch.compile``\ s the model on first use, and that compilation
-   happens lazily on the first request that exercises each path. Subsequent requests run at
-   full speed, and the compiled artifacts are cached on disk, so later runs and restarts
-   warm up much faster. To avoid paying it on a real request, send a throwaway warmup
-   request right after the server reports ready.
+   The **first start on a fresh environment takes minutes** — about 8 to 10 on an H200 for
+   Qwen3.5-0.8B and BAGEL. mstar ``torch.compile``\ s the model and runs its warmup requests
+   before the server binds, so send requests once ``/health`` answers. The compiled
+   artifacts are cached on disk, so later starts are faster.
 
 2. Send a request
 -----------------

@@ -68,7 +68,7 @@ extension (see `Rust extension`_) and ``mstar-server`` (see `The Rust HTTP front
    — cu128 on a CUDA 12.x box, cu130 on a CUDA 13.x box. This matters because source-
    compiled extensions (``flash-attn``) and the JIT-built MoE kernel for Qwen3-Omni
    compile against your *system* CUDA toolkit, whose major version must match torch's.
-   Without the flag ``uv`` installs PyPI's default (cu128) build. You can set it once
+   Without the flag ``uv`` installs PyPI's default build (CUDA 13.0 for torch 2.12). You can set it once
    with ``export UV_TORCH_BACKEND=auto`` instead of repeating the flag. See `Matching your
    CUDA toolkit`_ for details and the manual fallback.
 
@@ -191,8 +191,8 @@ Model families and some output formats need extra packages, exposed as pip *extr
    * - ``.[audioseal]``
      - ``audioseal`` (``>=0.2,<0.3``, MIT code and weights) for the opt-in AudioSeal
        watermark on generated speech (Qwen3-TTS ``audio_watermark``, see the
-       Qwen3-TTS notes in :doc:`models`). Not part of ``.[all]``; a deployment that
-       enables the watermark without it fails at startup with this install hint.
+       Qwen3-TTS notes in :doc:`models`). Included in ``.[all]``; on a narrower install, a
+       deployment that enables the watermark without it fails at startup with this install hint.
        The ``python -m mstar.model.audio_watermark detect`` CLI also needs ``.[audio]``.
    * - ``.[metrics]``
      - ``prometheus-client`` for ``--enable-metrics`` (Prometheus metrics at
@@ -444,7 +444,7 @@ but slower — about 1.8x per attention call at 720p. Set
 Matching your CUDA toolkit
 --------------------------
 
-PyPI's default ``torch`` wheel targets one specific CUDA release (cu128), which may not match
+PyPI's default ``torch`` wheel targets one specific CUDA release (13.0 for torch 2.12), which may not match
 your machine. ``flash-attn`` compiles from source, and the vendored MoE align kernel
 JIT-compiles on first use, both against your *system* CUDA — so a mismatch with torch's
 CUDA breaks the build. The simplest fix is to let ``uv`` choose the right build
