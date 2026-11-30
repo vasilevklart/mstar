@@ -596,30 +596,24 @@ def _check_dense_fa3(num_frames, tag):
     if ctx is None:
         print(f"  (skipped {tag} dense-FA3 parity: needs COSMOS3_NANO_DIR + CUDA)")
         return
-    try:
-        # Paged baseline vs the dense backend (cosmos3 config defaults dense on):
-        # the same submodule code runs against each backend class.
-        cm = _engine_resources(
-            ctx["model"], ["r0"], ctx["device"], ctx["dtype"], backend="flashinfer",
-        )
-        lat_paged = _run_cache_once(
+    # Paged baseline vs the dense backend (cosmos3 config defaults dense on):
+    # the same submodule code runs against each backend class. Only building
+    # a backend's resources may skip the check; a failure in the loop fails it.
+    lat = {}
+    for backend in ("flashinfer", "dense_gen"):
+        try:
+            cm = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"], backend=backend)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  (skipped {tag} dense-FA3 parity: FA3/FlashInfer unavailable: {exc})")
+            return
+        lat[backend] = _run_cache_once(
             ctx["model"], ctx["dit"], cm, ctx["init"], ctx["cond"], ctx["uncond"],
             ctx["device"], num_frames,
         )
-        cm2 = _engine_resources(
-            ctx["model"], ["r0"], ctx["device"], ctx["dtype"], backend="dense_gen",
-        )
-        lat_dense = _run_cache_once(
-            ctx["model"], ctx["dit"], cm2, ctx["init"], ctx["cond"], ctx["uncond"],
-            ctx["device"], num_frames,
-        )
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped {tag} dense-FA3 parity: FA3/FlashInfer unavailable: {exc})")
-        return
     shape = ctx["lat_fused"].shape
     img_fused = ctx["mpipe"]._decode(ctx["lat_fused"]).squeeze().float().cpu()
-    img_paged = ctx["mpipe"]._decode(lat_paged.reshape(shape)).squeeze().float().cpu()
-    img_dense = ctx["mpipe"]._decode(lat_dense.reshape(shape)).squeeze().float().cpu()
+    img_paged = ctx["mpipe"]._decode(lat["flashinfer"].reshape(shape)).squeeze().float().cpu()
+    img_dense = ctx["mpipe"]._decode(lat["dense_gen"].reshape(shape)).squeeze().float().cpu()
 
     def _psnr(a, b):
         mse = (a - b).pow(2).mean().item()
@@ -829,19 +823,20 @@ def test_cross_request_batch_matches_individual() -> None:
         mse = (a - b).pow(2).mean().item()
         return float("inf") if mse == 0 else -10 * math.log10(mse)
 
-    try:
-        fused = [
-            _dec(mpipe(prompt=p, negative_prompt="", num_frames=1, height=H, width=W,
-                       num_inference_steps=STEPS, guidance_scale=GS, latents=init.clone(), decode=False))
-            for p in prompts
-        ]
-        bs1 = []
-        for i, _rid in enumerate(rids):
+    fused = [
+        _dec(mpipe(prompt=p, negative_prompt="", num_frames=1, height=H, width=W,
+                   num_inference_steps=STEPS, guidance_scale=GS, latents=init.clone(), decode=False))
+        for p in prompts
+    ]
+    bs1 = []
+    for i, _rid in enumerate(rids):
+        # only building the resources may skip the check; a failure in the loop fails it
+        try:
             cm = _engine_resources(model, ["r0"], device, dtype)
-            bs1.append(_dec(_run_cache_once(model, dit, cm, init, conds[i], unconds[i], device, 1)))
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped cross-request batch parity: FlashInfer unavailable: {exc})")
-        return
+        except Exception as exc:  # noqa: BLE001
+            print(f"  (skipped cross-request batch parity: FlashInfer unavailable: {exc})")
+            return
+        bs1.append(_dec(_run_cache_once(model, dit, cm, init, conds[i], unconds[i], device, 1)))
 
     shared = _engine_resources(model, rids, device, dtype, max_num_pages=256)
     bat = _run_batched(model, dit, shared, init, conds, unconds, device, rids)
@@ -1060,19 +1055,20 @@ def test_windowed_kv_dense_matches_paged() -> None:
     if ctx is None:
         print("  (skipped windowed-kv dense-vs-paged: needs COSMOS3_NANO_DIR + CUDA)")
         return
-    try:
-        outs = {}
-        for backend in ("flashinfer", "dense_gen"):
+    outs = {}
+    for backend in ("flashinfer", "dense_gen"):
+        # only building the resources may skip the check; a failure in the loop fails it
+        try:
             resources = _engine_resources(
                 ctx["model"], ["r0"], ctx["device"], ctx["dtype"], backend=backend,
             )
-            outs[backend] = _run_windowed_kv_served(
-                ctx["dit"], resources, ctx["md"], ctx["cond"], ctx["uncond"], ctx["device"],
-            )
-            resources[KV_CACHE].remove_request("r0")
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped windowed-kv dense-vs-paged: FA3/FlashInfer unavailable: {exc})")
-        return
+        except Exception as exc:  # noqa: BLE001
+            print(f"  (skipped windowed-kv dense-vs-paged: FA3/FlashInfer unavailable: {exc})")
+            return
+        outs[backend] = _run_windowed_kv_served(
+            ctx["dit"], resources, ctx["md"], ctx["cond"], ctx["uncond"], ctx["device"],
+        )
+        resources[KV_CACHE].remove_request("r0")
     psnrs = []
     for paged, dense in zip(outs["flashinfer"], outs["dense_gen"], strict=True):
         img_p = ctx["mpipe"]._decode(paged).squeeze().float().cpu()
@@ -1095,7 +1091,9 @@ def test_windowed_kv_dense_matches_paged() -> None:
 def _run_accelerator_graph_denoise(ctx):
     """Capture the image denoise step and run the whole loop through the real
     CudaGraphRunner (one captured forward per step covering both guidance
-    branches), returning the final latents."""
+    branches), returning the final latents, or None when the engine's
+    resources can't be built here. Only that build may skip the check: a
+    failure in the capture or the loop fails it."""
     from mstar.conductor.request_info import CurrentForwardPassInfo
     from mstar.distributed.communication import CommGroup, JointGroups
     from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
@@ -1106,7 +1104,11 @@ def _run_accelerator_graph_denoise(ctx):
     # Capture at this test's (H, W) regardless of the production default.
     dit.gen_capture_resolutions = ((H, W),)
     rid = "cgr0"
-    resources = _engine_resources(model, [rid], device, dtype, max_num_pages=256)
+    try:
+        resources = _engine_resources(model, [rid], device, dtype, max_num_pages=256)
+    except Exception as exc:  # noqa: BLE001
+        print(f"  (skipped cuda-graph parity: FlashInfer unavailable: {exc})")
+        return None
     md = {"height": H, "width": W, "num_frames": 1, "fps": 24.0,
           "guidance_scale": GS, "num_inference_steps": STEPS}
     fwd = CurrentForwardPassInfo(
@@ -1162,10 +1164,8 @@ def test_accelerator_graph_matches_eager() -> None:
     if ctx is None:
         print("  (skipped cuda-graph parity: needs COSMOS3_NANO_DIR + CUDA)")
         return
-    try:
-        lat_graph = _run_accelerator_graph_denoise(ctx)
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped cuda-graph parity: FlashInfer/capture unavailable: {exc})")
+    lat_graph = _run_accelerator_graph_denoise(ctx)
+    if lat_graph is None:
         return
     img_fused = ctx["mpipe"]._decode(ctx["lat_fused"]).squeeze().float().cpu()
     img_graph = ctx["mpipe"]._decode(lat_graph.reshape(ctx["lat_fused"].shape)).squeeze().float().cpu()
