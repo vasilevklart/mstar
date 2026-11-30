@@ -148,8 +148,10 @@ class LinearAttnSpec(NodeResourceSpec):
                 return [
                     f"{name} runs AITER's GDN kernels, which update the state pool in place only where it is "
                     "contiguous (a Ulysses block of heads isn't) and have no chunked kernel to hand state on "
-                    f"with, so node {node!r} can't split its steps: run it on TP ranks alone, or on FlashInfer's "
-                    "GDN kernels (linear_attn.backend: flashinfer) where they exist"
+                    f"with, so node {node!r} can't split its steps: run it on TP ranks alone, store its KV by "
+                    "position (context_parallel) with its sequence shard's exchange at auto, so its steps run "
+                    "copied, or run it on FlashInfer's GDN kernels (linear_attn.backend: flashinfer) where they "
+                    "exist"
                 ]
         hands_state = self.split_exchange(pool, tp, sp) == "state_passing"
         if hands_state and sp >= 3 and self.config.variant is not LinearAttnVariant.MAMBA2:

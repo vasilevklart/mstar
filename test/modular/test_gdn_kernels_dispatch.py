@@ -420,6 +420,8 @@ def test_aiter_refuses_every_split_step_at_startup(on_platform, monkeypatch, sp,
     assert linear.split_exchange(specs[POOL].config, 1, sp) == exchange
     (refusal,) = linear.split_step_refusals("llm", specs["shard"], 1, sp, specs)
     assert "runs AITER's GDN kernels" in refusal and "node 'llm' can't split its steps" in refusal
+    # and names the way that keeps the node on AITER and its SP ranks: steps copied over KV placed by position
+    assert "store its KV by position (context_parallel) with its sequence shard's exchange at auto" in refusal
     # the engine's and the validator's startup check
     assert refusal in sequence_parallel_refusals(specs.values(), "llm", 1, sp)
 
