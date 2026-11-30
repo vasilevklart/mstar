@@ -18,7 +18,7 @@ M* serves on NVIDIA GPUs through CUDA. AMD Instinct MI300X and MI325X are an AMD
 | Intel GPUs (XPU) | | | BAGEL only | [Docker](/installation#docker) |
 | CPU only | | | Not supported | |
 
-Tested means the repo holds a record of runs on that GPU: noise-floor rows in `benchmark/eval/e2e/calibration.yaml` (H200, B200), a tuned kernel table under `mstar/kernels/tables/` (H100, H200, GB200, B300), or a config whose comments size it for that GPU. It does not mean every model ran on it. Untested GPUs may work; for `sm_120` the repo records only Wan2.2's VAE decode memory fit, measured on an RTX 5090. A CPU-only machine runs the CPU test suite, not models. Preview means the install and the model list are documented for that GPU, and CI does not run on it.
+Tested means the repo holds a record of runs on that GPU: noise-floor rows in `benchmark/eval/e2e/calibration.yaml` (H200, B200), a tuned kernel table for an NVIDIA GPU under `mstar/kernels/tables/` (H100, H200, GB200, B300), or a config whose comments size it for that GPU. It does not mean every model ran on it. Untested GPUs may work; for `sm_120` the repo records only Wan2.2's VAE decode memory fit, measured on an RTX 5090. A CPU-only machine runs the CPU test suite, not models. Preview means the install and the model list are documented for that GPU, and CI does not run on it.
 
 ## NVIDIA {#nvidia}
 
@@ -78,7 +78,7 @@ Each engine resource picks its kernels when the server builds it. A resource who
 |---|---|---|
 | Paged attention | FlashInfer | AITER's unified attention. Sliding-window pools, and non-causal steps with more than one query per row (DiT denoise), run on AMD's FlashInfer build (`fa2`). |
 | Cross-attention | FlashInfer | AITER's unified attention |
-| Ragged attention (encoder towers) | FlashInfer, or the kernel the `ragged_attention` table picks | AITER's `flash_attn_varlen_func`, or AMD's FlashInfer without AITER |
+| Ragged attention (encoder towers, DiT self-attention) | FlashInfer, or the kernel the `ragged_attention` table picks | AITER's `flash_attn_varlen_func`, or AMD's FlashInfer without AITER |
 | Dense attention (`backend: dense`) | FlashAttention-3 (`fa3-fwd`) | AITER's `flash_attn_varlen_func` |
 | Gated DeltaNet (Qwen3.5) | FlashInfer | AITER, with FlyDSL for decode |
 | RMSNorm, fused add and RMSNorm, RoPE, sampling | FlashInfer | AMD's FlashInfer build |
@@ -86,6 +86,10 @@ Each engine resource picks its kernels when the server builds it. A resource who
 | MoE routed experts | M\*'s Triton kernels and tuned tables | The same Triton kernels, with tables for MI300X and MI325X |
 
 A backend named in the config is used as named, and one that cannot run on the platform stops the server at startup. When neither AITER nor AMD's FlashInfer imports, the worker stops at startup and names what to install.
+
+The MoE tables are read by GPU model, as on NVIDIA. A virtual function ("AMD Instinct MI300X VF") reads its GPU's table. DigitalOcean's MI325X virtual function shows up in torch as "AMD Radeon Graphics", because the `amdgpu.ids` file that ROCm 7.2 and torch's wheels ship does not list its PCI id; M\* finds its table by that PCI id.
+
+On ROCm, captured buckets of up to 32 tokens autotune their GEMMs over ATen (hipBLASLt) only. That matters where a capture compiles under max-autotune: at `-O2`, and at every level for the models whose captures pin it, such as Orpheus.
 
 Paged attention needs AMD's FlashInfer build at a power-of-two page size of 64 or less, where AITER's kernel reads past a row's last token without masking it. The default page size is 128.
 
