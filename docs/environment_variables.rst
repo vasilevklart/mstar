@@ -869,16 +869,6 @@ Compilation
        ``0``: torch.compile's default mode. ``1``: coordinate descent tuning.
        ``2``: ``max-autotune-no-cudagraphs``. A capture config that names its
        own ``compile_mode`` keeps it.
-   * - ``MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC``
-     - ``0`` on ROCm
-     - MIOpen's variable. On ROCm the conductor sets ``0`` unless you set it, which
-       turns off MIOpen's split-K implicit-GEMM conv solver: it is not
-       deterministic, so same-seed outputs would not repeat. Other platforms leave
-       it unset.
-   * - ``MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_BWD_GTC_XDLOPS_NHWC``
-     - ``0`` on ROCm
-     - The same, for the backward-data solver that a ``ConvTranspose1d`` runs
-       (vocoder upsamplers).
    * - ``MSTAR_COMPILE_DETERMINISTIC``
      - config's ``knobs: compile_deterministic``, else ``0``
      - ``1``: Qwen3.5's decode capture compiles in Inductor's deterministic
@@ -918,3 +908,13 @@ Compilation
        when that falls back to torch's). An exported value wins. Holds Triton's compiled
        kernels, Inductor's and those compiled outside it; without it, where a kernel
        lands depends on whether Inductor compiled first.
+   * - ``MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC``
+     - ``0`` on ROCm
+     - MIOpen's variable. On ROCm the conductor sets ``0`` unless you set it, which
+       turns off MIOpen's split-K implicit-GEMM conv solver: it is not
+       deterministic, so same-seed outputs would not repeat. Other platforms leave
+       it unset.
+   * - ``MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_BWD_GTC_XDLOPS_NHWC``
+     - ``0`` on ROCm
+     - The same, for the backward-data solver that a ``ConvTranspose1d`` runs
+       (vocoder upsamplers).
