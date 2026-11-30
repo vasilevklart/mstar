@@ -598,10 +598,14 @@ def test_the_conductor_serves_structured_outputs_only_where_a_sampler_enables_it
 
 def test_a_deployment_without_enable_grammar_refuses_before_the_grammar_is_built(monkeypatch):
     """The model builds the grammar on the conductor's loop, seconds for a deeply nested schema."""
+    tag = tool_call_grammar("qwen_3_5", {"tools": _tools(), "tool_choice": "required"}, True)
     built = []
     monkeypatch.setattr(GrammarRequest, "grammar", lambda self: built.append(self.kind))
     with pytest.raises(ValueError, match="does not serve a JSON response_format or structured_outputs"):
         _conductor(False)._get_resource_configs(["text"], ["text"], {"structured_outputs": {"regex": "a+"}})
+    # a forced tool call's structural tag too, which holds its strict tools' schemas
+    with pytest.raises(ValueError, match="does not serve forced tool calls"):
+        _conductor(False)._get_resource_configs(["text"], ["text"], {GRAMMAR_TOOLS_KWARG: tag})
     assert built == []
 
 

@@ -94,6 +94,10 @@ _GRAMMAR_NOT_SERVED = (
     "this deployment does not serve a JSON response_format or structured_outputs: they need a model "
     "that serves them, with enable_grammar on its sampler"
 )
+_TOOLS_NOT_SERVED = (
+    "this deployment does not serve forced tool calls (tool_choice required or a named function, "
+    "or a strict tool): they need enable_grammar on the model's sampler"
+)
 
 
 def _walk_io(model: Model) -> tuple[dict[str, tuple[tuple[str, str], ...]], dict[str, frozenset[str]], frozenset[str]]:
@@ -826,8 +830,11 @@ class Conductor:
         }
         # before the model builds the request's grammar (`request_grammar`, on this loop), which a
         # deployment that serves none shouldn't pay for
-        if model_kwargs.get(STRUCTURED_OUTPUTS_KWARG) is not None and not serving:
-            raise ValueError(_GRAMMAR_NOT_SERVED)
+        if not serving:
+            if model_kwargs.get(GRAMMAR_TOOLS_KWARG) is not None:
+                raise ValueError(_TOOLS_NOT_SERVED)
+            if model_kwargs.get(STRUCTURED_OUTPUTS_KWARG) is not None:
+                raise ValueError(_GRAMMAR_NOT_SERVED)
         configs = self.model.get_request_resource_configs(input_modalities, output_modalities, model_kwargs)
         if any(isinstance(config, SampleSettings) for config in configs.values()):
             configs = sampling_configs(configs, self._declarations())
@@ -852,10 +859,7 @@ class Conductor:
             with_grammar and with_grammar <= serving
         ):
             if model_kwargs.get(GRAMMAR_TOOLS_KWARG) is not None:
-                raise ValueError(
-                    "this deployment does not serve forced tool calls (tool_choice required or a named function, "
-                    "or a strict tool): they need enable_grammar on the model's sampler"
-                )
+                raise ValueError(_TOOLS_NOT_SERVED)
             raise ValueError(_GRAMMAR_NOT_SERVED)
         lora_ops = getattr(self, "_lora_ops_cache", None)
         if lora_ops is not None:
