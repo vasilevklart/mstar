@@ -31,7 +31,16 @@ from mstar.engine.resources import AdmitOutcome, StepContext, StepRunner
 from mstar.engine.resources.base import AttentionResource
 from mstar.engine.resources.kv.plan import group_by_plan_label
 from mstar.engine.resources.sequence_shard import SequenceShard
-from mstar.model.cosmos3.submodules import ATTN, COND_LABEL, KV_CACHE, LATENT_DTYPE, SEQ_SHARD, UNCOND_LABEL
+from mstar.model.cosmos3.submodules import (
+    ATTN,
+    COND_LABEL,
+    IMAGE_GEN_LOOP,
+    KV_CACHE,
+    LATENT_DTYPE,
+    SEQ_SHARD,
+    UNCOND_LABEL,
+    VIDEO_GEN_AR_LOOP,
+)
 from mstar.model.submodule_base import ModelInputsFromEngine, engine_step
 
 PROMPT = "A red cube resting on a polished wooden table, soft daylight."
@@ -406,15 +415,30 @@ def _run_cache_once(model, dit, resources, init, cond_ids, uncond_ids, device, n
     ni = dit.prepare_inputs("prefill", fwd, {"text_inputs": text_inputs})
     _forward_step(dit, "prefill", resources, [rid], {rid: fwd}, [ni])
 
-    latents = init.clone()
-    time_index = torch.zeros(1, dtype=torch.long, device=device)
     fwd.graph_walk = "image_gen"
-    for _ in range(STEPS):
-        ni = dit.prepare_inputs("image_gen", fwd, {"latents": [latents], "time_index": [time_index]})
+    inputs = _first_step_inputs(dit, rid, init.clone())
+    for step in range(STEPS):
+        fwd.dynamic_loop_iter_counts[IMAGE_GEN_LOOP] = step
+        ni = dit.prepare_inputs("image_gen", fwd, inputs)
         out = _forward_step(dit, "image_gen", resources, [rid], {rid: fwd}, [ni])
-        latents, time_index = out["latents"][0], out["time_index"][0]
+        inputs = _next_step_inputs(dit, out)
     dit.cleanup_request(rid)
-    return latents
+    return inputs["latents"][0]
+
+
+def _first_step_inputs(dit, rid, latents):
+    """Iteration 0's loop-back inputs for a request that brings its own initial
+    noise: those latents, and the solver state the DiT starts a request from.
+    The DiT reads which iteration it runs from the engine's loop counter
+    (``dynamic_loop_iter_counts``), so each loop below sets it per step."""
+    solver = dit._first_solver_state(dit.request_states[rid], latents)
+    return {"latents": [latents], **{name: [t] for name, t in solver.items()}}
+
+
+def _next_step_inputs(dit, out):
+    """What a denoise step's loop-back edges feed the next one: the latents and
+    the UniPC solver state (none on a distilled checkpoint)."""
+    return {name: [out[name][0]] for name in ("latents", *dit._solver_state)}
 
 
 @torch.no_grad()
@@ -444,22 +468,18 @@ def _run_batched(model, dit, resources, init, conds, unconds, device, rids):
 
     for rid in rids:
         fwds[rid].graph_walk = "image_gen"
-    latents = {rid: init.clone() for rid in rids}
-    time_index = {rid: torch.zeros(1, dtype=torch.long, device=device) for rid in rids}
-    for _ in range(STEPS):
-        inputs = [
-            dit.prepare_inputs("image_gen", fwds[rid],
-                               {"latents": [latents[rid]], "time_index": [time_index[rid]]})
-            for rid in rids
-        ]
-        out = _forward_step(
-            dit, "image_gen", resources, rids, fwds, inputs, batched=True,
-        )
+    inputs = {rid: _first_step_inputs(dit, rid, init.clone()) for rid in rids}
+    for step in range(STEPS):
         for rid in rids:
-            latents[rid], time_index[rid] = out[rid]["latents"][0], out[rid]["time_index"][0]
+            fwds[rid].dynamic_loop_iter_counts[IMAGE_GEN_LOOP] = step
+        out = _forward_step(
+            dit, "image_gen", resources, rids, fwds,
+            [dit.prepare_inputs("image_gen", fwds[rid], inputs[rid]) for rid in rids], batched=True,
+        )
+        inputs = {rid: _next_step_inputs(dit, out[rid]) for rid in rids}
     for rid in rids:
         dit.cleanup_request(rid)
-    return latents
+    return {rid: inputs[rid]["latents"][0] for rid in rids}
 
 
 _SETUP_CACHE: dict = {}
@@ -928,12 +948,14 @@ def _run_windowed_kv_served(dit, resources, md, cond_ids, uncond_ids, device):
     fwd.graph_walk = "video_gen_ar"
     windows = []
     inputs = {}
-    for _ in range(md["num_windows"] * (md["num_inference_steps"] + 1)):
+    # the counter is global over every window's denoise steps and commit passes
+    for k in range(md["num_windows"] * (md["num_inference_steps"] + 1)):
+        fwd.dynamic_loop_iter_counts[VIDEO_GEN_AR_LOOP] = k
         ni = dit.prepare_inputs("video_gen_ar", fwd, inputs)
         out = _forward_step(dit, "video_gen_ar", resources, [rid], {rid: fwd}, [ni])
         if "window_latents" in out:
             windows.append(out["window_latents"][0].clone())
-        inputs = {"latents": [out["latents"][0]], "time_index": [out["time_index"][0]]}
+        inputs = _next_step_inputs(dit, out)
     dit.cleanup_request(rid)
     return windows
 
@@ -1107,14 +1129,15 @@ def _run_accelerator_graph_denoise(ctx):
         autocast_dtype=None if dit.disable_autocast else model.get_autocast_dtype(),
         joint_comm_group=groups, num_slots=1, head_shards=groups.world_size,
     )
-    cg_runner.warmup_and_capture()
+    # no plan: every bucket, each warmed up first
+    cg_runner.warmup_and_capture(None)
     assert cg_runner.any_graphs, "no CUDA graph captured for cosmos3 image_gen"
 
     fwd.graph_walk = "image_gen"
-    latents = ctx["init"].clone()
-    time_index = torch.zeros(1, dtype=torch.long, device=device)
-    for _ in range(STEPS):
-        ni = dit.prepare_inputs("image_gen", fwd, {"latents": [latents], "time_index": [time_index]})
+    inputs = _first_step_inputs(dit, rid, ctx["init"].clone())
+    for step in range(STEPS):
+        fwd.dynamic_loop_iter_counts[IMAGE_GEN_LOOP] = step
+        ni = dit.prepare_inputs("image_gen", fwd, inputs)
         out = _forward_step(
             dit, "image_gen", resources, [rid], {rid: fwd}, [ni],
             cg_runner=cg_runner,
@@ -1122,9 +1145,9 @@ def _run_accelerator_graph_denoise(ctx):
         # The engine finishes the captured step (CFG combine + scheduler) in
         # the submodule's postprocess right after replay; mirror it here.
         dit.postprocess(rid, fwd, out[rid], inputs=ni)
-        latents, time_index = out[rid]["latents"][0], out[rid]["time_index"][0]
+        inputs = _next_step_inputs(dit, out[rid])
     dit.cleanup_request(rid)
-    return latents
+    return inputs["latents"][0]
 
 
 @torch.no_grad()
