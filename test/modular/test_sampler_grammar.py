@@ -24,6 +24,7 @@ from mstar.engine.resources.sampler.config import SamplerSpec, SamplerStep, Samp
 from mstar.engine.resources.sampler.grammar import (  # noqa: E402
     GRAMMAR_TOOLS_KWARG,
     MAX_GRAMMAR_CHARS,
+    MAX_JSON_DEPTH,
     STRUCTURAL_TAG,
     GrammarRequest,
     grammar_request,
@@ -532,6 +533,23 @@ def test_a_bad_grammar_is_refused(value, error):
         grammar_request({"regex": "a"}, after="x" * MAX_GRAMMAR_CHARS)
 
 
+def test_a_json_schema_nested_past_the_cap_is_refused_before_it_is_built(monkeypatch):
+    """xgrammar builds a schema in time cubic in its depth, on the conductor's loop; brackets in
+    a string don't count."""
+    def arrays(depth):  # ``depth`` levels of JSON
+        return '{"type":"array","items":' * (depth - 1) + '{"type":"integer"}' + "}" * (depth - 1)
+
+    assert grammar_request({"json": arrays(MAX_JSON_DEPTH)}).kind == "json"
+    assert grammar_request({"json": {"type": "string", "description": '[{\\"' * 100}}).kind == "json"
+    built = []
+    monkeypatch.setattr(GrammarRequest, "grammar", lambda self: built.append(self.kind))
+    over = arrays(MAX_JSON_DEPTH + 1)
+    for value, depth in ((over, MAX_JSON_DEPTH + 1), (json.loads(over), MAX_JSON_DEPTH + 1), (arrays(5000), 5000)):
+        with pytest.raises(ValueError, match=f"nests {depth} levels deep; at most {MAX_JSON_DEPTH}"):
+            grammar_request({"json": value})
+    assert built == []
+
+
 @pytest.mark.parametrize("response_format, want", [
     ({"type": "json_object"}, {"json_object": True}),
     ({"type": "json_schema", "json_schema": {"name": "n", "schema": SCHEMA}}, {"json": SCHEMA}),
@@ -576,6 +594,15 @@ def test_the_conductor_serves_structured_outputs_only_where_a_sampler_enables_it
         _conductor(False)._get_resource_configs(["text"], ["text"], {GRAMMAR_TOOLS_KWARG: tag})
     assert _conductor(True)._get_resource_configs(
         ["text"], ["text"], {GRAMMAR_TOOLS_KWARG: tag})["sampler"].grammar.kind == STRUCTURAL_TAG
+
+
+def test_a_deployment_without_enable_grammar_refuses_before_the_grammar_is_built(monkeypatch):
+    """The model builds the grammar on the conductor's loop, seconds for a deeply nested schema."""
+    built = []
+    monkeypatch.setattr(GrammarRequest, "grammar", lambda self: built.append(self.kind))
+    with pytest.raises(ValueError, match="does not serve a JSON response_format or structured_outputs"):
+        _conductor(False)._get_resource_configs(["text"], ["text"], {"structured_outputs": {"regex": "a+"}})
+    assert built == []
 
 
 @pytest.mark.parametrize("knob", [{"min_tokens": 4}, {"ignore_eos": True}], ids=str)
