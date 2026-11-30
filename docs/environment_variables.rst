@@ -861,6 +861,12 @@ Compilation
        ... --out DIR`` writes one, so a sweep can be served and measured before it
        is committed. Set it the same way on every node, so every rank of a lockstep
        instance picks the same configs.
+   * - ``MSTAR_MIOPEN_SEED``
+     - ``1``
+     - ROCm: ``0`` stops M* from adding its shipped MIOpen convolution picks
+       (``mstar/kernels/tables/miopen``) to MIOpen's database and from pointing an
+       unset ``MIOPEN_USER_DB_PATH`` at its own directory (read by
+       :func:`mstar.kernels.miopen_db.seeding_on`).
    * - ``MSTAR_COMPILE_LEVEL``
      - ``1``
      - How much a captured forward's compile tunes; ``mstar serve -O`` sets it
