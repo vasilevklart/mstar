@@ -365,6 +365,9 @@ def _w8a16(x, w, s, block_size, glu, cfg=None):
     N = w.shape[0] // 2 if glu else w.shape[0]
     bo, bi = block_size
     cfg = dict(cfg or _w8a16_tiles(M, N, K, glu, block_size))
+    if torch.version.hip is not None:
+        # a gfx942 CU has 64 KiB of LDS (an H100 SM 228 KiB): the H100-swept stages overflow it
+        cfg["STAGES"] = min(cfg["STAGES"], 2)
     bn, bk, split, dot = cfg.pop("BN"), cfg.pop("BK"), cfg.pop("SPLIT"), cfg.pop("DOT", True)
     sb = min(bk, bi)  # each dot stays inside one scale block
     assert bk % sb == 0 and bi % sb == 0 and K % (split * bk) == 0 and bo % bn == 0
