@@ -71,11 +71,12 @@ def test_the_paged_form_addresses_positions_as_the_tables_say(heads, window, wit
 
 @pytest.mark.parametrize("heads", [8, 64])
 @pytest.mark.parametrize("with_sinks", [False, True])
-@pytest.mark.parametrize("tile_rows", [1, 4])
+@pytest.mark.parametrize("tile_rows", [1, None])
 def test_the_tiled_prefill_window_matches_the_split_kernel(heads, with_sinks, tile_rows):
-    """A prefill's window reads by tiles of rows (`window_mla_tiles`) against the per-row split kernel: two requests'
-    rows, one starting mid-request (a cached prefix before it) and one from position 0, spans not multiples of the
-    tile, the window crossing pages and a request's first token some slots into its first page."""
+    """A prefill's window reads by tiles of rows (`window_mla_tiles`, at one row a tile and at the GPU's own tile)
+    against the per-row split kernel: two requests' rows, one starting mid-request (a cached prefix before it) and one
+    from position 0, spans not multiples of the tile, the window crossing pages and a request's first token some
+    slots into its first page."""
     from mstar.engine.resources.dsa.sparse_mla import sparse_mla_paged, window_mla_tiles, window_tiles
 
     torch.manual_seed(1)

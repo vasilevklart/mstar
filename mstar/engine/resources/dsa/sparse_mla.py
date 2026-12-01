@@ -196,10 +196,20 @@ def sparse_mla_paged(
     return _launch(q_nope, q_pe, kv, K, mode.value, picks, paging, sm_scale, sinks, splits, out)
 
 
-# a prefill window tile: rows (consecutive positions of one request) x heads per program, keys per inner step. On an
-# H200 at 8000 rows (64 / 32 heads) 3.7 / 1.9 ms against the split kernel's 11.3 / 5.7; 4x16 rows by heads with 64
-# keys a step was the fastest of 1x16, 2x16, 4x16 (32 or 64 keys), 8x8 and 16x4
-_TILE_ROWS, _TILE_HEADS, _TILE_N = 4, 16, 64
+# a prefill window tile: rows (consecutive positions of one request) x heads per program, keys per inner step, and
+# the launch's stages and warps. On an H200 at 8000 rows (64 / 32 heads) 3.7 / 1.9 ms against the split kernel's
+# 11.3 / 5.7; 4x16 rows by heads with 64 keys a step was the fastest of 1x16, 2x16, 4x16 (32 or 64 keys), 8x8 and
+# 16x4. On a B300 (Triton 3.7) a tile of 64 queries (4x16) faults with a misaligned address at every key block and
+# stage count tried, and 2x16 with 32 keys is the fastest that runs: 8000 rows at 32 heads 2.1 ms against 4.8
+_TILE_HEADS = 16
+_TILE_SHAPES = {"hopper": (4, 64, 2, 8), "blackwell": (2, 32, 2, 4)}
+
+
+@functools.cache
+def _tile_shape(device: torch.device) -> tuple[int, int, int, int]:
+    """(rows, keys a step, stages, warps) of the window tile on ``device``'s GPU."""
+    blackwell = torch.cuda.get_device_capability(device)[0] >= 10
+    return _TILE_SHAPES["blackwell" if blackwell else "hopper"]
 
 
 @triton.jit
@@ -265,11 +275,13 @@ def _window_tile_kernel(
 
 
 def window_tiles(q_starts: list[int], q_lens: list[int], device: torch.device,
-                 rows: int = _TILE_ROWS) -> tuple[torch.Tensor, torch.Tensor]:
+                 rows: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """The tiles of `window_mla_tiles` for spans of consecutive rows (each a request's rows of the step, at
-    consecutive positions): each span cut into tiles of up to ``rows`` rows; ``(first row, rows)`` int32 each."""
+    consecutive positions): each span cut into tiles of up to ``rows`` rows (by default the device's tile);
+    ``(first row, rows)`` int32 each."""
     import numpy as np
 
+    rows = rows or _tile_shape(torch.device(device))[0]
     starts, lens = [], []
     for q0, n in zip(q_starts, q_lens, strict=True):
         if n > 0:
@@ -288,11 +300,11 @@ def window_mla_tiles(
     q_nope: torch.Tensor, q_pe: torch.Tensor, kv: torch.Tensor, pages: torch.Tensor, row_table: torch.Tensor,
     row_first: torch.Tensor, row_position: torch.Tensor, page_size: int, sm_scale: float, window: int,
     tiles: tuple[torch.Tensor, torch.Tensor], *, sinks: torch.Tensor | None = None, out: torch.Tensor | None = None,
-    rows: int = _TILE_ROWS,
+    rows: int | None = None,
 ) -> torch.Tensor:
-    """`sparse_mla_paged` with ``window``, for a prefill: ``tiles`` (`window_tiles`) cover every row with tiles of
-    up to ``rows`` rows at consecutive positions of one request, and a tile reads the keys its rows' windows reach
-    once for all of them. Writes ``out`` when given (any strides, unit in the last dim)."""
+    """`sparse_mla_paged` with ``window``, for a prefill: ``tiles`` (`window_tiles`, with the same ``rows``) cover
+    every row with tiles of up to ``rows`` rows at consecutive positions of one request, and a tile reads the keys its
+    rows' windows reach once for all of them. Writes ``out`` when given (any strides, unit in the last dim)."""
     T, H, rank = q_nope.shape
     if out is None:
         out = torch.empty(T, H, rank, dtype=q_nope.dtype, device=q_nope.device)
@@ -300,11 +312,12 @@ def window_mla_tiles(
     if T == 0 or tile_row.numel() == 0:
         return out
     q_nope, q_pe = _unit_last(q_nope), _unit_last(q_pe)
+    shape_rows, block_n, stages, warps = _tile_shape(q_nope.device)
     _window_tile_kernel[(tile_row.numel(), triton.cdiv(H, _TILE_HEADS))](
         q_nope, q_pe, kv, pages, row_table, row_first, row_position, tile_row, tile_n,
         sinks if sinks is not None else row_position, out, H, window, sm_scale,
         q_nope.stride(0), q_nope.stride(1), q_pe.stride(0), q_pe.stride(1), kv.stride(0), out.stride(0),
-        out.stride(1), RANK=rank, ROPE=q_pe.shape[-1], BT=rows, BH=_TILE_HEADS, BLOCK_N=_TILE_N, PAGE=page_size,
-        HAS_SINKS=sinks is not None, num_warps=8, num_stages=2,
+        out.stride(1), RANK=rank, ROPE=q_pe.shape[-1], BT=rows or shape_rows, BH=_TILE_HEADS, BLOCK_N=block_n,
+        PAGE=page_size, HAS_SINKS=sinks is not None, num_warps=warps, num_stages=stages,
     )
     return out
