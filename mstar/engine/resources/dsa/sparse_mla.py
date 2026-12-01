@@ -196,8 +196,10 @@ def sparse_mla_paged(
     return _launch(q_nope, q_pe, kv, K, mode.value, picks, paging, sm_scale, sinks, splits, out)
 
 
-# a prefill window tile: rows (consecutive positions of one request) x heads per program, keys per inner step
-_TILE_ROWS, _TILE_HEADS, _TILE_N = 4, 16, 32
+# a prefill window tile: rows (consecutive positions of one request) x heads per program, keys per inner step. On an
+# H200 at 8000 rows (64 / 32 heads) 3.7 / 1.9 ms against the split kernel's 11.3 / 5.7; 4x16 rows by heads with 64
+# keys a step was the fastest of 1x16, 2x16, 4x16 (32 or 64 keys), 8x8 and 16x4
+_TILE_ROWS, _TILE_HEADS, _TILE_N = 4, 16, 64
 
 
 @triton.jit
