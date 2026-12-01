@@ -120,8 +120,9 @@ def compile_captured(
     Symbolic from the first trace, and without duck shapes: a later, more general trace of a frame would take the
     buckets the first compiled, and its compiles of them would come at their capture, where recompiling is refused.
     Duck shapes give dims equal at the first trace one symbol, which a bucket where they differ then traces again.
-    Floats stay constants, as a static compile has them: an unspecialized float reaches an op as a tensor's item,
-    which an op taking a float can't guard on."""
+    Floats and modules' ints stay constants, as a static compile has them: an unspecialized float reaches an op as a
+    tensor's item, which an op taking a float can't guard on, and a module's sizes symbolic would only slow every
+    trace."""
     kwargs = compile_kwargs(config_mode, inductor_options)
     if os.environ.get("MSTAR_TRACE_ONCE", "0") != "1":  # prototype A/B switch
         return torch.compile(forward, **kwargs)
@@ -131,7 +132,9 @@ def compile_captured(
     compiled = torch.compile(forward, fullgraph=kwargs["fullgraph"], dynamic=True, backend=backend)
 
     def call(*args, **kw):
-        with fx_config.patch(use_duck_shape=False), torch._dynamo.config.patch(specialize_float=True):
+        with fx_config.patch(use_duck_shape=False), torch._dynamo.config.patch(
+            specialize_float=True, allow_unspec_int_on_nn_module=False,
+        ):
             return compiled(*args, **kw)
 
     return call
