@@ -73,11 +73,19 @@ _FA_MAX_WORK_ITEMS = 16384
 _GRAPH_BUFFERS = ("_qo_indptr_buf", "_kv_indptr_buf", "_kv_indices_buf", "_kv_len_arr_buf")
 
 
+def work_list_stager() -> PinnedStager:
+    """A pinned ring for the planner's work lists (~600 KB a plan on FlashInfer 0.7.2), sized
+    for one plan a segment so its arena is allocated with the first captured wrapper rather
+    than grown on a serving step."""
+    return PinnedStager(torch.uint8, numel=1 << 20)
+
+
 def _direct_mla_backend(wrapper, num_heads: int, buffers: tuple[torch.Tensor, ...]) -> object | None:
     """The fa2/fa3 backend a captured ``BatchMLAPagedAttentionWrapper``'s plan resolved to, when
-    its later plans can call that backend's planner directly (``FlashInferMLAWrapper._plan_direct``)
-    on a checked FlashInfer version; else None. ``buffers``: the captured metadata buffers the
-    wrapper was built on, which the backend must still hold.
+    its later plans can call that backend's native planner directly (the module behind
+    FlashInfer's staging proxy, ``FlashInferMLAWrapper._plan_direct``) on a checked FlashInfer
+    version; else None. ``buffers``: the captured metadata buffers the wrapper was built on,
+    which the backend must still hold.
 
     Most of FlashInfer's MLA ``plan`` is Python that gives the same answer every step of a
     captured wrapper: argument dataclasses, checks of what the wrapper fixes (backend, dims,
@@ -235,16 +243,16 @@ class FlashInferMLAWrapper:
             if self._direct_backend is not None and not self._num_sms:
                 self._num_sms = torch.cuda.get_device_properties(self.device).multi_processor_count
             if self._direct_backend is not None and self._work_stager is None:
-                self._work_stager = PinnedStager(torch.uint8)
+                self._work_stager = work_list_stager()
 
     def _plan_direct(self, qo_indptr, kv_indptr, kv_indices, kv_lens, causal: bool) -> bool:
         """What FlashInfer's ``plan`` does per step on the path ``_direct_mla_backend`` checked:
         its native planner over the host arrays, the copy of the work lists it wrote into the
         int workspace, and the four metadata copies into the captured buffers. False, with
-        nothing changed, for a step it
-        does not cover: another row count, non-int32 or device inputs, more pages than the
-        buffer holds or than ``kv_indptr`` names, a work list that may not fit the planner's
-        arrays or its int32 arithmetic. ``plan`` then goes through FlashInfer's."""
+        nothing changed, for a step it does not cover: another row count, non-int32 or device
+        inputs, more pages than the buffer holds or than ``kv_indptr`` names, a work list that
+        may not fit the planner's arrays or its int32 arithmetic. ``plan`` then goes through
+        FlashInfer's."""
         backend = self._direct_backend
         rows = self.batch_size
         if (
@@ -268,7 +276,8 @@ class FlashInferMLAWrapper:
             or tiles * int(kv_lens.numpy().max()) >= 2**30
         ):
             return False
-        int_workspace, scratch = backend._int_workspace_buffer, backend._pin_memory_int_workspace_buffer
+        int_workspace = backend._int_workspace_buffer.view(torch.uint8)
+        scratch = backend._pin_memory_int_workspace_buffer.view(torch.uint8)
         plan_info, staged = self._workspace.plan(
             backend._cached_module._module.plan,
             backend._float_workspace_buffer, int_workspace, scratch, qo_indptr, kv_indptr, kv_lens,
@@ -402,7 +411,7 @@ class FlashInferMLAManager(AttentionManager):
             kwargs = {**self._wrapper_kwargs, "max_num_pages": captured_page_capacity(
                 num_rows, lease.bucket.num_tokens, self._kv_config)}
             if self._work_stager is None:
-                self._work_stager = PinnedStager(torch.uint8)
+                self._work_stager = work_list_stager()
             wrapper = FlashInferMLAWrapper(
                 workspace_buffer=self._workspaces.get(label, lease.slot),
                 batch_size=num_rows, use_cuda_graph=True, work_stager=self._work_stager, **kwargs,

@@ -136,7 +136,7 @@ def test_captured_plan_takes_rows_that_share_a_prefix():
 LORA, PAGE, POOL = 512, 64, 128
 
 
-def _captured_wrapper(heads, rope, rows, backend="auto"):
+def _captured_wrapper(heads, rope, rows, backend="auto", work_stager=None):
     from mstar.engine.resources.attn import flashinfer_mla as fm
     from mstar.engine.resources.attn.workspace import Workspace
 
@@ -148,7 +148,7 @@ def _captured_wrapper(heads, rope, rows, backend="auto"):
     return fm.FlashInferMLAWrapper(
         ws, num_qo_heads=heads, kv_lora_rank=LORA, qk_rope_head_dim=rope, page_size=PAGE,
         sm_scale=(128 + 64) ** -0.5, batch_size=rows, max_num_pages=POOL, device=DEV, use_cuda_graph=True,
-        backend=backend,
+        backend=backend, work_stager=work_stager,
     )
 
 
@@ -221,6 +221,37 @@ def test_direct_plan_matches_flashinfers_plan(monkeypatch, heads, rope, q_len, p
         assert torch.equal(full.run(q_nope, q_pe, cache), direct.run(q_nope, q_pe, cache))
     # a wrapper's first plan is FlashInfer's, and so is step 5's
     assert taken == [True] * 4 + [False] + [True] * 6
+
+
+def test_queued_direct_plans_keep_their_own_work_lists():
+    """Plans made while the GPU is still behind, two wrappers sharing one stager as a manager's
+    captured wrappers do: each step's attention reads that step's work lists, not a later plan's
+    (the planner rewrites its scratch every plan, and the ring reuses its segments)."""
+    from mstar.engine.resources.attn import flashinfer_mla as fm
+
+    heads, rope, rows = 8, 64, 4
+    rng = np.random.default_rng(3)
+    stager = fm.work_list_stager()
+    wrappers = [_captured_wrapper(heads, rope, rows, work_stager=stager) for _ in range(2)]
+    full = _captured_wrapper(heads, rope, rows)
+    cache = (torch.randn(POOL, PAGE, LORA + rope, device=DEV) * 0.5).to(torch.bfloat16)
+    batch, _ = _mla_step(rng, rows, 1)
+    for w in wrappers:
+        w.plan(dtype=torch.bfloat16, **batch)
+    steps = []
+    torch.cuda.synchronize()
+    torch.cuda._sleep(100_000_000)  # every copy and run below queues behind this
+    for i in range(12):  # past the ring's 8 segments
+        batch, _ = _mla_step(rng, rows, 1)
+        q = torch.randn(rows, heads, LORA + rope, device=DEV).to(torch.bfloat16)
+        w = wrappers[i % 2]
+        w.plan(dtype=torch.bfloat16, **batch)
+        steps.append((batch, q, w.run(q[..., :LORA].contiguous(), q[..., LORA:].contiguous(), cache)))
+    torch.cuda.synchronize()
+    for batch, q, out in steps:
+        full._planner_key = None
+        full.plan(dtype=torch.bfloat16, **batch)
+        assert torch.equal(out, full.run(q[..., :LORA].contiguous(), q[..., LORA:].contiguous(), cache))
 
 
 def test_a_replay_attends_the_direct_plan():
