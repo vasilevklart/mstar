@@ -20,8 +20,11 @@ from mstar.engine.resources import (
     resolve_spec_dependencies,
 )
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
+from mstar.platforms import current_platform
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+# FlashInfer's MLA kernels JIT-build for NVIDIA; an AMD GPU runs TRITON_MLA (test_triton_mla.py)
+pytestmark = pytest.mark.skipif(not (torch.cuda.is_available() and current_platform.is_cuda()),
+                                reason="needs an NVIDIA GPU")
 DEV = torch.device("cuda")
 
 

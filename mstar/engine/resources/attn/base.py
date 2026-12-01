@@ -456,6 +456,11 @@ class AttentionManager(AttentionResource):
                     f"attention {spec.resource_key!r}: backend 'triton_mla' serves neither a "
                     "context-parallel pool nor steps split over SP ranks"
                 )
+            if torch.device(info.device).type != "cuda":
+                raise ValueError(
+                    f"attention {spec.resource_key!r}: backend 'triton_mla' runs on a GPU, not "
+                    f"{info.device}; name 'auto' (FlashInfer's torch fallback on the CPU)"
+                )
             from mstar.engine.resources.attn.triton_mla import TritonMLAManager
 
             return TritonMLAManager(

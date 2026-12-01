@@ -48,7 +48,11 @@ from mstar.engine.resources.step import BucketKey, SlotLease, StepContext
 from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform
 
 CPU = torch.device("cpu")
-needs_triton = pytest.mark.skipif(not triton_mla._HAS_TRITON, reason="the kernel needs triton")
+# a real install: test/modular/conftest.py stands a stub in for a missing triton, which a child
+# process wouldn't have
+needs_triton = pytest.mark.skipif(
+    not (triton_mla._HAS_TRITON and getattr(sys.modules.get("triton"), "__file__", None)),
+    reason="the kernel needs triton")
 
 
 @pytest.fixture(autouse=True)
@@ -249,8 +253,17 @@ def test_auto_builds_flashinfer_mla_on_a_cpu_device(monkeypatch, platform):
     assert type(AttentionManager.build(mla_spec(), info(mla_config()))) is FlashInferMLAManager
 
 
-def test_triton_mla_builds_where_it_is_named():
-    assert type(AttentionManager.build(mla_spec(AttnBackend.TRITON_MLA), info(mla_config()))) is TritonMLAManager
+def test_triton_mla_named_for_a_cpu_resource_is_refused():
+    with pytest.raises(ValueError, match="runs on a GPU"):
+        AttentionManager.build(mla_spec(AttnBackend.TRITON_MLA), info(mla_config()))
+
+
+def test_a_row_with_no_pages_attends_nothing():
+    """kernel_rows gives a page-less row one key (the sink's); MLA gives it none."""
+    m = manager()
+    m.plan(AttentionStep(), context([view("a", [3], 5, 1), view("b", [], 0, 1)], 64))
+    plan = m._current_plans["main"].staged
+    assert plan.seqused_k.tolist() == [5, 0] and plan.block_table[1, 0].item() == SINK_PAGE
 
 
 def test_triton_mla_refuses_a_context_parallel_pool():
@@ -280,16 +293,18 @@ def _views(mix, page, pool):
 
 
 def _run(module, views, page, pool, heads, rank, rope, dtype, device, segments, scale=None):
+    """The views' rows, then a row with no keys (its sink-page table and NaN sink must not reach
+    its zero output); returns (out, reference) over every token."""
     scale = scale or 1 / math.sqrt(rank)
-    rows = len(views)
+    rows = len(views) + 1
     ip = build_paged_indptrs(views, page)
     kv_indptr = ip.paged_kv_indptr.numpy()
     width = int(np.diff(kv_indptr).max()) + 1
     table = torch.full((rows, width), SINK_PAGE, dtype=torch.int32)
-    for i in range(rows):
+    for i in range(rows - 1):
         table[i, : kv_indptr[i + 1] - kv_indptr[i]] = ip.paged_kv_indices[kv_indptr[i]:kv_indptr[i + 1]]
-    cu_q = ip.qo_indptr.to(torch.int32)
-    lens = torch.tensor([v.length for v in views], dtype=torch.int32)
+    cu_q = torch.cat((ip.qo_indptr, ip.qo_indptr[-1:] + 1)).to(torch.int32)
+    lens = torch.tensor([v.length for v in views] + [0], dtype=torch.int32)
     tokens = int(cu_q[-1])
     layer = poisoned_layer(pool, page, rank + rope, views, dtype, device)
     q_nope = torch.randn(tokens, heads, rank, device=device).to(dtype)
@@ -297,7 +312,8 @@ def _run(module, views, page, pool, heads, rank, rope, dtype, device, segments, 
     out = torch.empty(tokens, heads, rank, dtype=dtype, device=device)
     module.mla_attention(q_nope, q_pe if rope else None, layer, table.to(device), lens.to(device), cu_q.to(device),
                          out, num_rows=rows, scale=scale, page_size=page, segments=segments)
-    return out, reference(q_nope, q_pe, layer, views, scale)
+    ref = torch.cat((reference(q_nope, q_pe, layer, views, scale), torch.zeros(1, heads, rank, device=device)))
+    return out, ref
 
 
 # (heads, rope, page, segments): one head block or several, a rope part or none, tiles of 32 or 16

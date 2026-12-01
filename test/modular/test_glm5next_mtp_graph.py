@@ -27,11 +27,13 @@ from mstar.model.glm5_next.glm5_next_model import Glm5NextModel, process_weights
 from mstar.model.glm5_next.submodules import HOLE_KPE, Glm5NextLLMSubmodule
 from mstar.model.glm5_next.weight_loader import restore_fp32_params
 from mstar.model.submodule_base import BatchedModelOutput, ModelInputsFromEngine
+from mstar.platforms import current_platform
 from mstar.utils.fp8_block import Fp8BlockQuantConfig
 
+# an MI300X reports 9.4 as its capability, so ask the platform for an NVIDIA sm90
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and fused_decode._HAS_TRITON
-         and torch.cuda.get_device_capability()[0] == 9),
+         and (current_platform.cuda_capability() or (0,))[0] == 9),
     reason="needs sm90 (FlashInfer MLA) + triton",
 )
 

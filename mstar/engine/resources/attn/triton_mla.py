@@ -148,7 +148,8 @@ if _HAS_TRITON:
         if local * BLOCK_Q < q_len:
             m = tl.arange(0, BLOCK_M)
             q_pos = local * BLOCK_Q + m // BLOCK_H  # the query's index among its row's
-            head = head_block * BLOCK_H + m % BLOCK_H
+            # int64: a strided q (heads major underneath) can put a head past 2**31 elements
+            head = (head_block * BLOCK_H + m % BLOCK_H).to(tl.int64)
             live_q = (q_pos < q_len) & (head < H)
             tok = (q_start + q_pos).to(tl.int64)
             d = tl.arange(0, L)
@@ -161,7 +162,8 @@ if _HAS_TRITON:
             seq_len = tl.load(seq_lens + row)
             ctx = seq_len - q_len  # the keys before this step's queries
             # the keys the block's last query sees, in tiles, and this segment's share of them
-            n_tiles = tl.cdiv(tl.minimum(ctx + (local + 1) * BLOCK_Q, seq_len), TILE)
+            # (none for a row with no keys, whose queries come out zero)
+            n_tiles = tl.cdiv(tl.maximum(tl.minimum(ctx + (local + 1) * BLOCK_Q, seq_len), 0), TILE)
             per_seg = tl.cdiv(n_tiles, SEGMENTS)
             t_lo = seg * per_seg
             t_hi = tl.minimum(t_lo + per_seg, n_tiles)
@@ -240,6 +242,8 @@ def mla_attention(q_nope, q_pe, kv, block_table, seq_lens, cu_q, out, *, num_row
     R = q_pe.shape[2] if q_pe is not None else 0
     assert kv.shape[-1] == L + R and kv.stride(-1) == 1 and q_nope.stride(-1) == 1
     assert out.shape == (T, H, L) and out.stride(-1) == 1
+    if num_rows == 0 or T == 0:
+        return out  # no row for a program to find
     tile = tile_size(page_size)
     block_h, block_q, head_blocks = head_blocking(H)
     grid = ((T // block_q + num_rows) * head_blocks, segments)
@@ -362,6 +366,9 @@ class TritonMLAManager(AttentionManager):
         plans = {}
         for label, kv_out in plan_outputs.items():
             rows = kernel_rows(kv_out.cpu_indptrs, page_size)
+            # a row with no pages has no keys: its queries come out zero, as FlashInfer's MLA
+            # gives them, rather than reading the sink page's first latent
+            rows = rows._replace(kv_lens=np.where(np.diff(rows.kv_indptr) > 0, rows.kv_lens, 0).astype(np.int32))
             if not step.causal and int(np.diff(rows.qo_indptr).max(initial=1)) > 1:
                 # one query per row sees its whole row under the causal mask too
                 raise ValueError(
