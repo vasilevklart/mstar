@@ -9,11 +9,12 @@ a sequential fp32 torch reference of the gated delta rule:
 with q and k L2-normalised, the state K-last ([HV, V, K]) as the pool holds
 it, and v-head h reading k-head h // (HV / HK).
 
-The eager chunked prefill, the sequential prefill a captured bucket runs, and
-both decode kernels must each match the reference, and so each other. Capture
-tests record a bucket against the runner's dummy rows and replay it on layouts
-it never saw: fewer rows (padding rows on the sink), slots handed back and
-reused, a batch that fills the bucket exactly.
+The eager chunked prefill, the two prefills a captured bucket can run (the
+chunked one on the bucket's bounded schedule, and the sequential one), and both
+decode kernels must each match the reference, and so each other. Capture tests
+record a bucket against the runner's dummy rows and replay it on layouts it
+never saw: fewer rows (padding rows on the sink), slots handed back and reused,
+a batch that fills the bucket exactly.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from mstar.engine.resources.linear_attn import (
     LinearAttnVariant,
 )
 from mstar.engine.resources.linear_attn.gdn_kernels_aiter import (
+    AiterCapturedChunkedPrefill,
     AiterChunkedPrefill,
     AiterGDNKernels,
     AiterSequentialDecode,
@@ -301,24 +303,34 @@ def test_eager_prefill_with_a_zero_span_row():
     assert torch.equal(state[others], before[others])
 
 
-# --- the sequential prefill a captured bucket runs -------------------------------
+# --- the prefills a captured bucket runs -------------------------------------------
+
+CAPTURED = {"chunked": AiterCapturedChunkedPrefill, "sequential": AiterSequentialPrefill}
 
 
-def test_sequential_prefill_agrees_with_chunked_and_the_reference():
+def build_captured(kind, geometry=GQA, state_dtype=torch.float32, **config):
+    """`build`, with captured buckets on the ``kind`` prefill."""
+    pool, manager = build(geometry, state_dtype, **config)
+    manager._kernels.chunked_capture = kind == "chunked"
+    return pool, manager
+
+
+@pytest.mark.parametrize("kind", list(CAPTURED))
+def test_captured_prefill_agrees_with_chunked_and_the_reference(kind):
     rows = [("r0", 100), ("r1", 3), ("r2", 120), ("r3", 13)]
     tokens = sum(s for _, s in rows)  # 236 of the bucket's 256
     w = weights()
     x = inputs(tokens)
     outs, states = [], []
     for captured in (False, True):
-        pool, manager = build()
+        pool, manager = build_captured(kind)
         lease = (
             SlotLease(slot=0, bucket=BucketKey("prefill", bs=4, num_tokens=256))
             if captured else None
         )
         plan_step(pool, manager, rows, walk="prefill", lease=lease)
         kernel = manager.current_plan()._kernel
-        assert isinstance(kernel, AiterSequentialPrefill if captured else AiterChunkedPrefill)
+        assert isinstance(kernel, CAPTURED[kind] if captured else AiterChunkedPrefill)
         state = pool.block("state", 0)
         before = state.clone()
         # a captured bucket's inputs are its whole token width; the tail is
@@ -387,9 +399,32 @@ def capture(fn):
     return graph, out
 
 
-def test_a_captured_prefill_bucket_replays_layouts_it_never_saw():
-    bs, tokens = 4, 64
-    pool, manager = build()
+REPLAYS = {
+    (4, 64): [
+        [("a", 20), ("b", 9)],                      # padding rows on the sink
+        [("c", 16), ("d", 16), ("e", 16), ("f", 16)],  # fills the bucket exactly
+        [("g", 64)],                                 # one row takes it all
+        [("h", 5), ("i", 1), ("j", 30)],
+    ],
+    # rows of many chunks, a chunk's worth of rows past the bucket's, and the
+    # most chunks the bucket can hold (three one-token rows and 509 tokens)
+    (4, 512): [
+        [("a", 300), ("b", 77)],
+        [("c", 1), ("d", 1), ("e", 1), ("f", 509)],
+        [("g", 512)],
+        [("h", 128), ("i", 64), ("j", 200), ("k", 120)],
+        [("l", 65)],
+    ],
+    # (a one-token row alone would plan as decode here; a packed capture forces prefill)
+    (1, 256): [[("a", 256)], [("b", 3)], [("c", 129)]],
+}
+
+
+@pytest.mark.parametrize("bucket", list(REPLAYS), ids=lambda b: f"bs{b[0]}x{b[1]}")
+@pytest.mark.parametrize("kind", list(CAPTURED))
+def test_a_captured_prefill_bucket_replays_layouts_it_never_saw(kind, bucket):
+    bs, tokens = bucket
+    pool, manager = build_captured(kind)
     w = weights()
     lease = SlotLease(slot=0, bucket=BucketKey("prefill", bs=bs, num_tokens=tokens))
     static = inputs(tokens, seed=99)
@@ -398,15 +433,11 @@ def test_a_captured_prefill_bucket_replays_layouts_it_never_saw():
         pool.ingest_request(rid)
     plan_step(pool, manager, [(rid, tokens // bs) for rid in dummies],
               walk="prefill", lease=lease, capture=True)
+    assert isinstance(manager.current_plan()._kernel, CAPTURED[kind])
     graph, out = capture(lambda: run(manager, pool, static, w))
     torch.cuda.synchronize()
 
-    layouts = [
-        [("a", 20), ("b", 9)],                      # padding rows on the sink
-        [("c", 16), ("d", 16), ("e", 16), ("f", 16)],  # fills the bucket exactly
-        [("g", 64)],                                 # one row takes it all
-        [("h", 5), ("i", 1), ("j", 30)],
-    ]
+    layouts = REPLAYS[bucket]
     for step, rows in enumerate(layouts):
         padding = dummies[len(rows):]
         rstep, ctx = plan_step(pool, manager, rows, walk="prefill", lease=lease, padding=padding)

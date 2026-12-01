@@ -7,8 +7,9 @@ steps, a prefill a captured bucket can hold, and decode.
 
 ``FlashInferGDNKernels`` runs FlashInfer's CUTLASS kernels (NVIDIA), whose
 chunked prefill captures as is. ``AiterGDNKernels`` (``gdn_kernels_aiter.py``)
-runs AITER's Triton and FlyDSL kernels (AMD), whose chunked prefill builds its
-schedule on the host and so serves eager steps only.
+runs AITER's Triton, HIP and FlyDSL kernels (AMD), whose chunked prefill
+builds its schedule on the host, so a captured bucket runs it on a schedule
+bounded by the bucket instead.
 """
 
 from __future__ import annotations

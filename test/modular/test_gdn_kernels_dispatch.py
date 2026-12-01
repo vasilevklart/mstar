@@ -40,6 +40,7 @@ from mstar.engine.resources.linear_attn.gdn_kernels import (
 )
 from mstar.engine.resources.linear_attn.gdn_kernels_aiter import (
     DEFAULT_MAX_CAPTURED_PREFILL_TOKENS,
+    AiterCapturedChunkedPrefill,
     AiterChunkedPrefill,
     AiterGDNKernels,
     AiterSequentialDecode,
@@ -212,7 +213,7 @@ def test_auto_builds_aiter_on_an_amd_gpu(on_platform, aiter_installed):
     assert type(manager._get_wrapper("main", is_decode=False)._kernel) is AiterChunkedPrefill
     assert type(manager._get_wrapper("main", is_decode=True)._kernel) is FlyDSLDecode
     captured = manager._get_wrapper("main", is_decode=False, lease=lease("prefill_text", 4, 256))
-    assert type(captured._kernel) is AiterSequentialPrefill
+    assert type(captured._kernel) is AiterCapturedChunkedPrefill
 
 
 def test_flashinfer_named_on_an_amd_gpu_fails_at_build(on_platform):
@@ -310,7 +311,7 @@ def test_aiter_refuses_prefill_buckets_past_its_bound(on_platform, aiter_install
     assert captures(manager, batched(4 * bound))
     # asked about a step alone, with no bucket, it refuses nothing
     assert manager.can_capture_step(LinearAttnStep())
-    # a refused bucket warms up on the chunked kernel it runs on when serving, a captured one on the sequential
+    # a refused bucket warms up on the eager kernel it runs on when serving, a captured one on the bucket's
     big, small = packed(1, 2 * bound), packed(16, bound)
     with caplog.at_level("INFO", logger="mstar.engine.resources.linear_attn.gdn"):
         manager.build_accelerator_graph_buffers([big, small], max_bs=16, max_seq_len=2 * bound)
@@ -319,7 +320,35 @@ def test_aiter_refuses_prefill_buckets_past_its_bound(on_platform, aiter_install
     assert len(reasons) == 1 and "runs 1 capture buckets eagerly" in reasons[0], reasons
     assert "max_captured_prefill_tokens" in reasons[0]
     assert type(manager._get_wrapper("main", False, lease=SlotLease(0, big.bucket))._kernel) is AiterChunkedPrefill
-    assert type(manager._get_wrapper("main", False, lease=SlotLease(0, small.bucket))._kernel) is AiterSequentialPrefill
+    small_kernel = manager._get_wrapper("main", False, lease=SlotLease(0, small.bucket))._kernel
+    assert type(small_kernel) is AiterCapturedChunkedPrefill
+
+
+def test_a_captured_bucket_takes_the_sequential_kernel_where_the_chunked_stages_dont_serve(
+    on_platform, monkeypatch,
+):
+    """The bounded schedule is checked against FlyDSL's prepare and the HIP
+    hidden-state stage: K = V = 128 on gfx942/gfx950, with flydsl."""
+    cuda = torch.device("cuda")
+    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: True)
+    on_platform(_Mi300x())
+    assert build(device=cuda)._kernels.chunked_capture
+    small = DeltaNetGeometry(num_k_heads=4, num_v_heads=8, head_k_dim=64, head_v_dim=64, conv_kernel_size=4)
+    manager = build(device=cuda, pool=pool_spec(geometry=small))
+    assert not manager._kernels.chunked_capture
+    captured = manager._get_wrapper("main", False, lease=lease("prefill_text", 1, 64))
+    assert type(captured._kernel) is AiterSequentialPrefill
+
+    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: name != "flydsl")
+    assert not build(device=cuda)._kernels.chunked_capture
+
+    class _Mi210(RocmPlatform):
+        def arch(self, device=None):
+            return "gfx90a"
+
+    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: True)
+    on_platform(_Mi210())
+    assert not build(device=cuda)._kernels.chunked_capture
 
 
 def test_a_bound_of_zero_leaves_decode_captured(on_platform, aiter_installed):
@@ -383,7 +412,7 @@ def test_a_split_walk_runs_both_halves_on_aiters_kernels(on_platform, aiter_inst
     assert type(eager._prefill._kernel) is AiterChunkedPrefill
     assert type(eager._decode._kernel) is FlyDSLDecode
     captured = manager._get_wrapper("main", False, lease=lease("mixed", 8, 64), split=MIXED)
-    assert type(captured._prefill._kernel) is AiterSequentialPrefill
+    assert type(captured._prefill._kernel) is AiterCapturedChunkedPrefill
     assert type(captured._decode._kernel) is FlyDSLDecode
     for wrapper in (eager, captured):
         assert not wrapper.qk_l2norm_in_kernel
