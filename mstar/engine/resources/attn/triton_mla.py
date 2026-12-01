@@ -209,7 +209,7 @@ if _HAS_TRITON:
                           H: tl.constexpr, L: tl.constexpr, SEGMENTS: tl.constexpr):
         """One (token, head): the segments' partials merged by their maxima."""
         tok = tl.program_id(0)
-        head = tl.program_id(1)
+        head = tl.program_id(1).to(tl.int64)  # a strided out can put a head past 2**31 elements
         if tok < tl.load(cu_q + num_rows):
             sg = tl.arange(0, SEGMENTS)
             base = (tok.to(tl.int64) * H + head) * SEGMENTS
