@@ -212,7 +212,9 @@ def capture_into_graph(
     A torch.compile'd forward that would recompile inside the capture is
     failed up front with the guard that broke: dynamo saves the CUDA RNG state
     before it compiles, which CUDA refuses during capture, so such a capture
-    cannot succeed and would otherwise die with an unrelated error.
+    cannot succeed and would otherwise die with an unrelated error. A forward
+    whose trace has no compile for the bucket yet (`compile_per_shape`) is
+    failed the same way, before Inductor compiles or tunes inside the capture.
     """
     backend = DeviceCapability.of(device).graph_backend
     if backend is None:
@@ -873,9 +875,10 @@ class AcceleratorGraphRunner:
     def _recompile_limit(self) -> int | None:
         """The dynamo recompile limit this node's compiled calls run under, None where the
         engine's holds: ``compiled_entries_per_shape`` entries per compiled bucket the runner
-        captures (each batch size, token count, key and lean twin traces apart), and some
-        for the engine's compiled forward, which shares the code objects. A capture past the
-        limit would run uncompiled inside its graph."""
+        captures, and some for the engine's compiled forward, which shares the code objects.
+        A bound: a frame is traced once for every bucket (`compile_captured`) unless it guards
+        on a bucket's size or its rows. A capture past the limit would run uncompiled inside
+        its graph."""
         shapes = {
             (spec.config_idx, spec.bs, spec.num_tokens, spec.bucket.cg_key_info, spec.bucket.lean)
             for spec in self._get_slot_specs() if spec.config.compile
