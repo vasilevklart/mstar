@@ -71,7 +71,7 @@ def _rows(seqs, sizes, windows, history, device, exempt=None) -> NGramRows:
             rows[r, p % history] = seq[p]
         rows[r, history] = len(seq)
     return NGramRows(
-        rows=rows.to(device),
+        seqs=rows.to(device),
         size=torch.tensor(sizes, dtype=torch.int32, device=device),
         window=torch.tensor(windows, dtype=torch.int32, device=device),
         exempt=None if exempt is None else torch.tensor(exempt, dtype=torch.long, device=device),
@@ -154,7 +154,7 @@ def test_the_scalar_rows_carry_n_and_the_window():
     assert (bufs.ngram_size.master[1], bufs.ngram_window.master[1]) == (3, 8)
     assert (bufs.ngram_size.master[0], bufs.ngram_window.master[0]) == (0, 0)  # the trash row bans nothing
     rows = bufs.slice_for_bs(2)["ngram"]
-    assert rows.rows.shape == (2, 17) and rows.history == 16
+    assert rows.seqs.shape == (2, 17) and rows.history == 16
 
 
 def test_a_sequence_keeps_its_last_tokens_in_order():
@@ -174,6 +174,26 @@ def test_a_sequence_keeps_its_last_tokens_in_order():
     hist.register("b")  # a's slot, from an empty sequence
     assert hist._rid_to_slot["b"] == 1 and _lengths(hist, ["b", "c"]) == [0, 0]
     assert 0 not in hist._rid_to_slot.values()  # the scratch row stays unowned
+
+
+def test_a_graph_step_round_trips_only_its_kept_rows():
+    """Gather a padded step's rows, advance them as a replay would, scatter
+    them back: a dropped draw leaves its row as it was, padding writes nothing."""
+    hist = TokenHistory(history=4, device=CPU)
+    hist.allocate_step_buffers(4)
+    for rid, prompt in (("a", [1, 2]), ("b", [7, 8, 9])):
+        hist.register(rid)
+        hist.extend(rid, torch.tensor(prompt))
+    hist.gather_step(["a", "b"], padded_bs=4)
+    assert hist.step_rows[:2, -1].tolist() == [2, 3] and hist.step_rows[2:, -1].tolist() == [0, 0]
+    for r, tok in enumerate((5, 6)):  # the replay's appends
+        count = int(hist.step_rows[r, -1])
+        hist.step_rows[r, count % 4] = tok
+        hist.step_rows[r, -1] = count + 1
+    hist.scatter_step(keep=torch.tensor([True, False]))
+    a, b = hist.read(["a", "b"])[1]
+    assert _ring_sequence(a) == [1, 2, 5] and _ring_sequence(b) == [7, 8, 9]
+    assert hist.read(["nobody"])[1][0, -1] == 0  # the scratch row took nothing
 
 
 def _banning(**spec) -> SamplerResource:
@@ -276,8 +296,12 @@ def test_the_kernel_bans_what_transformers_bans(dtype, exempt):
         unban_ngrams(logits, ban, rows, drawn)
         assert torch.equal(logits, before)
         for r, seq in enumerate(seqs):
-            row = rows.rows[r].cpu()
-            assert int(row[-1]) == len(seq) + 1 and _ring_sequence(row)[-1] == int(drawn[r])
+            # a row that bans takes its draw; one that doesn't is the scratch row, which never grows
+            row = rows.seqs[r].cpu()
+            grew = sizes[r] > 0
+            assert int(row[-1]) == len(seq) + grew
+            if grew:
+                assert _ring_sequence(row)[-1] == int(drawn[r])
     assert checked_hf > 20
 
 
@@ -295,6 +319,23 @@ def test_a_long_ngram_over_the_ocr_window():
     assert want == {loop[len(seq) % 12]}
     for r in range(2):
         assert set(torch.nonzero(logits[r] == float("-inf")).flatten().tolist()) == want
+
+
+@needs_cuda
+@pytest.mark.parametrize("on_device", [False, True])
+def test_the_prompt_joins_the_ring_on_the_gpu(on_device):
+    """`extend`'s kernel, from host tokens (through the pinned arena) or device
+    ones, with spans shorter and longer than the ring."""
+    dev = torch.device("cuda")
+    hist = TokenHistory(history=8, device=dev)
+    hist.register("a")
+    seq = []
+    for span in ([1, 2, 3], list(range(10, 23)), [4, 5]):
+        tokens = torch.tensor(span)
+        hist.extend("a", tokens.to(dev) if on_device else tokens)
+        seq += span
+        row = hist.read(["a"])[1][0].cpu()
+        assert int(row[-1]) == len(seq) and _ring_sequence(row) == seq[-8:]
 
 
 @needs_cuda

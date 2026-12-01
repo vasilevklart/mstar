@@ -25,14 +25,14 @@ _BLOCK = 128
 @dataclass
 class NGramRows:
     """A step's rows of the n-gram ban, ``[B]`` unless noted."""
-    rows: torch.Tensor            # [B, H + 1] int32: the ring, position p at p % H, then the length
+    seqs: torch.Tensor            # [B, H + 1] int32: the ring, position p at p % H, then the length
     size: torch.Tensor            # int32 n, 0 = no ban
     window: torch.Tensor          # int32, 0 = all H
     exempt: torch.Tensor | None   # [E] int64, never banned
 
     @property
     def history(self) -> int:
-        return self.rows.shape[1] - 1
+        return self.seqs.shape[1] - 1
 
 
 class NGramBan(NamedTuple):
@@ -97,10 +97,11 @@ def _ngram_ban_kernel(
 
 @triton.jit
 def _ngram_unban_kernel(
-    logits_ptr, stride_b, stride_v, ids_ptr, saved_ptr, ends_ptr, rows_ptr, rows_stride, sampled_ptr,
+    logits_ptr, stride_b, stride_v, ids_ptr, saved_ptr, ends_ptr, rows_ptr, rows_stride, size_ptr, sampled_ptr,
     H: tl.constexpr, BLOCK: tl.constexpr,
 ):
-    """One row: its banned logits back, then its drawn token onto its ring."""
+    """One row: its banned logits back, then, if it bans, its drawn token onto
+    its ring (a row that doesn't is the scratch row, which must not grow)."""
     row = tl.program_id(0)
     ends = tl.load(ends_ptr + row)
     logits = logits_ptr + row * stride_b
@@ -110,10 +111,38 @@ def _ngram_unban_kernel(
         tok = tl.load(ids_ptr + row * H + k, mask=k < ends, other=-1)
         value = tl.load(saved_ptr + row * H + k, mask=tok >= 0, other=0.0)
         tl.store(logits + tok * stride_v, value.to(logits_ptr.dtype.element_ty), mask=tok >= 0)
-    hist = rows_ptr + row * rows_stride
-    total = tl.load(hist + H)
-    tl.store(hist + total % H, tl.load(sampled_ptr + row).to(tl.int32))
-    tl.store(hist + H, total + 1)
+    if tl.load(size_ptr + row) > 0:
+        hist = rows_ptr + row * rows_stride
+        total = tl.load(hist + H)
+        tl.store(hist + total % H, tl.load(sampled_ptr + row).to(tl.int32))
+        tl.store(hist + H, total + 1)
+
+
+@triton.jit
+def _ngram_extend_kernel(row_ptr, src_ptr, n, kept, H: tl.constexpr, BLOCK: tl.constexpr):
+    """One row: a prompt span of ``n`` tokens, of which ``src`` holds the last
+    ``kept``, onto its ring, then the length."""
+    total = tl.load(row_ptr + H)
+    lanes = tl.arange(0, BLOCK)
+    for start in range(0, kept, BLOCK):
+        i = start + lanes
+        tok = tl.load(src_ptr + i, mask=i < kept)
+        tl.store(row_ptr + (total + n - kept + i) % H, tok, mask=i < kept)
+    tl.store(row_ptr + H, total + n)
+
+
+def extend_sequence(row: torch.Tensor, src: torch.Tensor, n: int) -> None:
+    """Append a span of ``n`` prompt tokens to one `TokenHistory` row ``[H + 1]``,
+    of which ``src`` (int32, on the row's device) holds the last ``min(n, H)``."""
+    history = row.numel() - 1
+    if row.is_cuda:
+        with torch.cuda.device(row.device):
+            _ngram_extend_kernel[(1,)](row, src, n, src.numel(), H=history, BLOCK=_BLOCK, num_warps=4)
+        return
+    count = row[history:]
+    at = (count.long() + (n - src.numel()) + torch.arange(src.numel())) % history
+    row.index_copy_(0, at, src)
+    count.add_(n)
 
 
 def ban_ngrams(logits: torch.Tensor, rows: NGramRows) -> NGramBan:
@@ -127,7 +156,7 @@ def ban_ngrams(logits: torch.Tensor, rows: NGramRows) -> NGramBan:
     exempt = rows.exempt
     with torch.cuda.device(logits.device):
         _ngram_ban_kernel[(batch,)](
-            logits, logits.stride(0), logits.stride(1), rows.rows, rows.rows.stride(0), rows.size, rows.window,
+            logits, logits.stride(0), logits.stride(1), rows.seqs, rows.seqs.stride(0), rows.size, rows.window,
             exempt if exempt is not None else rows.size,  # a placeholder pointer
             ids, saved, ends, logits.shape[1],
             H=history, NUM_EXEMPT=0 if exempt is None else exempt.numel(), BLOCK=_BLOCK, num_warps=4,
@@ -136,11 +165,11 @@ def ban_ngrams(logits: torch.Tensor, rows: NGramRows) -> NGramBan:
 
 
 def unban_ngrams(logits: torch.Tensor, ban: NGramBan, rows: NGramRows, sampled: torch.Tensor) -> None:
-    """Undo ``ban`` on ``logits``, and append each row's ``sampled`` token to
-    ``rows`` (every row: the caller keeps the rows whose draw counts). Graph-safe."""
+    """Undo ``ban`` on ``logits``, and append each banning row's ``sampled``
+    token to ``rows`` (the caller keeps the rows whose draw counts). Graph-safe."""
     with torch.cuda.device(logits.device):
         _ngram_unban_kernel[(logits.shape[0],)](
             logits, logits.stride(0), logits.stride(1), ban.ids, ban.saved, ban.ends,
-            rows.rows, rows.rows.stride(0), sampled,
+            rows.seqs, rows.seqs.stride(0), rows.size, sampled,
             H=rows.history, BLOCK=_BLOCK, num_warps=4,
         )
