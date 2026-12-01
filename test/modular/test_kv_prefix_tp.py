@@ -351,6 +351,20 @@ def test_above_one_rank_the_cache_opens_only_where_the_serving_config_opts_in():
     )
 
 
+@pytest.mark.parametrize("flag", ["prefix_cache", "prefix_cache_tp", "context_parallel"])
+def test_a_kv_flag_quoted_in_the_serving_config_is_refused(flag):
+    """YAML reads a quoted "false" as a string, which is true: prefix_cache_tp:
+    "false" opened the cache across ranks."""
+    spec = KVSpec(resource_key="kv", nodes={NODE}, config=PagedKVConfig(
+        num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4096, num_qo_heads=2, max_num_pages=32,
+        page_size=PAGE_SIZE,
+    ))
+    declared = getattr(spec.config, flag)
+    with pytest.raises(ValueError, match=f"{flag} must be true or false, got 'false'"):
+        apply_yaml_overrides([spec], yaml.safe_load(f"resources:\n  kv:\n    max_num_pages: 16\n    {flag}: 'false'\n"))
+    assert (spec.config.max_num_pages, getattr(spec.config, flag)) == (32, declared)
+
+
 @pytest.mark.parametrize("exchange", ["all_gather", "ring"])
 @pytest.mark.parametrize("size", [1, 8])
 def test_the_thinkers_cache_stays_open_under_a_sequence_shard(size, exchange):

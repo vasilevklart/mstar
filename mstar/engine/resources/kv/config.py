@@ -384,6 +384,14 @@ class PagedKVConfig(KVConfig):
     ) -> None:
         """How much cache this deployment gets, and how it is cut up."""
         for name, value in (
+            ("prefix_cache", prefix_cache),
+            ("prefix_cache_tp", prefix_cache_tp),
+            ("context_parallel", context_parallel),
+        ):
+            # the string "false" would otherwise read as true
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{name} must be true or false, got {value!r}")
+        for name, value in (
             ("max_num_pages", max_num_pages),
             ("page_size", page_size),
             ("max_seq_len", max_seq_len),
