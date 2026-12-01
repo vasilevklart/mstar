@@ -64,14 +64,17 @@ def reference_banned(seq, n, window, history, exempt=()) -> set[int]:
 
 
 def _rows(seqs, sizes, windows, history, device, exempt=None) -> NGramRows:
-    """``NGramRows`` holding ``seqs`` as `TokenHistory` rows: a ring, then the length."""
-    rows = torch.full((len(seqs), history + 1), -1, dtype=torch.int32)
-    for r, seq in enumerate(seqs):
+    """``NGramRows`` holding ``seqs`` as `TokenHistory` rows (a ring, then the
+    length) at slots 1.., behind a blank scratch row 0."""
+    rows = torch.full((len(seqs) + 1, history + 1), -1, dtype=torch.int32)
+    rows[0, history] = 0
+    for r, seq in enumerate(seqs, start=1):
         for p in range(max(0, len(seq) - history), len(seq)):
             rows[r, p % history] = seq[p]
         rows[r, history] = len(seq)
     return NGramRows(
         seqs=rows.to(device),
+        index=torch.arange(1, len(seqs) + 1, device=device),
         size=torch.tensor(sizes, dtype=torch.int32, device=device),
         window=torch.tensor(windows, dtype=torch.int32, device=device),
         exempt=None if exempt is None else torch.tensor(exempt, dtype=torch.long, device=device),
@@ -85,7 +88,7 @@ def _ring_sequence(row: torch.Tensor) -> list[int]:
 
 
 def _lengths(hist: TokenHistory, rids) -> list[int]:
-    return hist.read(rids)[1][:, -1].tolist()
+    return [hist.length(rid) for rid in rids]
 
 
 # ── CPU: plumbing ───────────────────────────────────────────────────────
@@ -154,7 +157,7 @@ def test_the_scalar_rows_carry_n_and_the_window():
     assert (bufs.ngram_size.master[1], bufs.ngram_window.master[1]) == (3, 8)
     assert (bufs.ngram_size.master[0], bufs.ngram_window.master[0]) == (0, 0)  # the trash row bans nothing
     rows = bufs.slice_for_bs(2)["ngram"]
-    assert rows.seqs.shape == (2, 17) and rows.history == 16
+    assert rows.seqs.shape == (65, 17) and rows.index.shape == (2,) and rows.history == 16
 
 
 def test_a_sequence_keeps_its_last_tokens_in_order():
@@ -162,38 +165,46 @@ def test_a_sequence_keeps_its_last_tokens_in_order():
     hist.register("a")
     hist.extend("a", torch.tensor([1, 2, 3]))
     hist.extend("a", torch.tensor([4, 5, 6]))
-    row = hist.read(["a"])[1][0]
-    assert int(row[-1]) == 6 and _ring_sequence(row) == [3, 4, 5, 6]
+    assert hist.length("a") == 6 and hist.sequence("a") == [3, 4, 5, 6]
     hist.extend("a", torch.arange(10, 19))  # longer than the ring: its last 4 land in place
-    row = hist.read(["a"])[1][0]
-    assert int(row[-1]) == 15 and _ring_sequence(row) == [15, 16, 17, 18]
+    assert hist.length("a") == 15 and hist.sequence("a") == [15, 16, 17, 18]
     hist.extend("nobody", torch.tensor([1]))  # an unregistered request keeps nothing
-    hist.register("c")  # grows past the initial capacity, keeping a's row
-    assert _ring_sequence(hist.read(["a"])[1][0]) == [15, 16, 17, 18]
+    hist.register("c")
+    # the rows never move: a third request has none until one is freed
+    assert not hist.has_room("d") and hist.has_room("c")
+    with pytest.raises(RuntimeError, match="rows are taken"):
+        hist.register("d")
     hist.unregister("a")
     hist.register("b")  # a's slot, from an empty sequence
     assert hist._rid_to_slot["b"] == 1 and _lengths(hist, ["b", "c"]) == [0, 0]
-    assert 0 not in hist._rid_to_slot.values()  # the scratch row stays unowned
+    assert 0 not in hist._rid_to_slot.values() and hist.length("nobody") == 0  # the scratch row
 
 
-def test_a_graph_step_round_trips_only_its_kept_rows():
-    """Gather a padded step's rows, advance them as a replay would, scatter
-    them back: a dropped draw leaves its row as it was, padding writes nothing."""
+def test_a_step_index_sends_dropped_draws_and_padding_to_scratch():
+    """A step's index row: each banning row's slot, the scratch row 0 for
+    padding, for a request that doesn't ban, and for a draw the step drops."""
     hist = TokenHistory(history=4, device=CPU)
-    hist.allocate_step_buffers(4)
-    for rid, prompt in (("a", [1, 2]), ("b", [7, 8, 9])):
+    hist.allocate_step_buffers(8)
+    for rid in ("a", "b"):
         hist.register(rid)
-        hist.extend(rid, torch.tensor(prompt))
-    hist.gather_step(["a", "b"], padded_bs=4)
-    assert hist.step_rows[:2, -1].tolist() == [2, 3] and hist.step_rows[2:, -1].tolist() == [0, 0]
-    for r, tok in enumerate((5, 6)):  # the replay's appends
-        count = int(hist.step_rows[r, -1])
-        hist.step_rows[r, count % 4] = tok
-        hist.step_rows[r, -1] = count + 1
-    hist.scatter_step(keep=torch.tensor([True, False]))
-    a, b = hist.read(["a", "b"])[1]
-    assert _ring_sequence(a) == [1, 2, 5] and _ring_sequence(b) == [7, 8, 9]
-    assert hist.read(["nobody"])[1][0, -1] == 0  # the scratch row took nothing
+    a, b = hist._rid_to_slot["a"], hist._rid_to_slot["b"]
+    hist.stage(["a", "plain", "b"], padded_bs=5, kept=frozenset({"a", "plain"}))
+    assert hist.step_index[:5].tolist() == [a, 0, 0, 0, 0]
+    hist.stage(["a", "b"], padded_bs=4)
+    assert hist.step_index[:4].tolist() == [a, b, 0, 0]
+    assert hist.index_for(["b", "a"], kept=frozenset({"b"})).tolist() == [b, 0]
+
+
+def test_a_full_ban_refuses_the_next_banning_request():
+    res = _banning()
+    res._ngram = TokenHistory(16, CPU, capacity=1)
+    res.ingest_request("a", SamplingReqConfig(no_repeat_ngram_size=3))
+    res.ingest_request("plain", SamplingReqConfig())  # takes no row
+    with pytest.raises(ValueError, match="every row of the node's n-gram ban is taken"):
+        res.ingest_request("b", SamplingReqConfig(no_repeat_ngram_size=3))
+    assert "b" not in res._ngram_rids and "b" not in res._sampler._sampling_config
+    res.remove_request("a")
+    res.ingest_request("b", SamplingReqConfig(no_repeat_ngram_size=3))
 
 
 def _banning(**spec) -> SamplerResource:
@@ -216,7 +227,7 @@ def test_the_prompt_joins_in_order_and_a_rebuild_adds_nothing():
     step = SamplerStep(prefill_tracked_tokens={"a": torch.tensor([4, 5]), "plain": torch.tensor([7])})
     res.plan(step, StepContext(request_ids=("a", "plain"), graph_walk="prefill", slot=0, capture=False))
     assert res._ngram_this_step
-    assert _ring_sequence(res._ngram.read(["a"])[1][0]) == [1, 2, 3, 4, 5]
+    assert res._ngram.sequence("a") == [1, 2, 3, 4, 5]
     # a rebuild re-prefills what the sequence already holds
     res.plan(
         SamplerStep(prefill_tracked_tokens={"a": torch.tensor([1, 2, 3, 4, 5, 6])}),
@@ -296,12 +307,17 @@ def test_the_kernel_bans_what_transformers_bans(dtype, exempt):
         unban_ngrams(logits, ban, rows, drawn)
         assert torch.equal(logits, before)
         for r, seq in enumerate(seqs):
-            # a row that bans takes its draw; one that doesn't is the scratch row, which never grows
-            row = rows.seqs[r].cpu()
+            # a row that bans takes its draw; one that doesn't takes none
+            row = rows.seqs[r + 1].cpu()
             grew = sizes[r] > 0
             assert int(row[-1]) == len(seq) + grew
             if grew:
                 assert _ring_sequence(row)[-1] == int(drawn[r])
+        # nor does a banning row whose draw the step drops: its index is the scratch row
+        rows.index[0], rows.size[0] = 0, 3
+        ban = ban_ngrams(logits, rows)
+        unban_ngrams(logits, ban, rows, drawn)
+        assert int(rows.seqs[0, -1]) == 0 and torch.equal(logits, before)
     assert checked_hf > 20
 
 
@@ -334,8 +350,7 @@ def test_the_prompt_joins_the_ring_on_the_gpu(on_device):
         tokens = torch.tensor(span)
         hist.extend("a", tokens.to(dev) if on_device else tokens)
         seq += span
-        row = hist.read(["a"])[1][0].cpu()
-        assert int(row[-1]) == len(seq) and _ring_sequence(row) == seq[-8:]
+        assert hist.length("a") == len(seq) and hist.sequence("a") == seq[-8:]
 
 
 @needs_cuda
@@ -489,6 +504,7 @@ def test_eager_steps_ban_what_transformers_bans(vocab):
     assert not _cycles(rows["hf"].seq[-14:])  # the ban broke its loop
     banning = ["hf", "ocr", "pair", "sampled"]
     assert _lengths(res._ngram, banning) == [len(rows[r].seq) for r in banning]
+    assert res._ngram.length("free") == 0  # the scratch row: dropped draws and non-banning rows left it be
 
 
 @needs_cuda
@@ -513,18 +529,19 @@ def test_captured_steps_ban_what_transformers_bans(lean):
     step = SamplerStep(apply_penalty=False)
     bucket = BucketKey(graph_walk="decode", bs=bs, num_tokens=bs)
     leases = [SlotLease(slot=i, bucket=bucket) for i in range(2)]
-    padded = live + [f"__pad{i}__" for i in range(bs - len(live))]
+    # captured on padding rows, as the engine captures: a warmup runs the step,
+    # which appends its draws to the rows it is staged for
+    padded = [f"__pad{i}__" for i in range(bs)]
 
     static = torch.zeros(bs, vocab, device=dev)
     graphs, outs = [], []
     for lease in leases:
-        res.plan(step, _ctx(live, lease, lean=leanset))
+        res.plan(step, _ctx(padded, lease, lean=leanset))
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
             res.sample(padded, static)  # warmup: autotune, lazy init
         torch.cuda.current_stream().wait_stream(side)
-        res.plan(step, _ctx(live, lease, lean=leanset))  # the warmup advanced the per-step rows
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             outs.append(res.sample(padded, static))
@@ -555,6 +572,7 @@ def test_captured_steps_ban_what_transformers_bans(lean):
             rows[rid].seq.append(tok)
     banning = [r for r in live if rows[r].n]
     assert _lengths(res._ngram, banning) == [len(rows[r].seq) for r in banning]
+    assert res._ngram.length("free") == 0  # the scratch row: padding and the free row left it be
     assert _cycles(rows["free"].seq[-14:]) and not _cycles(rows["hf"].seq[-14:])
 
 

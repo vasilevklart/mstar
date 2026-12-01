@@ -810,7 +810,9 @@ Worker scheduling
      - Request rows of the sampler masters a captured graph indexes when
        ``MSTAR_SAMPLER_INGRAPH_SCATTER`` is on (at least the node's largest
        capture batch): the most requests admitted at once on such a node; the
-       rest wait to be admitted. Read by ``knobs.sampler_slots``.
+       rest wait to be admitted. Also the rows of a sampler's n-gram ban
+       (``no_repeat_ngram_history``), allocated at load: past them a request
+       asking for the ban is refused. Read by ``knobs.sampler_slots``.
    * - ``MSTAR_RUST_SEND_TIMING``
      - unset
      - ``1`` makes the Rust runtime print, every 500 calls, how long the

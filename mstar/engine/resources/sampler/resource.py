@@ -31,7 +31,7 @@ from mstar.engine.resources.sampler.utils import (
 from mstar.engine.resources.step import ASKS, AdmitOutcome, SlotLease, StepContext
 from mstar.utils.device import DeviceCapability
 from mstar.utils.h2d import PinnedStager
-from mstar.utils.knobs import device_loopback_enabled, sampler_ingraph_scatter
+from mstar.utils.knobs import device_loopback_enabled, sampler_ingraph_scatter, sampler_slots
 from mstar.utils.profiler import PhaseLaps
 
 logger = logging.getLogger(__name__)
@@ -96,18 +96,19 @@ class SamplerResource(Resource):
             )
         if no_repeat_ngram_history < 0:
             raise ValueError(f"no_repeat_ngram_history={no_repeat_ngram_history} must be >= 0")
-        # The n-gram ban's sequences, built only when the spec enables the ban.
-        # Only a request that bans takes a row: the rest read the scratch row.
+        # The n-gram ban's sequences, built only when the spec enables the ban:
+        # a fixed row for each of as many banning requests as the sampler's
+        # in-graph rows (MSTAR_SAMPLER_SLOTS), which captured steps address in place.
         self._ngram: TokenHistory | None = None
         self._ngram_exempt: torch.Tensor | None = None
         if no_repeat_ngram_history:
-            self._ngram = TokenHistory(no_repeat_ngram_history, device)
+            self._ngram = TokenHistory(no_repeat_ngram_history, device, capacity=sampler_slots())
             if no_repeat_ngram_exempt_ids:
                 self._ngram_exempt = torch.tensor(
                     sorted(set(no_repeat_ngram_exempt_ids)), dtype=torch.long, device=device,
                 )
         # Resident requests that ban n-grams, kept like `_penalty_rids`; a step
-        # with none of them gathers and scatters no sequence.
+        # with none of them stages no index row.
         self._ngram_rids: set[str] = set()
         self._ngram_this_step = False
         # Decided once for the node, so its eager and captured steps draw through
@@ -300,6 +301,11 @@ class SamplerResource(Resource):
                 "SamplerSpec has enable_min_p=False"
             )
         problem = self._generation_controls_problem(resolved)
+        if problem is None and resolved.no_repeat_ngram_size > 0 and not self._ngram.has_room(rid):
+            problem = (
+                "asks for no_repeat_ngram_size but every row of the node's n-gram ban is taken "
+                "(MSTAR_SAMPLER_SLOTS banning requests at once)"
+            )
         if problem is not None:
             self._sampler.remove_request(rid)
             raise ValueError(f"request {rid!r} {problem}")
@@ -760,7 +766,7 @@ class SamplerResource(Resource):
         if self._history is not None:
             self._history.gather_step(ctx.request_ids, padded_bs)
         if self._ngram_this_step:
-            self._ngram.gather_step(ctx.request_ids, padded_bs)
+            self._ngram.stage(ctx.request_ids, padded_bs, self._kept_rids)
 
     def commit(self, step: SamplerStep, ctx: StepContext):
         # None on an eager step, which never gathered one
@@ -780,10 +786,6 @@ class SamplerResource(Resource):
             if keep_gpu is None:
                 keep_gpu = self._cg_buffers.keep_mask(keep)
             self._history.scatter_step(keep_gpu)
-        if self._ngram_this_step:
-            if keep_gpu is None:
-                keep_gpu = self._cg_buffers.keep_mask(keep)
-            self._ngram.scatter_step(keep_gpu)
         if self._cg_buffers.ingraph_scatter:
             # the captured sample scattered both rows itself, a dropped row's to the trash row
             if self._penalty_needed_this_step:
