@@ -103,18 +103,36 @@ def test_frames_are_traced_once_not_once_per_bucket(stack):
         assert _frames() == len(BUCKETS) * per_trace
 
 
+def _rows_of(x: torch.Tensor, rows: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    return (torch.tanh(x) * 2).sum(-1)[: rows.shape[0]] + rows + positions[: rows.shape[0]]
+
+
 def test_every_bucket_compiled_before_capture_replays_without_compiling(stack):
     """Capture refuses recompiles, and runs after every bucket's warm-up: a later trace of a frame must not take
-    a bucket an earlier one compiled. The first bucket's two sizes are equal and later ones' differ, which duck
-    shapes would trace again."""
-    compiled = compile_captured(stack.forward, "default")
-    shapes = [(8, 8), (16, 4), (32, 8), (4, 4)]
+    a bucket an earlier one compiled. The first bucket's three sizes are equal and later ones' differ, which duck
+    shapes would trace again, more generally."""
+    compiled = compile_captured(_rows_of, "default")
+    shapes = [(8, 8, 8), (16, 4, 32), (32, 8, 32), (4, 4, 4)]
     with torch.no_grad():
-        for tokens, rows in shapes:
-            compiled(*_inputs(tokens, rows))
+        for tokens, rows, positions in shapes:
+            compiled(torch.randn(tokens, 16), torch.randn(rows), torch.randn(positions))
+        traced = _frames()
         with torch.compiler.set_stance("fail_on_recompile"):
-            for tokens, rows in shapes:
-                compiled(*_inputs(tokens, rows))
+            for tokens, rows, positions in shapes:
+                compiled(torch.randn(tokens, 16), torch.randn(rows), torch.randn(positions))
+    assert traced == 1
+
+
+def test_configs_of_one_compile_mode_share_their_traces(stack):
+    """Two capture configs compile the same frames (a decoder's layers serve every walk): with the same mode, the
+    second traces nothing and reuses the first's per-shape compiles."""
+    first, second = compile_captured(stack.forward, "default"), compile_captured(stack.forward, "default")
+    with torch.no_grad():
+        first(*_inputs(BUCKETS[0]))
+        traced = _frames()
+        with torch.compiler.set_stance("fail_on_recompile"):
+            second(*_inputs(BUCKETS[0]))
+    assert _frames() == traced
 
 
 def test_a_new_shape_where_recompiles_are_refused_raises(stack):
