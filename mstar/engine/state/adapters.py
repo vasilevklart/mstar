@@ -1243,8 +1243,7 @@ class _WindowRead(_LatentRead):
             raise ValueError(f"Array {self._array.name!r}: selected, on a Window read, which picks its own positions")
         if not self._dsa.needs_selection(label):
             return self._dense(q, label, kv_cache_layer, q_pe, sinks)
-        picks = self._dsa.window(self._size, label)
-        return self._dsa.attend(picks, q, q_pe, kv_cache_layer, self._scale, label=label, sinks=sinks)
+        return self._dsa.attend_window(self._size, q, q_pe, kv_cache_layer, self._scale, label=label, sinks=sinks)
 
 
 class DsaTopK(OpBinding):

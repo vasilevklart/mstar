@@ -8,6 +8,10 @@ key lands; a read only scores runs that are complete. Selection and attention ru
 each row's page table, the slot its request starts at and its position. A step of one row per request (a decode)
 stages a fixed-width table per row; under a graph lease into buffers kept per (bucket, slot, label), with selection
 and window reads on for every row, so a capture records one path for every replay.
+
+On the GPU, Triton kernels address the pages from those tables themselves: the attention over picks or a window
+(`sparse_mla_paged`) on every step, and on a decode the keys' store and the selection (`paged_triton`). The torch
+code serves the rest, and is what the kernels are tested against.
 """
 
 import itertools
@@ -22,9 +26,10 @@ from mstar.engine.resources.step import StepContext
 from mstar.utils.h2d import to_device_nonblocking
 
 try:
-    from mstar.engine.resources.dsa.sparse_mla import sparse_mla
+    from mstar.engine.resources.dsa import paged_triton
+    from mstar.engine.resources.dsa.sparse_mla import sparse_mla_paged
 except ImportError:  # pragma: no cover -- no Triton: the torch gather serves every device
-    sparse_mla = None
+    paged_triton = sparse_mla_paged = None
 
 _MAIN = "main"
 # fp32 bytes one chunk of `attend` may gather, (rows, picks, rank + rope), and one chunk of a prefill's scores
@@ -244,20 +249,32 @@ class PagedDSAManager(Resource):
 
     # -- keys -----------------------------------------------------------------------------------------------------
 
+    def _kernels(self, x: torch.Tensor) -> bool:
+        """Whether the Triton key kernels (`paged_triton`) serve a decode's keys: on the GPU, power-of-two widths."""
+        d, g = x.shape[-1], self.config.group
+        return paged_triton is not None and x.is_cuda and d >= 16 and d & (d - 1) == 0 and g & (g - 1) == 0
+
     def store_keys(self, layer: int, keys: torch.Tensor, label: str = _MAIN, pool=None) -> None:
         """Write the step's ``(T, D)`` keys of one layer at their rows' slots, then pool each row's run from the keys
         stored for it with ``pool(keys (T, group, D), first_positions (T,))`` and write it at the run's slot: a run's
         pooled key is final once its last key lands, and a read scores complete runs only."""
         plan = self._plans[label]
+        g = self.config.group
+        if g > 1 and pool is None:
+            raise ValueError("PagedDSA: an add to a grouped TopK's keys passes the pool that pools a run")
+        if g > 1 and plan.per_row and self._kernels(keys):
+            # one row per request: a row's run holds no other row's key, so one launch stores and gathers
+            tables = (plan.pages, plan.row_page_offset[:keys.shape[0]], plan.row_start[:keys.shape[0]],
+                      plan.row_position[:keys.shape[0]], self.page_size, g)
+            run, first = paged_triton.store_key_run(self.keys[layer], keys, *tables)
+            paged_triton.store_pooled(self.pooled[layer], pool(run, first), *tables)
+            return
         rows = torch.arange(keys.shape[0], device=keys.device)
         position = plan.row_position[:keys.shape[0]]
         page, slot = self._page(plan, rows, position)
         self.keys[layer][page, slot] = keys.to(self.keys.dtype)
-        if self.config.group == 1:
+        if g == 1:
             return
-        if pool is None:
-            raise ValueError("PagedDSA: an add to a grouped TopK's keys passes the pool that pools a run")
-        g = self.config.group
         first = position - position % g
         run_pos = first.unsqueeze(1) + torch.arange(g, device=keys.device)
         run_page, run_slot = self._page(plan, rows.unsqueeze(1), run_pos)
@@ -276,6 +293,10 @@ class PagedDSAManager(Resource):
         plan = self._plans[label]
         count, g = self.config.topk, self.config.group
         runs = max(1, plan.max_runs)
+        if plan.per_row and self._kernels(q):
+            n = q.shape[0]
+            return paged_triton.select_runs(q, weights, self.pooled[layer], plan.pages, plan.row_page_offset[:n],
+                                            plan.row_start[:n], plan.row_position[:n], self.page_size, g, runs, count)
         if plan.per_row:
             rows = torch.arange(q.shape[0], device=q.device)
             keys = self._run_keys(layer, plan, rows, runs)
@@ -301,8 +322,36 @@ class PagedDSAManager(Resource):
     def _triton(q_nope: torch.Tensor, q_pe: torch.Tensor, latent_layer: torch.Tensor) -> bool:
         """Whether the Triton kernel serves these shapes: on the GPU, a 16-bit cache, power-of-two widths it tiles."""
         rank, rope = q_nope.shape[-1], q_pe.shape[-1]
-        return (sparse_mla is not None and q_nope.is_cuda and latent_layer.dtype in (torch.bfloat16, torch.float16)
+        return (sparse_mla_paged is not None and q_nope.is_cuda
+                and latent_layer.dtype in (torch.bfloat16, torch.float16)
                 and rank >= 16 and rope >= 16 and rank & (rank - 1) == 0 and rope & (rope - 1) == 0)
+
+    def _attend_triton(self, plan: _Plan, q_nope, q_pe, latent_layer, sm_scale, sinks, *, selection=None,
+                       window: int = 0) -> torch.Tensor:
+        """The Triton kernel over the picks or the window, which finds each pick's slot from the staged tables
+        itself, in chunks of rows whose fp32 partial outputs stay under the budget."""
+        flat = latent_layer.reshape(-1, latent_layer.shape[-1])
+        num_rows, heads, rank = q_nope.shape
+        out = q_nope.new_empty(num_rows, heads, rank, dtype=flat.dtype)
+        # the kernel splits a row's picks only while the rows are too few to fill the GPU, so a chunk of many rows
+        # keeps one fp32 partial output per row and head
+        chunk = max(1, _CHUNK_BYTES // (4 * heads * rank))
+        for start in range(0, num_rows, chunk):
+            at = slice(start, min(num_rows, start + chunk))
+            sparse_mla_paged(
+                q_nope[at].to(flat.dtype), q_pe[at].to(flat.dtype), flat, plan.pages, plan.row_page_offset[at],
+                plan.row_start[at], plan.row_position[at], self.page_size, sm_scale,
+                picks=None if selection is None else selection[at], window=window, sinks=sinks, out=out[at])
+        return out.to(q_nope.dtype)
+
+    def attend_window(
+        self, size: int, q_nope: torch.Tensor, q_pe: torch.Tensor, latent_layer: torch.Tensor, sm_scale: float,
+        label: str = _MAIN, sinks: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """`attend` over each row's `Window` of ``size``, which the Triton kernel walks without a picks tensor."""
+        if self._triton(q_nope, q_pe, latent_layer):
+            return self._attend_triton(self._plans[label], q_nope, q_pe, latent_layer, sm_scale, sinks, window=size)
+        return self.attend(self.window(size, label), q_nope, q_pe, latent_layer, sm_scale, label=label, sinks=sinks)
 
     def attend(
         self, selection: torch.Tensor, q_nope: torch.Tensor, q_pe: torch.Tensor, latent_layer: torch.Tensor,
@@ -311,28 +360,16 @@ class PagedDSAManager(Resource):
         """Absorbed MLA of each row over its picked latents, ``(T, H, kv_lora_rank)``, with a value-less logit
         ``sinks[h]`` per head when given. ``latent_layer`` is the pool's layer view ``[pages, page_size, rank +
         rope]`` with this step's latents written; ``selection`` holds positions, -1 none, and a pick past its row's
-        position is masked before it addresses a page. On the GPU the Triton kernel (`sparse_mla`) reads the picks
-        in place; elsewhere rows run through an fp32 gather in chunks that stay under a fixed budget."""
+        position is masked before it addresses a page. On the GPU the Triton kernel (`sparse_mla_paged`) addresses
+        and reads the picks in place; elsewhere rows run through an fp32 gather in chunks that stay under a fixed
+        budget."""
         plan = self._plans[label]
         rank = q_nope.shape[-1]
         num_rows, picks = selection.shape
         if picks == 0:
             return q_nope.new_zeros(num_rows, q_nope.shape[1], rank)
         if self._triton(q_nope, q_pe, latent_layer):
-            # the Triton kernel reads the picked latents in place: each row's flat slots, -1 for a dead pick, in
-            # chunks of rows whose int64 addressing tensors stay under the budget
-            flat = latent_layer.reshape(-1, latent_layer.shape[-1])
-            out = q_nope.new_empty(num_rows, q_nope.shape[1], rank, dtype=flat.dtype)
-            chunk = max(1, _CHUNK_BYTES // (8 * 8 * picks))
-            for start in range(0, num_rows, chunk):
-                at = slice(start, min(num_rows, start + chunk))
-                sel = selection[at].long()
-                live = (sel >= 0) & (sel <= plan.row_position[at, None])
-                rows = torch.arange(at.start, at.stop, device=sel.device).unsqueeze(1)
-                page, slot = self._page(plan, rows, torch.where(live, sel, 0))
-                slots = torch.where(live, page * self.page_size + slot, -1)
-                out[at] = sparse_mla(q_nope[at].to(flat.dtype), q_pe[at].to(flat.dtype), flat, slots, sm_scale, sinks)
-            return out.to(q_nope.dtype)
+            return self._attend_triton(plan, q_nope, q_pe, latent_layer, sm_scale, sinks, selection=selection)
         chunk = max(1, _CHUNK_BYTES // (4 * picks * (rank + q_pe.shape[-1])))
         out = q_nope.new_empty(num_rows, q_nope.shape[1], rank)
         for start in range(0, num_rows, chunk):
