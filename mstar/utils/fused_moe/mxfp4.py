@@ -177,14 +177,12 @@ def tactics_cache_path(device: torch.device, tune_max_tokens: int) -> Path | Non
     the file FlashInfer keys each tactic by its op, shapes and dtypes. Deleting the file re-tunes. None without a
     compile cache directory that holds the file or can take it."""
     import flashinfer
-    from flashinfer.autotuner import autotuner as fi_autotuner
+    from flashinfer.autotuner import _collect_metadata
 
     root = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
     if not root:
         return None
-    collect = getattr(fi_autotuner, "_collect_metadata", None)
-    env = collect() if collect is not None else {"flashinfer": flashinfer.__version__, "cuda": torch.version.cuda}
-    digest = hashlib.sha256(json.dumps(env, sort_keys=True, default=str).encode()).hexdigest()[:10]
+    digest = hashlib.sha256(json.dumps(_collect_metadata(), sort_keys=True, default=str).encode()).hexdigest()[:10]
     gpu = re.sub(r"[^A-Za-z0-9.]+", "_", torch.cuda.get_device_name(device)).strip("_")
     major, minor = torch.cuda.get_device_capability(device)
     path = (Path(root) / "flashinfer_moe_tactics"
@@ -210,55 +208,51 @@ def autotune_flashinfer_sm90(weights: FlashInferMxfp4, top_k: int, dtype: torch.
     tuner cache, and in a file (`tactics_cache_path`) that a later start loads instead of tuning again."""
     from flashinfer.autotuner import AutoTuner, autotune
 
+    tuner = AutoTuner.get()
     experts, device = weights.w13.shape[0], weights.w13.device
-    cache = _readable_tactics(tactics_cache_path(device, tune_max_tokens))
+    cache = tactics_cache_path(device, tune_max_tokens)
+    loaded = cache is not None and cache.is_file() and _load_tactics(tuner, cache)
     generator = torch.Generator(device).manual_seed(0)
     x = torch.randn(tune_max_tokens, weights.hidden, device=device, generator=generator).to(dtype)
     ids = torch.argsort(torch.rand(tune_max_tokens, experts, device=device, generator=generator), dim=-1)
     scores = torch.full((tune_max_tokens, top_k), 1.0 / top_k, device=device)
-    profiled = len(AutoTuner.get().profiling_cache)
-    before = _stamp(cache)
+    profiled = len(tuner.profiling_cache)
+    # the file is loaded and saved outside the context, so an error of the tuning itself is never taken for one of
+    # the file's
+    with autotune(True):
+        flashinfer_sm90_experts(x, weights, scores, ids[:, :top_k].to(torch.int32), tune_max_tokens)
+    if len(tuner.profiling_cache) == profiled:
+        if loaded:
+            logger.info("FlashInfer MoE tactics loaded from %s", cache)
+        return
+    if cache is None:
+        logger.info("FlashInfer MoE tactics tuned")
+        return
     try:
-        with autotune(True, cache=None if cache is None else str(cache)):
-            flashinfer_sm90_experts(x, weights, scores, ids[:, :top_k].to(torch.int32), tune_max_tokens)
+        tuner.save_configs(str(cache))
     except OSError as exc:
-        # saving the file failed (a full disk, a quota); the tactics are tuned all the same
-        logger.warning("FlashInfer MoE tactics not kept in %s: %s", cache, exc)
-    tuned = len(AutoTuner.get().profiling_cache) > profiled
-    if tuned:
-        kept = cache is not None and _stamp(cache) not in (None, before)
-        logger.info("FlashInfer MoE tactics tuned%s", f", kept in {cache}" if kept else "")
-    elif before is not None:
-        logger.info("FlashInfer MoE tactics loaded from %s", cache)
+        # a full disk, a quota: the tactics are tuned all the same
+        logger.warning("FlashInfer MoE tactics tuned, not kept in %s: %s", cache, exc)
+    else:
+        logger.info("FlashInfer MoE tactics tuned, kept in %s", cache)
 
 
-def _readable_tactics(path: Path | None) -> Path | None:
-    """``path``, unless a file there doesn't hold FlashInfer's tactics, which its loader would raise on: one edited
-    or cut short by hand (FlashInfer itself writes it whole) is removed and tuned over, and one that can't be read
-    is left alone and not used."""
-    if path is None or not path.exists():
-        return path
+def _load_tactics(tuner, path: Path) -> bool:
+    """Load the tactics an earlier start kept at ``path`` into FlashInfer's tuner; whether it did. A file FlashInfer
+    can't load (edited or cut short by hand; FlashInfer writes it whole) is removed, so this start's tuning replaces
+    it; one that can't be read or removed is left, and this start tunes without it."""
     try:
-        text = path.read_text()
+        return bool(tuner.load_configs(str(path)))
     except OSError as exc:
         logger.warning("FlashInfer MoE tactics at %s can't be read (%s); tuning without them", path, exc)
-        return None
-    try:
-        ok = isinstance(json.loads(text), dict)
-    except ValueError:
-        ok = False
-    if not ok:
-        logger.warning("FlashInfer MoE tactics at %s aren't a JSON object; tuning afresh", path)
-        path.unlink(missing_ok=True)
-    return path
-
-
-def _stamp(path: Path | None) -> tuple[int, int] | None:
-    try:
-        stat = path.stat() if path is not None else None
-    except OSError:
-        return None
-    return None if stat is None else (stat.st_mtime_ns, stat.st_size)
+        return False
+    except (ValueError, TypeError, AttributeError, KeyError) as exc:
+        logger.warning("FlashInfer MoE tactics at %s don't load (%s); tuning afresh", path, exc)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return False
 
 
 def flashinfer_sm90_applies(device: torch.device) -> bool:

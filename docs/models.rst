@@ -617,8 +617,9 @@ gpt-oss (``gpt_oss_20b``, ``gpt_oss_120b``)
 - Each size runs on one GPU from its MXFP4 checkpoint (13 GB and 61 GB). On Hopper the experts
   stay MXFP4 under FlashInfer's CUTLASS MoE (MXFP4 weights, bf16 activations). FlashInfer ships
   that module prebuilt in ``flashinfer-jit-cache`` (for FlashInfer 0.7.2 a CUDA 12.9 build,
-  which served with a CUDA 12.8 torch: ``pip install flashinfer-jit-cache==0.7.2 --index-url
-  https://flashinfer.ai/whl/cu129``). Without it the module is compiled on a node's first start,
+  which served with a CUDA 12.8 torch: ``uv pip install flashinfer-jit-cache==0.7.2 --index-url
+  https://flashinfer.ai/whl/cu129``, with its dependencies; see :doc:`installation`). Without it
+  the module is compiled on a node's first start,
   about 250 CUDA units that take most of an hour on 16 cores, then cached under
   ``~/.cache/flashinfer``. Set ``MAX_JOBS`` to the cores the server may use: without it
   FlashInfer's build runs ninja at the machine's core count plus two, all at once on a large
@@ -631,7 +632,7 @@ gpt-oss (``gpt_oss_20b``, ``gpt_oss_120b``)
   buckets up to the node's 2048-token step budget: about 1 minute of the 20b's first start and
   3 of the 120b's. It keeps them beside the compile caches
   (``$TORCHINDUCTOR_CACHE_DIR/flashinfer_moe_tactics/``, one file per GPU model, bucket range
-  and FlashInfer, CUDA and cuDNN versions; deleting it re-tunes), and a later start loads them
+  and software stack FlashInfer checks it against; deleting it re-tunes), and a later start loads them
   instead: on an H200 a warm restart
   takes 61 s instead of 121 s for the 20b and 102 s instead of 277 s for the 120b. A deployment
   that raises ``max_batch_tokens`` or turns chunking off runs its larger steps on the 2048

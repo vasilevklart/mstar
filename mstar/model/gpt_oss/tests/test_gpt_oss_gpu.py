@@ -1,8 +1,6 @@
 """gpt-oss's kernels on a GPU: the sinks' Triton scale, and both MXFP4 expert layouts against the same math in torch.
 Skipped without CUDA; the FlashInfer case needs a Hopper GPU (its first run compiles FlashInfer's MoE module)."""
 
-import json
-
 import pytest
 import torch
 
@@ -138,11 +136,24 @@ def test_tuned_tactics_are_kept_for_the_next_start(untuned, monkeypatch):
     # the next start: an empty tuner, the same compile cache directory. Its tuning loads the file, profiles nothing
     AutoTuner.get().clear_cache()
     _check_flashinfer_experts(1500, "loaded")
-    # a file that doesn't hold tactics is tuned over, and written whole again
+    # a file that doesn't hold tactics is tuned over, and written whole again: the next start loads it
     for broken in ("{", "[]"):
         AutoTuner.get().clear_cache()
         path.write_text(broken)
         _check_flashinfer_experts(600, "tuned")
-        assert isinstance(json.loads(path.read_text()), dict)
+        AutoTuner.get().clear_cache()
+        _check_flashinfer_experts(1500, "loaded")
     monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR")
     assert mxfp4.tactics_cache_path(cuda, _MAX_TOKENS) is None
+
+
+@_hopper
+def test_a_tactics_file_that_cant_be_saved_still_tunes(untuned, monkeypatch):
+    from flashinfer.autotuner import AutoTuner
+
+    def full_disk(self, path):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(AutoTuner, "save_configs", full_disk)
+    _check_flashinfer_experts(600, "tuned")
+    assert not mxfp4.tactics_cache_path(torch.device("cuda"), _MAX_TOKENS).exists()
