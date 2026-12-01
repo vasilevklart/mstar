@@ -102,5 +102,5 @@ def test_the_tiled_prefill_window_matches_the_split_kernel(heads, with_sinks, ti
                             sinks=sinks)
     tiles = window_tiles(q_starts, q_lens, dev, rows=tile_rows)
     got = window_mla_tiles(q_nope, q_pe, kv, pages, row_table, row_first, positions, page, scale, window, tiles,
-                           sinks=sinks, rows=tile_rows)
+                           sinks=sinks)
     torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=2e-2)

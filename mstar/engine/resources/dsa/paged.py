@@ -28,9 +28,15 @@ from mstar.utils.h2d import PinnedStager, to_device_nonblocking
 
 try:
     from mstar.engine.resources.dsa import paged_triton
-    from mstar.engine.resources.dsa.sparse_mla import sparse_mla_paged, window_mla_tiles, window_tiles
+    from mstar.engine.resources.dsa.sparse_mla import (
+        sparse_mla_paged,
+        tile_rows,
+        window_mla_tiles,
+        window_tile_bounds,
+        window_tiles,
+    )
 except ImportError:  # pragma: no cover -- no Triton: the torch gather serves every device
-    paged_triton = sparse_mla_paged = window_mla_tiles = window_tiles = None
+    paged_triton = sparse_mla_paged = tile_rows = window_mla_tiles = window_tile_bounds = window_tiles = None
 
 _MAIN = "main"
 # fp32 bytes one chunk of `attend` may gather, (rows, picks, rank + rope), and one chunk of a prefill's scores
@@ -121,8 +127,10 @@ class _Plan:
     row_position: torch.Tensor | None = None
     # the most complete runs a row of the step reaches, the width a read scores (static under a lease)
     max_runs: int = 0
-    # a prefill's tiles for the window reads (`window_tiles`), made by the step's first window read
-    window_tiles: tuple[torch.Tensor, torch.Tensor] | None = None
+    # a prefill's tiles for the window reads (`window_mla_tiles`: first rows, row counts, rows a tile) and each
+    # request's last row, staged with the tables
+    window_tiles: tuple[torch.Tensor, torch.Tensor, int] | None = None
+    last_rows: torch.Tensor | None = None
 
 
 class PagedDSAManager(Resource):
@@ -280,11 +288,26 @@ class PagedDSAManager(Resource):
         first_row = np.cumsum(q_lens) - q_lens
         positions = (np.repeat(np.fromiter((s.ctx_start for s in spans), np.int64, len(spans)) - first_row, q_lens)
                      + np.arange(rows, dtype=np.int64))
-        self._put(plan, np.concatenate([pages, offsets, starts, positions]), len(pages), rows, key)
+        parts, tile = [pages, offsets, starts, positions], 0
+        if not plan.per_row:
+            # each request's last row, and on the GPU the window reads' tiles, in the same copy
+            parts.append(first_row + q_lens - 1)
+            if self._device.type == "cuda" and tile_rows is not None:
+                tile = tile_rows(self._device)
+                parts.extend(window_tile_bounds(first_row, q_lens, tile))
+        staged = self._put(plan, np.concatenate(parts), len(pages), rows, key)
+        if not plan.per_row:
+            at = len(pages) + 3 * rows
+            plan.last_rows = staged[at:at + len(spans)]
+            if tile:
+                n_tiles = (len(staged) - at - len(spans)) // 2
+                at += len(spans)
+                plan.window_tiles = (staged[at:at + n_tiles], staged[at + n_tiles:], tile)
 
-    def _put(self, plan: _Plan, host: np.ndarray, n: int, rows: int, key: CGSlotKey | None) -> None:
-        """``host``, the ``n`` pages then each of ``rows``' table offset, first slot and position, on the device: a
-        fresh tensor, or under a lease the bucket's buffer, which the capture recorded."""
+    def _put(self, plan: _Plan, host: np.ndarray, n: int, rows: int, key: CGSlotKey | None) -> torch.Tensor:
+        """``host``, the ``n`` pages then each of ``rows``' table offset, first slot and position (then anything the
+        caller appends), on the device: a fresh tensor, or under a lease the bucket's buffer, which the capture
+        recorded."""
         if key is None:
             staged = to_device_nonblocking(host, self._device, dtype=torch.long)
         else:
@@ -301,19 +324,20 @@ class PagedDSAManager(Resource):
         plan.pages = staged[:n]
         plan.row_page_offset = staged[n:n + rows]
         plan.row_start = staged[n + rows:n + 2 * rows]
-        plan.row_position = staged[n + 2 * rows:]
+        plan.row_position = staged[n + 2 * rows:n + 3 * rows]
+        return staged
 
     def needs_selection(self, label: str = _MAIN) -> bool:
         """Whether this step's rows attend a pick rather than every key."""
         return self._plans[label].needs_selection
 
     def last_rows(self, label: str = _MAIN) -> torch.Tensor:
-        """Each request's last row of the step, in the plan's order, on the device (int64)."""
+        """Each request's last row of the step, in the plan's order, on the device (int64): staged with a prefill's
+        tables, and a decode's rows (a row per request) otherwise."""
         plan = self._plans[label]
-        if not plan.spans:
-            # a decode planned from columns: a row per request
-            return torch.arange(plan.row_position.numel(), device=self._device)
-        return torch.tensor([s.q_start + s.q_len - 1 for s in plan.spans], device=self._device)
+        if plan.last_rows is not None:
+            return plan.last_rows
+        return torch.arange(plan.row_position.numel(), device=self._device)
 
     # -- addressing -----------------------------------------------------------------------------------------------
 
@@ -409,7 +433,8 @@ class PagedDSAManager(Resource):
         flat = latent_layer.reshape(-1, latent_layer.shape[-1])
         num_rows, heads, rank = q_nope.shape
         if window and not plan.per_row:
-            # a prefill: tiles of each request's consecutive rows read the keys their windows reach once
+            # a prefill: tiles of each request's consecutive rows read the keys their windows reach once (staged with
+            # the tables; cut here only for a plan staged off the GPU)
             if plan.window_tiles is None:
                 plan.window_tiles = window_tiles([s.q_start for s in plan.spans], [s.q_len for s in plan.spans],
                                                  flat.device)
