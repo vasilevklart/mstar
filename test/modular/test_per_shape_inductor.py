@@ -144,8 +144,31 @@ def test_a_new_shape_where_recompiles_are_refused_raises(stack):
         compiled(*_inputs(BUCKETS[0]))
         with torch.compiler.set_stance("fail_on_recompile"):
             compiled(*_inputs(BUCKETS[0]))
-            with pytest.raises(RuntimeError, match="its trace has not compiled"):
+            with pytest.raises(platform_compile.CompileRefused, match="its trace has not compiled"):
                 compiled(*_inputs(BUCKETS[1]))
+
+
+def _transposed(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return torch.nn.functional.linear(x.t(), weight)
+
+
+def test_a_shape_a_later_trace_took_compiles_on_one_eager_call(stack):
+    """A frame traced again for a later shape can take an earlier one from the trace that compiled it, and refuse it
+    in a capture. Here the first trace infers a column slice's stride from its size, and the second, at a narrower
+    slice, makes the stride a symbol of its own and admits the first width too. One eager call compiles it there,
+    so the runner captures it again after one (`AcceleratorGraphRunner.warmup_and_capture`)."""
+    compiled = compile_captured(_transposed, "default")
+    columns, weight = torch.randn(16, 32), torch.randn(4, 16)
+    with torch.no_grad():
+        # the widest first, as capture sizing orders them
+        for width in (32, 8, 16):
+            compiled(columns[:, :width], weight)
+        with torch.compiler.set_stance("fail_on_recompile"), pytest.raises(platform_compile.CompileRefused):
+            compiled(columns[:, :32], weight)
+        compiled(columns[:, :32], weight)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            out = compiled(columns[:, :32], weight)
+    torch.testing.assert_close(out, _transposed(columns[:, :32], weight))
 
 
 def _gates(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
