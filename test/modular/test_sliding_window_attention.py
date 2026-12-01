@@ -372,6 +372,21 @@ class SlidingWindowTests(unittest.TestCase):
                 AttentionConfig("kv", sliding_window=WINDOW, layers=layers)
         with self.assertRaisesRegex(ValueError, "layers"):
             AttentionConfig("kv", layers=(1,))
+        # the pool keeps a window's prompt, but no backend reads it yet
+        with self.assertRaisesRegex(ValueError, "prompt_sink"):
+            AttentionConfig("kv", prompt_sink=True)
+        cfg = PagedKVConfig(num_layers=3, num_qo_heads=4, num_kv_heads=2, head_dim=128, max_seq_len=64,
+                            page_size=16, max_num_pages=6)
+        sink = AttentionSpec(resource_key="local", nodes={"LLM"},
+                             config=AttentionConfig("kv", sliding_window=WINDOW, layers=(0, 1, 2), prompt_sink=True))
+        self.assertEqual([], derive_kv_groups("kv", cfg, {"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg),
+                                                          "local": sink}))
+        self.assertTrue(cfg.groups[0].keeps_prompt)
+        from mstar.engine.resources.attn.base import captured_page_capacity
+        # a row names its prompt's pages as well as the window's, so a capture holds the pool
+        self.assertEqual(captured_page_capacity(2, 2, cfg), cfg.num_units + 1 + 2)
+        with self.assertRaisesRegex(ValueError, "prompt_sink"):
+            build_manager(WINDOW, kv_config=cfg, layers=(0, 1, 2), prompt_sink=True)
 
         def attn(key, **config):
             return AttentionSpec(resource_key=key, nodes={"LLM"}, config=AttentionConfig("kv", **config))
@@ -386,6 +401,9 @@ class SlidingWindowTests(unittest.TestCase):
              [attn("local", sliding_window=WINDOW, layers=(0, 1, 2)), full], {}),
             ("a window of every layer, placed by position",
              [attn("local", sliding_window=WINDOW, layers=(0, 1, 2))], dict(context_parallel=True)),
+            ("a window keeping the prompt for some of its layers",
+             [attn("a", sliding_window=WINDOW, layers=(0,), prompt_sink=True),
+              attn("b", sliding_window=WINDOW, layers=(1, 2))], {}),
             ("a window without layers", [attn("local", sliding_window=WINDOW), full], {}),
             ("full layers no attention reads", [local], {}),
             ("another backend", [local, attn("full", backend=AttnBackend.DENSE)], {}),
@@ -989,6 +1007,91 @@ class GreedyOverAWindowGPU(unittest.TestCase):
             self.assertLessEqual(len(held.page_indices), -(-(budget + page) // page))
             self.assertEqual(len(every.page_indices), -(-total // page))
         windowed.kv.assert_pages_conserved()
+
+
+class PromptWindowGPU(unittest.TestCase):
+    """A window that keeps each request's prompt (`AttentionConfig.prompt_sink`, R-SWA): over the
+    pages it keeps, the window's pass reads what it reads over every token, and the prompt stays
+    bit for bit in each row's leading pages, where a pass over the row's first prompt-length keys
+    (Unlimited-OCR's prompt pass) reads it. No backend runs that pass yet, so the window's
+    attention is built directly."""
+
+    PROMPTS, DECODES, WINDOW, PAGE, LAYERS = (300, 520), 160, 100, 64, 2
+
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available() or importlib.util.find_spec("flashinfer") is None:
+            raise unittest.SkipTest("CUDA and FlashInfer are required")
+
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"MSTAR_WORKSPACE_BUFFER_MB": "128"}))
+
+    def pool(self, keep_prompt):
+        """The pool with its prompt and window kept, or every token kept, and the window's attention."""
+        from mstar.communication.tensors import LocalTransferEngine
+        from mstar.engine.resources.kv.manager import KVManager
+        from mstar.engine.resources.kv.transfer import TransferEngineInfo
+
+        cfg = PagedKVConfig(num_layers=self.LAYERS, num_qo_heads=4, num_kv_heads=2, head_dim=128, max_seq_len=1024,
+                            page_size=self.PAGE, max_num_pages=40)
+        layers = tuple(range(self.LAYERS))
+        reader = AttentionConfig("kv", sliding_window=self.WINDOW, layers=layers, prompt_sink=True) \
+            if keep_prompt else AttentionConfig("kv")
+        resolve_spec_dependencies([KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg),
+                                   AttentionSpec(resource_key="attn", nodes={"LLM"}, config=reader)])
+        kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None,
+                       transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
+                       device=torch.device("cuda"), dtype=torch.bfloat16)
+        for rid, prompt in zip("ab", self.PROMPTS, strict=True):
+            layout = StreamLayout(spans=(PrefixSpan(prompt, prompt, "walk"),), growth=(("decode", 1),))
+            kv.ingest_request(rid, KVReqConfig(kv_layout={"main": layout}, loop_caps={"decode": self.DECODES}))
+        attn = FlashInferManager(kv_cache="kv", device=torch.device("cuda"), dtype=torch.bfloat16, kv_config=cfg,
+                                 sliding_window=self.WINDOW, layers=layers if keep_prompt else None)
+        return kv, attn
+
+    def run_pool(self, keep_prompt, tensors):
+        kv, attn = self.pool(keep_prompt)
+        starts, spans, outputs = [0, 0], list(self.PROMPTS), []
+        for _ in range(self.DECODES + 1):
+            step = KVStep(segments=tuple(Segment(r, "main", n) for r, n in zip("ab", spans, strict=True)))
+            ctx = StepContext(("a", "b"), "walk", 0, False)
+            self.assertTrue(kv.admit(step, ctx).ok)
+            ctx.plan_results["kv"] = kv.plan(step, ctx)
+            attn.plan(AttentionStep(), ctx)
+            q, k, v = (WindowPoolGPU.packed(t, starts, spans) for t in tensors)
+            out = []
+            for layer in range(self.LAYERS):
+                kv.write_kv(k[layer], v[layer], layer_idx=layer, label="main")
+                out.append(attn.run(q[layer], "main", kv.layer_view(layer), layer_idx=layer))
+            kv.commit(step, ctx)
+            outputs.append((list(starts), list(spans), torch.stack(out)))
+            starts, spans = [s + n for s, n in zip(starts, spans, strict=True)], [1, 1]
+        return kv, outputs
+
+    def test_the_window_and_the_prompt_read_alike_over_the_kept_pages(self):
+        generator = torch.Generator(device="cuda").manual_seed(3)
+        total = max(self.PROMPTS) + self.DECODES
+        tensors = tuple(torch.randn(2, self.LAYERS, total, heads, 128, generator=generator, device="cuda",
+                                    dtype=torch.bfloat16) for heads in (4, 2, 2))
+        kept, got = self.run_pool(True, tensors)
+        _, want = self.run_pool(False, tensors)
+        for (starts, spans, a), (_, _, b) in zip(got, want, strict=True):
+            torch.testing.assert_close(a, b, atol=2**-7, rtol=2**-7)
+            torch.testing.assert_close(
+                a[-1].float(), WindowPoolGPU.reference(*tensors, starts, spans, self.LAYERS - 1, self.WINDOW),
+                atol=2e-2, rtol=2e-2,
+            )
+        budget = -(-self.WINDOW // self.PAGE) * self.PAGE
+        for r, (rid, prompt) in enumerate(zip("ab", self.PROMPTS, strict=True)):
+            stream, protected = kept._streams[rid]["main"], -(-prompt // self.PAGE)
+            self.assertGreater(stream.released, 0)
+            self.assertLessEqual(len(stream.page_indices), protected + (budget + self.PAGE) // self.PAGE)
+            for layer in range(self.LAYERS):
+                view = kept.layer_view(layer)[stream.page_indices[:protected]]
+                for which, written in ((0, tensors[1]), (1, tensors[2])):
+                    held = view[:, which].reshape(-1, 2, 128)[:prompt]
+                    self.assertTrue(torch.equal(held, written[r, layer, :prompt]))
+        kept.assert_pages_conserved()
 
 
 if __name__ == "__main__":

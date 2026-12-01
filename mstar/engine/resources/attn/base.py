@@ -301,18 +301,22 @@ class AttentionManager(AttentionResource):
 
     @staticmethod
     def _refuse_unread(spec: AttentionSpec, backend: AttnBackend) -> None:
-        """A backend that ignores ``sliding_window`` or ``sm_scale`` would attend
+        """A backend that ignores ``sliding_window``, ``sm_scale`` or ``prompt_sink`` would attend
         with the wrong mask or scale; refuse the spec instead."""
         reads_scale = (AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA)
         for name, set_, readers in (
             ("sliding_window", spec.config.sliding_window is not None, (AttnBackend.FLASHINFER,)),
             ("sm_scale", spec.config.sm_scale is not None, reads_scale),
+            # the pool keeps the prompt (`KVGroup.keeps_prompt`); the pass that reads it lands with
+            # Unlimited-OCR's attention
+            ("prompt_sink", spec.config.prompt_sink, ()),
         ):
             if set_ and backend not in readers:
+                who = "no backend reads it yet"
+                if readers:
+                    who = f"only {', '.join(repr(b.value) for b in readers)} read it"
                 raise ValueError(
-                    f"attention backend {backend!r} ignores {name}; only "
-                    f"{', '.join(repr(b.value) for b in readers)} read it "
-                    f"(KV resource {spec.config.kv_cache!r})"
+                    f"attention backend {backend!r} ignores {name}; {who} (KV resource {spec.config.kv_cache!r})"
                 )
 
     @classmethod
@@ -746,13 +750,14 @@ def captured_page_capacity(
 
     Per row, since rows that matched one cached prefix all name its pages, and at least the
     bucket's own sink pages. A pool that keeps a window caches no prefix and forks nothing, so
-    its rows name at most the pool, or in the window's group a window each, plus the step."""
+    its rows name at most the pool, or in the window's group a window each (and a prompt each
+    where it keeps prompts, so at most the pool), plus the step."""
     group = group or kv_config.groups[0]
     step_pages = -(-num_tokens // group.page_size)
-    if group.retention is not None:
+    if group.retention is not None and not group.keeps_prompt:
         # a page more per row, which a row's share of the step can cross into
         return num_rows * (group.retention.max_pages(group.page_size) + 1) + step_pages
-    if len(kv_config.groups) > 1:
+    if kv_config.keeps_window:
         return kv_config.num_units + step_pages + num_rows
     return max(num_rows * kv_config.max_num_pages, step_pages + num_rows)
 

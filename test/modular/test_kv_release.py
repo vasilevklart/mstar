@@ -587,13 +587,16 @@ def test_window_pool_refusals_and_tp_offload(monkeypatch) -> None:
 
 
 def _window_only_manager(max_num_pages: int = 32, **kw) -> KVManager:
-    """Three layers, every one read through a window of WINDOW: one group, in pages of PS."""
+    """Three layers, every one read through a window of WINDOW: one group, in pages of PS. With
+    ``prompt_sink`` the attention reads each request's prompt too, so the group keeps it."""
+    prompt_sink = kw.pop("prompt_sink", False)
     cfg = PagedKVConfig(num_layers=3, num_kv_heads=1, head_dim=4, max_seq_len=4096,
                         max_num_pages=max_num_pages, page_size=PS)
     resolve_spec_dependencies([
         KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg),
-        AttentionSpec(resource_key="local", nodes={"LLM"},
-                      config=AttentionConfig("kv", sliding_window=WINDOW, layers=(0, 1, 2))),
+        AttentionSpec(resource_key="local", nodes={"LLM"}, config=AttentionConfig(
+            "kv", sliding_window=WINDOW, layers=(0, 1, 2), prompt_sink=prompt_sink,
+        )),
     ])
     return KVManager(
         cfg=cfg, name="kv", joint_comm_group=None,
@@ -742,3 +745,72 @@ def test_a_guaranteed_window_keeps_room_for_its_cycle(every_layer) -> None:
             m.ask("b", "LLM", "walk")
             assert isinstance(m.reserve("b", "LLM", "walk", None), RoomMark)
     assert _stream(m, "a").group(m._layer_group[2]).released > 0
+
+
+# --- a window that keeps the prompt (R-SWA): the pages between go back ------
+
+
+@pytest.mark.parametrize("prompt", [1, 21, 24, 40])
+def test_a_window_that_keeps_the_prompt_frees_the_pages_between(prompt) -> None:
+    """Each request keeps its prompt, in whole pages, and the window's newest tokens; the pages
+    between go back to the pool. Past the prompt's pages the stream always holds the window, so
+    once anything is released the window lies wholly past them, and the prompt stays at the
+    front: what an attention reading both (Unlimited-OCR's prompt pass) reads, unmoved."""
+    m = _window_only_manager(max_num_pages=48, prompt_sink=True)
+    (group,) = m.config.groups
+    assert group == KVGroup((0, 1, 2), PS, RetentionPolicy(context_budget=2 * PS), keeps_prompt=True)
+    kept, budget = -(-prompt // PS) * PS, 2 * PS
+    layout = StreamLayout(spans=(PrefixSpan(prompt, prompt, "walk"),), growth=(("loop", 1),))
+    m.ingest_request("r", KVReqConfig(kv_layout={"main": layout}, loop_caps={"loop": 80}))
+    _grow_writing(m, "r", 0, prompt)
+    st, peak = _stream(m, "r"), len(_stream(m, "r").page_indices)
+    for total in range(prompt + 1, prompt + 81):
+        _grow_writing(m, "r", total - 1, 1)
+        peak = max(peak, len(st.page_indices))
+        assert st.released + st.stored_len == total
+        held = _held_positions(m, st, 2, PS)
+        assert held[:kept] == list(range(min(total, kept)))
+        if st.released:
+            assert held[kept:] == list(range(kept + st.released, total))
+            assert len(held) - kept >= WINDOW
+        assert st.stored_len < kept + budget + PS
+        m.assert_pages_conserved()
+    assert st.released > 0
+    # its footprint counts the prompt and the window, not the reply
+    footprint = layout.pages({"loop": 80}, PS, group.retention_for(layout))
+    assert peak <= footprint == st.footprint < layout.pages({"loop": 80}, PS)
+
+
+def test_a_window_that_keeps_the_prompt_keeps_every_token_without_a_layout() -> None:
+    """A stream with no layout has no prompt the pool can tell, so it releases nothing rather
+    than the prompt."""
+    m = _window_only_manager(prompt_sink=True)
+    m.ingest_request("r")
+    _grow_writing(m, "r", 0, 50)
+    for total in range(50, 60):
+        _grow_writing(m, "r", total, 1)
+    assert _stream(m, "r").released == 0 and _stream(m, "r").stored_len == 60
+
+
+def test_a_window_that_keeps_the_prompt_survives_offload_and_reload(monkeypatch) -> None:
+    """On both commit paths, and across a move to the host and back."""
+    for debug in (False, True):
+        monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", debug)
+        m = _window_only_manager(prompt_sink=True)
+        m._cpu_pool = _CopyingPool()
+        layout = StreamLayout(spans=(PrefixSpan(21, 21, "walk"),), growth=(("loop", 1),))
+        m.ingest_request("r", KVReqConfig(kv_layout={"main": layout}, loop_caps={"loop": 60}))
+        _grow_writing(m, "r", 0, 21)
+        for total in range(21, 50):
+            _grow_writing(m, "r", total, 1)
+        st = _stream(m, "r")
+        before = (st.stored_len, st.released, _held_positions(m, st, 1, PS))
+        assert st.released > 0
+        assert m.offload("r") > 0
+        m.kv_cache.tensor.fill_(-1)
+        assert m.reload("r")
+        assert (st.stored_len, st.released, _held_positions(m, st, 1, PS)) == before
+        for total in range(50, 70):
+            _grow_writing(m, "r", total, 1)
+        assert _held_positions(m, st, 1, PS) == list(range(24)) + list(range(24 + st.released, 70))
+        m.assert_pages_conserved()

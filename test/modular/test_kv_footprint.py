@@ -26,8 +26,9 @@ from mstar.engine.windowing import WindowSchedule
 PS = 8
 
 
-def _manager(window: int | None = None) -> KVManager:
-    """One layer; with ``window``, read through it, so the pool's one group keeps it."""
+def _manager(window: int | None = None, prompt_sink: bool = False) -> KVManager:
+    """One layer; with ``window``, read through it, so the pool's one group keeps it, and with
+    ``prompt_sink`` each request's prompt beside it."""
     cfg = PagedKVConfig(
         num_layers=1, num_kv_heads=1, head_dim=4, max_seq_len=512 * PS,
         max_num_pages=512, page_size=PS,
@@ -35,8 +36,9 @@ def _manager(window: int | None = None) -> KVManager:
     if window is not None:
         resolve_spec_dependencies([
             KVSpec(resource_key="kv", nodes={"w"}, config=cfg),
-            AttentionSpec(resource_key="attn", nodes={"w"},
-                          config=AttentionConfig("kv", sliding_window=window, layers=(0,))),
+            AttentionSpec(resource_key="attn", nodes={"w"}, config=AttentionConfig(
+                "kv", sliding_window=window, layers=(0,), prompt_sink=prompt_sink,
+            )),
         ])
     return KVManager(
         cfg=cfg, name="kv", joint_comm_group=None,
@@ -150,8 +152,7 @@ def test_a_window_group_never_outgrows_its_footprint():
     rng = random.Random(0)
     for case in range(400):
         window = rng.choice((3, 8, 13, 24, 40))
-        kv = _manager(window)
-        retention = kv.config.groups[0].retention
+        kv = _manager(window, prompt_sink=case % 2 == 1)
         lengths = [rng.randint(1, 60) for _ in range(rng.randint(1, 4))]
         spans = tuple(
             PrefixSpan(n, n, "w", scratch=rng.choice((0, 0, n + rng.randint(0, 9))),
@@ -160,6 +161,8 @@ def test_a_window_group_never_outgrows_its_footprint():
         )
         slots, cap = rng.choice((1, 2)), rng.randint(0, 30)
         layout = StreamLayout(spans=spans, growth=(("loop", slots),), scratch=rng.choice((0, 0, 5, 17)))
+        # a pool that keeps the prompt protects each stream's own (`KVGroup.retention_for`)
+        retention = kv.config.groups[0].retention_for(layout)
         kv.ingest_request("r", KVReqConfig(kv_layout={"main": layout}, loop_caps={"loop": cap}))
         peak = 0
         for step in layout.steps():

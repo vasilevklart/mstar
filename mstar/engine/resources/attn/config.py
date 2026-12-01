@@ -67,12 +67,19 @@ class AttentionConfig:
     # The KV layers a ``sliding_window`` attention runs, which a window shorter than the pool's
     # ``max_seq_len`` needs; the pool's other layers keep every token.
     layers: tuple[int, ...] | None = None
+    # With ``sliding_window``: each query also attends every token of its request's prompt, so a
+    # query at q sees {k <= q : k < prompt or k > q - sliding_window} (Unlimited-OCR's R-SWA),
+    # and the pool keeps each request's prompt beside the window (`KVGroup.keeps_prompt`). No
+    # backend runs the prompt's pass yet, so each refuses it at build.
+    prompt_sink: bool = False
 
     def __post_init__(self) -> None:
         if self.sliding_window is not None and (
             type(self.sliding_window) is not int or self.sliding_window <= 0
         ):
             raise ValueError("sliding_window must be a positive integer or None")
+        if self.prompt_sink and self.sliding_window is None:
+            raise ValueError("prompt_sink keeps a prompt beside a sliding_window; it needs one")
         if self.layers is not None:
             self.layers = tuple(self.layers)
             if self.sliding_window is None:
@@ -186,6 +193,8 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
     paged = isinstance(cfg, PagedKVConfig) and cfg.layout == KVLayout.NHD
     problems: list[str] = []
     window_of: dict[int, int] = {}  # layer -> its window
+    # whether each window's attention keeps its request's prompt too (`AttentionConfig.prompt_sink`)
+    prompts: set[bool] = set()
     reads_full = False
     for key, reader in readers.items():
         window = getattr(reader.config, "sliding_window", None)
@@ -198,6 +207,7 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
                 f"attention {key!r} declares a sliding_window without the layers it runs (AttentionConfig.layers)"
             )
         elif window is not None:
+            prompts.add(reader.config.prompt_sink)
             for layer in reader.config.layers:
                 if not 0 <= layer < cfg.num_layers:
                     problems.append(f"attention {key!r} declares layer {layer}, past the pool's {cfg.num_layers}")
@@ -210,6 +220,8 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
         if len(windows) > 1:
             # a derived page is whole for one window's layers and the rest
             problems.append(f"keeps one window, not the {windows} its attentions declare")
+        if len(prompts) > 1:
+            problems.append("keeps one window, with each request's prompt for some of its attentions and not others")
         if not reads_full and len(window_of) < cfg.num_layers:
             problems.append("keeps every token of the layers outside its window, which no attention reads")
         if len(window_of) == cfg.num_layers:
@@ -233,7 +245,7 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
         return problems
     window, layers = (windows[0], tuple(sorted(window_of))) if window_of and not problems else (None, ())
     try:
-        cfg.keep_window(window, layers)
+        cfg.keep_window(window, layers, keep_prompt=window is not None and True in prompts)
     except ValueError as e:
         problems.append(str(e))
         cfg.keep_window(None, ())

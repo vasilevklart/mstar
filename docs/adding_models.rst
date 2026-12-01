@@ -1046,7 +1046,12 @@ The spec types are:
        sliding layers, in a cache of their own beside its global layers') keeps only the
        window in all of them, in pages of ``page_size`` (128 tokens when unset); no
        attention may then read the cache without the window, and ``context_parallel`` is
-       refused. The cache works this out from its attentions
+       refused. ``prompt_sink=True`` beside the window says each query also reads its
+       request's prompt (Unlimited-OCR's R-SWA): the cache then keeps each request's prompt,
+       its layout's spans in whole pages, beside the window and frees the pages between, and
+       a request's footprint counts the prompt and the window, not the reply. Every window
+       over the cache must agree on it, and no backend runs the prompt's pass yet, so such an
+       attention is refused at build. The cache works this out from its attentions
        before anything is built (``derive_kv_groups``); a window at least the cache's
        ``max_seq_len`` keeps every token, so it needs no ``layers`` and costs nothing.
        Startup refuses a window over another kind of cache, a window without ``layers``,

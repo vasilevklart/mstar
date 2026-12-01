@@ -165,9 +165,10 @@ class PagedKVConfig(KVConfig):
         if self.page_size is not None:
             check_sizes({"page_size": self.page_size})
 
-    def keep_window(self, window: int | None, layers: tuple[int, ...]) -> None:
+    def keep_window(self, window: int | None, layers: tuple[int, ...], keep_prompt: bool = False) -> None:
         """Keep about ``window`` tokens per request of ``layers``, some of the pool's, and every
-        token of the rest; ``layers`` empty keeps every token of every layer.
+        token of the rest; ``layers`` empty keeps every token of every layer. With
+        ``keep_prompt`` the window's layers also keep each request's prompt (`KVGroup.keeps_prompt`).
 
         A page of either group is the same bytes, so both draw from one arena: with F full and
         S sliding layers, a page holds ``tokens_per_page`` tokens of the full layers or
@@ -180,7 +181,9 @@ class PagedKVConfig(KVConfig):
         full = tuple(i for i in range(self.num_layers) if i not in layers)
         if layers and not full:
             page = DEFAULT_PAGE_SIZE if self.page_size is None else self.page_size
-            self.groups = self._kept_groups = (KVGroup(tuple(layers), page, _window_retention(window, page)),)
+            self.groups = self._kept_groups = (
+                KVGroup(tuple(layers), page, _window_retention(window, page), keep_prompt),
+            )
             return
         if self.page_size is not None:
             tokens = self.page_size
@@ -199,7 +202,7 @@ class PagedKVConfig(KVConfig):
                     f"pages; use a multiple of {step}"
                 )
             page = tokens * len(full) // len(layers)
-            groups += (KVGroup(tuple(layers), page, _window_retention(window, page)),)
+            groups += (KVGroup(tuple(layers), page, _window_retention(window, page), keep_prompt),)
         self.groups = self._kept_groups = groups
 
     @property
@@ -340,9 +343,9 @@ class PagedKVConfig(KVConfig):
 
     def stream_pages(self, layout: "StreamLayout", caps: Mapping[str, int]) -> int:
         """The most arena pages a stream laid out as ``layout`` holds at ``caps``: its pages in
-        every group, each window group's under that group's retention. A first group without
-        one counts under the layout's own."""
-        return sum(layout.pages(caps, group.page_size, group.retention) for group in self.groups)
+        every group, each window group's under that group's retention for it. A first group
+        without one counts under the layout's own."""
+        return sum(layout.pages(caps, group.page_size, group.retention_for(layout)) for group in self.groups)
 
     def capacity_problem(
         self, spec: "KVSpec", requests: int, request: "KVReqConfig | None",
@@ -1002,6 +1005,25 @@ class KVGroup:
     page_size: int
     # applied at each commit: what the group's attention can no longer read goes back to the pool
     retention: RetentionPolicy | None = None
+    # With a retention: each request's prompt, its layout's spans in whole pages, stays beside the
+    # window, for an attention that reads it too (`AttentionConfig.prompt_sink`)
+    keeps_prompt: bool = False
+
+    def retention_for(self, layout: "StreamLayout | None") -> RetentionPolicy | None:
+        """The retention a stream laid out as ``layout`` keeps under: the group's, protecting the
+        layout's prompt where the group keeps prompts, or none without a layout to say where its
+        prompt ends."""
+        if not self.keeps_prompt:
+            return self.retention
+        if layout is None:
+            return None
+        return replace(self.retention, protected_prefix=self.prompt_pages(sum(span.length for span in layout.spans)))
+
+    def prompt_pages(self, prompt: int) -> int:
+        """The tokens a stream protects for a prompt of ``prompt``: whole pages, so the window's
+        pages past them always hold the window, and the generated tail of the prompt's last page
+        sits where neither the window nor the prompt is read once a page has been released."""
+        return -(-prompt // self.page_size) * self.page_size
 
 
 @dataclass(frozen=True)

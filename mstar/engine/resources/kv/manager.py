@@ -682,9 +682,10 @@ class KVManager(AttentionResource):
         self._window0 = self._groups[0].retention
         # (index, group) of each group that keeps a window
         self._retained = tuple((g, group) for g, group in enumerate(self._groups) if group.retention is not None)
-        if self._window0 is not None:
+        if self._window0 is not None or any(group.keeps_prompt for group in self._groups):
             # A drop counts what the request comes back with at its window, but its rebuild writes
-            # the whole history as a prompt first, so a node with a rebuild policy is refused at load.
+            # the whole history as a prompt first (and a kept prompt would then cover the reply), so
+            # a node with a rebuild policy is refused at load.
             self.supports_drop = False
         # layer -> the index of its group
         self._layer_group = [0] * cfg.num_layers
@@ -1892,7 +1893,9 @@ class KVManager(AttentionResource):
         there for it count as an overrun."""
         layout = self._held_layout(rid, label)
         if layout is not None:
-            stream.footprint = layout.pages(self._overrides[rid].loop_caps, self.config.tokens_per_page, self._window0)
+            stream.footprint = layout.pages(
+                self._overrides[rid].loop_caps, self.config.tokens_per_page, self._groups[0].retention_for(layout),
+            )
             stream.span_cursor = SpanCursor(layout.spans)
             stream.prompt_end = sum(span.length for span in layout.spans)
         elif self._overrides.get(rid) is not None and self._overrides[rid].kv_layout:
@@ -3266,13 +3269,10 @@ class KVManager(AttentionResource):
                         part = stream.group(g)
                         part.stored_len += span
                         part.generation += 1
-                        # What the window's layers can no longer read goes back to the pool, as
-                        # below. No touch: this commit already dropped the read-only plans of
-                        # the rows it writes, and a pool with window groups has no resident rows.
-                        self._apply_retention(segment.request_id, stream, group.retention, g, touch=False)
+                        self._release_window(segment.request_id, stream, g, group)
                     if self._window0 is not None:
-                        # the same, where the first group keeps the window
-                        self._apply_retention(segment.request_id, stream, self._window0, touch=False)
+                        # the first group's, where every layer keeps the window
+                        self._release_window(segment.request_id, stream, 0, self._groups[0])
                     if self._retained and self._ends_prompt(stream, span) and segment.request_id in self._allotments:
                         self._settle_window_allotment(segment, stream)
                     # The step's retention, if it declared one: drop what aged
@@ -3386,12 +3386,27 @@ class KVManager(AttentionResource):
             self._touch_plan_cache(rid)
         return self._release_oldest_locked(rid, stream, excess, policy.protected_prefix, group)
 
+    def _release_window(self, rid: str, stream: CacheStream, g: int, group: KVGroup) -> None:
+        """Give back the stream's pages in group ``g`` that its window no longer reads: whole pages
+        past the window's budget, behind the stream's prompt where the group keeps one (none
+        without a layout to say where it ends). No `_touch_plan_cache`: the commit that calls this
+        already dropped the read-only plans of the rows it writes, and a pool that keeps a window
+        has no resident rows. Under the lock."""
+        prefix = 0
+        if group.keeps_prompt:
+            if stream.prompt_end is None:
+                return
+            prefix = group.prompt_pages(stream.prompt_end)
+        excess = stream.group(g).stored_len - prefix - group.retention.context_budget
+        if excess >= group.page_size:
+            self._release_oldest_locked(rid, stream, excess, prefix, g)
+
     def _retain_rows(self, rows: Sequence[Segment], slow: list[int], is_pad, sink) -> None:
         """`commit`'s window for the rows `PageArena.commit_rows` committed, where the first group keeps
         one: only a row a page past the window releases, and only a prompt's last chunk settles. Under the
         lock."""
-        policy, streams, allotments = self._window0, self._streams, self._allotments
-        limit = policy.context_budget + self._groups[0].page_size
+        group, streams, allotments = self._groups[0], self._streams, self._allotments
+        limit = group.retention.context_budget + group.page_size
         skip = set(slow)
         for i, segment in enumerate(rows):
             rid = segment.request_id
@@ -3399,7 +3414,7 @@ class KVManager(AttentionResource):
                 continue
             stream = streams[rid][segment.label]
             if stream.stored_len >= limit:
-                self._apply_retention(rid, stream, policy, touch=False)
+                self._release_window(rid, stream, 0, group)
             if self._ends_prompt(stream, segment.span) and rid in allotments:
                 self._settle_window_allotment(segment, stream)
 
@@ -3432,11 +3447,11 @@ class KVManager(AttentionResource):
         allotment = self._allotments[rid]
         excess = 0
         for g, group in self._retained:
-            part = stream.group(g)
+            part, retention = stream.group(g), group.retention_for(layout)
             kept = max(len(part.page_indices), -(-(part.stored_len + layout.scratch) // group.page_size))
             # a page past what it holds, as its growth crosses a page before the commit that frees one
-            cycles = layout.pages_past_spans(local, group.page_size, group.retention)
-            excess += max(0, layout.pages(prompt_caps, group.page_size, group.retention) - max(kept, cycles))
+            cycles = layout.pages_past_spans(local, group.page_size, retention)
+            excess += max(0, layout.pages(prompt_caps, group.page_size, retention) - max(kept, cycles))
         allotment.pages = max(0, allotment.pages - excess)
         self._recount(rid)
 
@@ -4328,7 +4343,9 @@ class KVManager(AttentionResource):
         overrides = self._overrides[rid]
         for label, layout in (overrides.kv_layout or {}).items():
             stream = self._streams[rid].get(label)
-            footprint = layout.pages(overrides.loop_caps, self.config.tokens_per_page, self._window0)
+            footprint = layout.pages(
+                overrides.loop_caps, self.config.tokens_per_page, self._groups[0].retention_for(layout),
+            )
             peak = 0 if stream is None else stream.peak
             if footprint > peak:
                 logger.warning(
