@@ -599,12 +599,22 @@ def content_event(kind: str, response_id: str, item_id: str, **fields) -> dict:
     return server_event(kind, response_id=response_id, item_id=item_id, output_index=0, content_index=0, **fields)
 
 
-async def _events(ws: WebSocket, send):
-    """A socket's client events as dicts, until it disconnects. A frame that
-    is not a JSON object is answered with an ``error`` and skipped."""
+# How much a transcription socket's messages may come to while a step decodes
+# before it is read no more (mstar-server's `HELD_BYTES`)
+HELD_BYTES = 1 << 20
+
+
+def _message_bytes(message: dict) -> int:
+    return len(message.get("text") or message.get("bytes") or b"")
+
+
+async def _events(receive, send):
+    """A socket's client events as dicts, read with ``receive`` until it
+    disconnects. A frame that is not a JSON object is answered with an
+    ``error`` and skipped."""
     while True:
         # receive_text() raises KeyError on a binary frame
-        message = await ws.receive()
+        message = await receive()
         if message["type"] == "websocket.disconnect":
             return
         if message.get("text") is None:
@@ -636,9 +646,37 @@ class RealtimeTranscription:
             request=TranscriptionRequest(model=model_name),
             max_item_seconds=min(MAX_ITEM_SECONDS, getattr(adapter, "max_audio_seconds", None) or math.inf),
         )
+        # what the socket sent while a step decoded, for after it; a read still
+        # in flight when the step ended; and whether the client left meanwhile
+        self._early: deque[dict] = deque()
+        self._reading: asyncio.Task | None = None
+        self._left = False
 
     async def send(self, event: dict) -> None:
         await self.ws.send_text(json.dumps(event))
+
+    async def _receive(self) -> dict:
+        if self._early:
+            return self._early.popleft()
+        reading, self._reading = self._reading, None
+        return await (reading or self.ws.receive())
+
+    async def _watch(self) -> None:
+        """Read the socket while a step decodes, keeping each message for after
+        the step; return once the client has left. Past ``HELD_BYTES`` kept, it
+        reads no more, so the socket holds the rest back and the step runs out."""
+        held = sum(_message_bytes(m) for m in self._early)
+        while not self._left:
+            if held > HELD_BYTES:
+                await asyncio.get_running_loop().create_future()
+            if self._reading is None:
+                self._reading = asyncio.create_task(self.ws.receive())
+            # shielded: cancelling the watch leaves a read in flight to `_receive`
+            message = await asyncio.shield(self._reading)
+            self._reading = None
+            self._early.append(message)
+            held += _message_bytes(message)
+            self._left = message["type"] == "websocket.disconnect"
 
     def _session_view(self) -> dict:
         s = self.session
@@ -665,10 +703,13 @@ class RealtimeTranscription:
         await self.ws.accept()
         await self.send(server_event("transcription_session.created", session=self._session_view()))
         try:
-            async for event in _events(self.ws, self.send):
+            async for event in _events(self._receive, self.send):
                 await self.handle(event)
         except WebSocketDisconnect:
             return
+        finally:
+            if self._reading is not None:
+                self._reading.cancel()
 
     async def handle(self, event: dict) -> None:
         kind = event.get("type")
@@ -858,12 +899,27 @@ class RealtimeTranscription:
     async def step(self, chunk: np.ndarray, final: bool = False) -> None:
         """Hear ``chunk``, re-decode everything so far from the stable prefix,
         then send the newly firm text and the whole hypothesis."""
+        if self._left:
+            raise WebSocketDisconnect()
         s = self.session
         s.heard.append(chunk)
         tokenizer = self._tokenizer()
         prefix = "" if s.chunk_id < s.unfixed_chunks else stable_prefix(s.raw_hypothesis, tokenizer, s.unfixed_tokens)
+        # The socket is read while the step decodes, so a client that leaves
+        # cancels the decode, which releases its engine request and its WAV.
+        decode = asyncio.create_task(_run_step(self.api, self.adapter, s, prefix))
+        watch = asyncio.create_task(self._watch())
         try:
-            s.raw_hypothesis = await _run_step(self.api, self.adapter, s, prefix)
+            await asyncio.wait((decode, watch), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            left = not decode.done()
+            decode.cancel()
+            watch.cancel()
+            await asyncio.gather(decode, watch, return_exceptions=True)
+        if left:
+            raise WebSocketDisconnect()
+        try:
+            s.raw_hypothesis = decode.result()
         except Exception as exc:  # noqa: BLE001 — report it as an event, keep the session
             await self._step_failed(exc)
             return
@@ -1045,7 +1101,7 @@ class RealtimeConversation:
         await self.ws.accept()
         await self.send(server_event("session.created", session=self._session_view()))
         try:
-            async for event in _events(self.ws, self.send):
+            async for event in _events(self.ws.receive, self.send):
                 await self.handle(event)
         except WebSocketDisconnect:
             pass

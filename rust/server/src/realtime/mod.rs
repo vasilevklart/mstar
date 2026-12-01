@@ -562,16 +562,55 @@ struct StepError {
     type_name: &'static str,
 }
 
+/// A frame read off the socket: `WebSocket::recv`'s item.
+type Frame = Option<Result<Message, axum::Error>>;
+
 struct Realtime {
     st: AppState,
     adapter: &'static dyn OpenAIAdapter,
     socket: WebSocket,
     s: Session,
+    /// What the socket sent while a step decoded, for after it.
+    early: std::collections::VecDeque<Frame>,
+    /// The client left while a step decoded.
+    left: bool,
+}
+
+/// How much a transcription socket's frames may come to while a step decodes
+/// before it is read no more (the Python route's `HELD_BYTES`).
+const HELD_BYTES: usize = 1 << 20;
+
+fn frame_bytes(frame: &Frame) -> usize {
+    match frame {
+        Some(Ok(Message::Text(t))) => t.len(),
+        Some(Ok(Message::Binary(b))) => b.len(),
+        _ => 0,
+    }
+}
+
+/// Read `socket` while a step decodes, keeping each frame in `early` for after
+/// the step; return once the client has left. Past [`HELD_BYTES`] kept, it
+/// reads no more, so the socket holds the rest back and the step runs out.
+async fn watch(socket: &mut WebSocket, early: &mut std::collections::VecDeque<Frame>) {
+    let mut held: usize = early.iter().map(frame_bytes).sum();
+    loop {
+        if held > HELD_BYTES {
+            return std::future::pending().await;
+        }
+        let frame = socket.recv().await;
+        let gone = matches!(frame, None | Some(Err(_)) | Some(Ok(Message::Close(_))));
+        held += frame_bytes(&frame);
+        early.push_back(frame);
+        if gone {
+            return;
+        }
+    }
 }
 
 impl Realtime {
     async fn send(&mut self, event: Value) -> bool {
-        self.socket.send(Message::Text(event.to_string())).await.is_ok()
+        // a client that left gets nothing more, as the Python route unwinds on it
+        !self.left && self.socket.send(Message::Text(event.to_string())).await.is_ok()
     }
 
     async fn run(mut self) {
@@ -580,7 +619,16 @@ impl Realtime {
             return;
         }
         loop {
-            let message = match self.socket.recv().await {
+            let frame = if self.left {
+                // the client left mid-step: only how it left (the last frame) is answered
+                self.early.pop_back().flatten()
+            } else {
+                match self.early.pop_front() {
+                    Some(frame) => frame,
+                    None => self.socket.recv().await,
+                }
+            };
+            let message = match frame {
                 Some(Ok(m)) => m,
                 Some(Err(e)) => {
                     if let Some(close) = crate::ws::read_failure_close(&e) {
@@ -873,6 +921,9 @@ impl Realtime {
     /// Hear `chunk`, decode everything so far again from the stable prefix, and
     /// send the newly firm text and the whole hypothesis.
     async fn step(&mut self, chunk: Vec<f32>, final_: bool) {
+        if self.left {
+            return;
+        }
         let chunk_len = chunk.len();
         self.s.heard.extend(chunk);
         let tok = tokenizer();
@@ -883,7 +934,17 @@ impl Realtime {
         };
         let (st, adapter, request, heard, id) =
             (self.st.clone(), self.adapter, self.s.request.clone(), self.s.heard.clone(), self.s.id.clone());
-        match run_step(st, adapter, request, heard, id, prefix).await {
+        // The socket is read while the step decodes, so a client that leaves
+        // drops the decode, which aborts its engine request and removes its WAV.
+        let decoded = tokio::select! {
+            result = run_step(st, adapter, request, heard, id, prefix) => Some(result),
+            () = watch(&mut self.socket, &mut self.early) => None,
+        };
+        let Some(result) = decoded else {
+            self.left = true;
+            return;
+        };
+        match result {
             Ok(raw) => self.s.raw_hypothesis = raw,
             Err(e) => {
                 self.step_failed(e).await;
@@ -964,6 +1025,15 @@ impl Realtime {
     }
 }
 
+/// A step's WAV, removed however the step ends, a cancelled one included.
+struct StepWav(std::path::PathBuf);
+
+impl Drop for StepWav {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// `_run_step`: the model's raw output for the audio heard so far,
 /// continuing from `prefix` (included).
 async fn run_step(
@@ -976,27 +1046,25 @@ async fn run_step(
 ) -> Result<String, StepError> {
     let request_id = rid(&format!("rt-{}", session_id));
     let path = st.upload_dir.join(format!("{request_id}.wav"));
+    let _wav = StepWav(path.clone());
     let bytes = wav_bytes(&heard);
-    let p = path.clone();
-    crate::blocking(move || std::fs::write(&p, bytes)).await.map_err(|e| StepError { message: e.to_string(), client: false, type_name: "OSError" })?;
-    let result = async {
-        let mut args = adapter
-            .realtime_step_request(&request, &path.to_string_lossy(), &prefix)
-            .map_err(|e| StepError { message: e, client: true, type_name: "ValueError" })?;
-        st.served
-            .select(request.model.as_deref(), &mut args.model_kwargs)
-            .map_err(|e| StepError { message: e, client: true, type_name: "ValueError" })?;
-        let stream = try_result_stream(&st, &args, &request_id, false)
-            .map_err(|(status, message)| StepError { message, client: (400..500).contains(&status), type_name: "StepError" })?;
-        let chunks = collect(stream)
-            .await
-            .map_err(|(status, message)| StepError { message, client: (400..500).contains(&status), type_name: "StepError" })?;
-        let data: Vec<u8> = chunks.iter().filter(|c| c.modality == "text").flat_map(|c| c.data.iter().copied()).collect();
-        Ok(format!("{prefix}{}", String::from_utf8_lossy(&data)))
-    }
-    .await;
-    let _ = std::fs::remove_file(&path);
-    result
+    // in place, not on the blocking pool: a write still running when a
+    // cancelled step drops `_wav` would leave the file behind
+    tokio::task::block_in_place(|| std::fs::write(&path, bytes))
+        .map_err(|e| StepError { message: e.to_string(), client: false, type_name: "OSError" })?;
+    let mut args = adapter
+        .realtime_step_request(&request, &path.to_string_lossy(), &prefix)
+        .map_err(|e| StepError { message: e, client: true, type_name: "ValueError" })?;
+    st.served
+        .select(request.model.as_deref(), &mut args.model_kwargs)
+        .map_err(|e| StepError { message: e, client: true, type_name: "ValueError" })?;
+    let stream = try_result_stream(&st, &args, &request_id, false)
+        .map_err(|(status, message)| StepError { message, client: (400..500).contains(&status), type_name: "StepError" })?;
+    let chunks = collect(stream)
+        .await
+        .map_err(|(status, message)| StepError { message, client: (400..500).contains(&status), type_name: "StepError" })?;
+    let data: Vec<u8> = chunks.iter().filter(|c| c.modality == "text").flat_map(|c| c.data.iter().copied()).collect();
+    Ok(format!("{prefix}{}", String::from_utf8_lossy(&data)))
 }
 
 /// `GET /v1/realtime`: the transcription intent only.
@@ -1066,7 +1134,7 @@ pub async fn realtime(
         clock_base: 0,
         clock_in: 0,
     };
-    ws.on_upgrade(move |socket| Realtime { st, adapter, socket, s: session }.run())
+    ws.on_upgrade(move |socket| Realtime { st, adapter, socket, s: session, early: Default::default(), left: false }.run())
 }
 
 /// Load the turn detection models once at startup, so a missing one is a

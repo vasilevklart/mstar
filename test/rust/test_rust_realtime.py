@@ -7,6 +7,7 @@ engine got: its kwargs and the audio it heard, sample for sample. Turn
 detection runs the real Silero VAD on both, through the same ONNX Runtime.
 """
 
+import asyncio
 import base64
 import contextlib
 import hashlib
@@ -15,6 +16,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -103,7 +105,8 @@ class _ASR:
     """The engine for both frontends: a step's text grows with the audio it heard
     and continues from its assistant prefix; language "xx" is a 400, as is a
     prompt "paths" (its error naming the upload and other paths), and a prompt
-    "boom" a 500."""
+    "boom" a 500. A prompt "hold" holds a step's result until ``gate`` is set;
+    the steps let go before then are in ``aborted``."""
 
     def __init__(self, upload_dir: Path):
         self.model_name = "qwen3_asr"
@@ -115,6 +118,11 @@ class _ASR:
         self.fatal_error = None
         self.steps: list[dict] = []
         self._chunks: dict = {}
+        self.gate = threading.Event()
+        self.gate.set()
+        self.held: set = set()
+        self.aborted: list = []
+        self.wavs: list[str] = []
 
     def cleanup(self):
         pass
@@ -125,6 +133,9 @@ class _ASR:
         data, rate = sf.read(path, dtype="int16")
         mk = dict(model_kwargs or {})
         self.steps.append({"mk": mk, "seconds": len(data) / rate, "audio": hashlib.sha1(data.tobytes()).hexdigest()})
+        self.wavs.append(path)
+        if mk.get("initial_prompt") == "hold":
+            self.held.add(request_id)
         if mk.get("language") == "xx":
             chunks = [_Chunk("error", b"unsupported language 'xx' (see /srv/models/qwen/config.json)", {"status": 400})]
         elif mk.get("initial_prompt") == "paths":
@@ -142,10 +153,23 @@ class _ASR:
         self._chunks[request_id] = chunks
         return request_id
 
+    async def _hold(self, request_id):
+        if request_id not in self.held:
+            return
+        try:
+            while not self.gate.is_set():
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            # as APIServer.collect_results releases a submission whose wait is cancelled
+            self.aborted.append(request_id)
+            raise
+
     async def collect_results(self, request_id, raw_request=None):
+        await self._hold(request_id)
         return self._chunks.pop(request_id, [])
 
     async def iter_result_chunks(self, request_id):
+        await self._hold(request_id)
         for c in self._chunks.pop(request_id, []):
             yield c
 
@@ -159,7 +183,8 @@ class _ASR:
         pass
 
     def abort_submission(self, key):
-        pass
+        if key is not None:
+            self.aborted.append(key)
 
 
 @contextlib.contextmanager
@@ -437,6 +462,57 @@ def test_a_client_that_closes_gets_the_close_handshake(stack):
     ws.recv(timeout=30)  # transcription_session.created
     ws.close()
     assert ws.close_code == 1000
+
+
+def _until(done, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while not done():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize("frontend", ["python", "rust"])
+def test_a_client_that_leaves_mid_step_cancels_it(stack, monkeypatch, frontend):
+    """The step's engine request is let go and its WAV removed when the socket
+    closes, not when the decode would have ended."""
+    server, port = stack
+    monkeypatch.setattr(entrypoint, "api_server", server)
+    server.wavs, server.aborted = [], []
+    server.gate.clear()
+    # a frontend that waits the decode out still ends, and fails below
+    release = threading.Timer(15, server.gate.set)
+    release.start()
+    frames = [json.dumps(e) for e in (
+        _session(mstar={"chunk_seconds": 0.5}, input_audio_transcription={"prompt": "hold"}),
+        *_appends(_speech_16k()[:8000], 16000, 0.5),
+    )]
+    def left():
+        # checked before the client's context exits, which on TestClient cancels the app
+        _until(lambda: server.aborted)
+        assert not server.gate.is_set(), "the step was let go only once its decode ended"
+        _until(lambda: not Path(server.wavs[0]).exists())
+
+    try:
+        if frontend == "python":
+            with TestClient(entrypoint.app).websocket_connect("/v1/realtime?intent=transcription") as ws:
+                ws.receive_text()
+                for f in frames:
+                    ws.send_text(f)
+                _until(lambda: server.wavs)
+                ws.close()
+                left()
+        else:
+            with websockets.sync.client.connect(f"ws://127.0.0.1:{port}/v1/realtime?intent=transcription") as ws:
+                ws.recv(timeout=30)
+                for f in frames:
+                    ws.send(f)
+                _until(lambda: server.wavs)
+                ws.close()
+                left()
+            assert ws.close_code == 1000
+    finally:
+        server.gate.set()
+        release.cancel()
 
 
 def test_a_message_past_the_limit_closes_the_socket_as_uvicorn_does():
