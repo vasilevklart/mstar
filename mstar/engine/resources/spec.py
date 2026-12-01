@@ -269,10 +269,13 @@ class ResourceReqConfig:
     def apply_conductor_config(self, **kwargs):
         return
 
-    def loop_room(self, spec: "NodeResourceSpec | None" = None) -> dict[str, int]:
-        """The most iterations each loop can run before the request outgrows the
-        resource built from ``spec``. A loop the resource doesn't bound is left out."""
-        return {}
+    def loop_caps_problem(
+        self, spec: "NodeResourceSpec | None", loop_caps: Mapping[str, int],
+    ) -> str | None:
+        """Why the resource built from ``spec`` can't hold the request with its
+        loops run to ``loop_caps``, or None. ``validate`` refuses a request for it
+        at its own caps, and the conductor fits a default budget by it."""
+        return None
 
     def validate(self, spec: "NodeResourceSpec | None" = None) -> None:
         """Raise ``ValueError`` if a client-supplied value is out of range, or

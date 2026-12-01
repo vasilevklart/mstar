@@ -265,6 +265,77 @@ def test_a_request_that_asks_no_length_decodes_to_the_context(tmp_path, monkeypa
     assert new_request.request_info.max_tokens == 29
 
 
+class _Clamped(_Model):
+    """A decode loop its budget drives only up to a limit of the request's own,
+    as CosyVoice3's stops at a length its text sets."""
+
+    def get_max_output_tokens(self, **model_kwargs):
+        return model_kwargs.get("max_output_tokens", 1000)
+
+    def get_loop_caps(self, **model_kwargs):
+        return {"decode_loop": min(self.get_max_output_tokens(**model_kwargs), 35)}
+
+
+def test_a_budget_clamped_below_its_default_still_decodes_to_the_context(tmp_path, monkeypatch):
+    """The context leaves 29 positions after the prompt; the loop's own limit
+    (35) doesn't, so the budget that fits is 29, far below the default 1000."""
+    model = _Clamped(max_seq_len=PROMPT + 29)
+
+    new_request = _ingest(model, _preprocess(model, {}), tmp_path, monkeypatch)
+
+    assert new_request.loop_caps["decode_loop"] == 29
+    assert new_request.request_info.max_tokens == 29
+
+
+class _SmallPool(_Model):
+    """Both loops write one pool of 16 pages."""
+
+    def __init__(self, talk_follows_the_budget=False):
+        super().__init__()
+        self._talk_follows = talk_follows_the_budget
+
+    def get_node_resources(self):
+        return [KVSpec(resource_key="kv", nodes={"llm"}, config=PagedKVConfig(
+            num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=self._max_seq_len, max_num_pages=16, page_size=PS,
+        ))]
+
+    def get_loop_caps(self, **model_kwargs):
+        budget = self.get_max_output_tokens(**model_kwargs)
+        return {"decode_loop": budget, **({"talk_loop": budget} if self._talk_follows else {})}
+
+
+@pytest.mark.parametrize(("talk_follows", "fitted"), [
+    (False, {"decode_loop": 28, "talk_loop": 40}),
+    (True, {"decode_loop": 39, "talk_loop": 39}),
+], ids=["beside-a-fixed-loop", "two-loops-of-the-budget"])
+def test_a_budget_fits_loops_that_share_a_pool(tmp_path, monkeypatch, talk_follows, fitted):
+    """Each fitted budget fills the pool's 15 pages for requests, the two loops
+    counted together as validate counts them; one more token takes a sixteenth."""
+    model = _SmallPool(talk_follows)
+
+    new_request = _ingest(model, _preprocess(model, {}), tmp_path, monkeypatch)
+
+    assert new_request.loop_caps == fitted
+
+
+class _CappedGrowth(_Model):
+    """Decode writes at most 35 positions, whatever its cap."""
+
+    def __init__(self, max_seq_len):
+        super().__init__(layout={"kv": {**LAYOUT["kv"], "main": LAYOUT["kv"]["main"]._replace(max_growth=35)}},
+                         max_seq_len=max_seq_len)
+
+
+def test_a_budget_fits_a_loop_whose_growth_is_capped(tmp_path, monkeypatch):
+    """The context leaves 29 positions after the prompt, and growth capped at 35
+    still writes a 30th at a budget of 30."""
+    model = _CappedGrowth(max_seq_len=PROMPT + 29)
+
+    new_request = _ingest(model, _preprocess(model, {}), tmp_path, monkeypatch)
+
+    assert new_request.loop_caps["decode_loop"] == 29
+
+
 @pytest.mark.parametrize("streaming, outputs", [
     (False, ["text", "audio"]), (True, ["text"]),
 ], ids=["unstreamed audio", "streamed text"])

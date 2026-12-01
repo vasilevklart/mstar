@@ -457,8 +457,11 @@ The footprint adds the spans, the growth at each loop's iterations (up to the la
 ``max_growth``) and the scratch, and rounds up to whole pages per label. A span's own scratch counts only with the spans before
 it, so a window's denoise steps and its commit count once. Under a ``RetentionPolicy`` it
 takes the window's peak instead. ``KVReqConfig.validate`` refuses a request whose footprint
-is bigger than its pool with a 400 at intake, and ``KVReqConfig.loop_room`` cuts the default
-length of a request that asks for none until it fits. With every loop at 0 iterations, the
+is bigger than its pool with a 400 at intake, and the conductor cuts the default length of a
+request that asks for none to the longest that passes the same check
+(``KVReqConfig.loop_caps_problem``), searching on the premise that a length that fits fits
+at every shorter one too, as loop caps that grow with ``max_output_tokens`` give. With every
+loop at 0 iterations, the
 same sum is the prompt a request reserves when its pool admits it.
 
 ``prompt_spans(plan, texts, text_walk, item_spans)`` builds the spans of a prompt whose

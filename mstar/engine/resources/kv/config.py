@@ -632,55 +632,37 @@ class KVReqConfig(ResourceReqConfig):
             for label, layout in (self.kv_layout or {}).items()
         ]
 
-    def loop_room(self, spec: "KVSpec | None" = None) -> dict[str, int]:
-        if spec is None or not isinstance(spec.config, PagedKVConfig):
-            return {}
-        caps, room = self.loop_caps or {}, {}
-        for layout in (self.kv_layout or {}).values():
-            if layout.retention is not None:
-                continue
-            for loop, slots in layout.growth:
-                n = (spec.config.max_seq_len - layout.positions(caps) + slots * caps[loop]) // slots
-                room[loop] = min(n, room.get(loop, n))
-        pool = spec.config.request_pages
-        if self.pages(spec.nodes, caps, spec.config) > pool:
-            # each loop's room in pages, searched with the other loops at their caps
-            for loop, cap in caps.items():
-                low, high = 0, cap
-                while low < high:
-                    mid = (low + high + 1) // 2
-                    if self.pages(spec.nodes, {**caps, loop: mid}, spec.config) <= pool:
-                        low = mid
-                    else:
-                        high = mid - 1
-                room[loop] = min(low, room.get(loop, low))
-        return room
+    def loop_caps_problem(self, spec: "KVSpec | None", loop_caps: Mapping[str, int]) -> str | None:
+        """A label that would hold more positions at ``loop_caps`` than its pool's ``max_seq_len``.
+        A label under retention is left out, since Cosmos3, the one model that declares one,
+        computes its positions in each forward.
 
-    def validate(self, spec: "KVSpec | None" = None) -> None:
-        """``ValueError`` (a 400) when a label would hold more positions at the request's caps
-        than its pool's ``max_seq_len``. A label under retention is left out, since Cosmos3,
-        the one model that declares one, computes its positions in each forward.
-
-        Also when the labels ``spec.nodes`` open would hold more pages at the caps than the pool
-        has for requests. The pool admits a preemptible request on its prompt alone, so a request this
+        Also the labels ``spec.nodes`` open holding more pages at ``loop_caps`` than the pool has
+        for requests. The pool admits a preemptible request on its prompt alone, so a request this
         large would be admitted and then could not finish even alone in an empty pool."""
         if spec is None or not isinstance(spec.config, PagedKVConfig):
-            return
+            return None
         for label, layout in (self.kv_layout or {}).items():
-            positions = layout.positions(self.loop_caps or {})
+            positions = layout.positions(loop_caps)
             if layout.retention is None and positions > spec.config.max_seq_len:
-                raise ValueError(
+                return (
                     f"this request needs {positions} positions of {label!r}, "
                     f"past the model's context of {spec.config.max_seq_len}"
                 )
-        pages = self.pages(spec.nodes, self.loop_caps or {}, spec.config)
+        pages = self.pages(spec.nodes, loop_caps, spec.config)
         if pages > spec.config.request_pages:
             # counted in arena pages; the message counts pages of every layer, as max_num_pages does
-            raise ValueError(
+            return (
                 f"this request needs {spec.config.pages_of(pages, round_up=True)} pages of "
                 f"{spec.resource_key!r} for labels {sorted(self.opened_labels(spec.nodes))}, and the pool "
                 f"has {spec.config.pages_of(spec.config.request_pages)}"
             )
+        return None
+
+    def validate(self, spec: "KVSpec | None" = None) -> None:
+        """``ValueError`` (a 400) for `loop_caps_problem` at the request's caps."""
+        if (problem := self.loop_caps_problem(spec, self.loop_caps or {})) is not None:
+            raise ValueError(problem)
 
     def get_labels(self, node: str, walk: str):
         if (node, walk) in self.needed_labels_per_node_walk:

@@ -774,28 +774,37 @@ class Conductor:
         return streamed
 
     def _fit_loop_caps(self, model_kwargs: dict, configs: dict, cap: int) -> tuple[int, dict[str, int]]:
-        """The largest ``max_output_tokens`` up to ``cap``, and its loop caps, that keeps every loop
-        within what the request's resources hold. A loop that ``max_output_tokens`` doesn't drive is
-        left as it is, and ``validate`` then refuses the request if it doesn't fit."""
-        room: dict[str, int] = {}
-        for specs in self._resource_specs():
-            for key, cfg in configs.items():
-                for name, n in cfg.loop_room(specs.get(key)).items():
-                    room[name] = min(n, room.get(name, n))
+        """The largest ``max_output_tokens`` up to ``cap``, and its loop caps, at which the request's
+        resources hold it, as ``validate`` counts. When none does, ``cap`` as it is, which
+        ``validate`` then refuses."""
+        specs = self._resource_specs()
 
-        def overrun(caps: dict[str, int]) -> int:
-            return max((caps[name] - n for name, n in room.items() if name in caps), default=0)
+        def caps_at(budget: int) -> dict[str, int]:
+            return self._loop_caps({**model_kwargs, "max_output_tokens": budget})
 
-        caps = self._loop_caps({**model_kwargs, "max_output_tokens": cap})
-        over = overrun(caps)
-        while over > 0 and cap > 1:
-            cap = max(1, cap - over)
-            caps = self._loop_caps({**model_kwargs, "max_output_tokens": cap})
-            over, last = overrun(caps), over
-            if over >= last:
-                # the loop that overruns is one max_output_tokens doesn't drive
-                break
-        return cap, caps
+        def fits(caps: dict[str, int]) -> bool:
+            return all(
+                cfg.loop_caps_problem(worker.get(key), caps) is None
+                for worker in specs for key, cfg in configs.items()
+            )
+
+        caps = caps_at(cap)
+        if fits(caps):
+            return cap, caps
+        least = caps_at(1)
+        if not fits(least):
+            return cap, caps
+        # Bisect: a loop's cap grows with the budget, though not always one for one (CosyVoice3's
+        # decode also stops at a length its text sets), and loops can share a pool.
+        lo, hi, fit = 1, cap, least
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            mid_caps = caps_at(mid)
+            if fits(mid_caps):
+                lo, fit = mid, mid_caps
+            else:
+                hi = mid
+        return lo, fit
 
     def _get_resource_configs(
         self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,
