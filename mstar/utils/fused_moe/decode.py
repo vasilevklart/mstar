@@ -6,7 +6,8 @@ over (token, expert) pairs; above it experts repeat across the batch, and groupe
 each expert's weights once. ``swiglu_limit`` picks the clamped SwiGLU or the plain one.
 The same per-pair kernels, as ``routed_experts``, run ``fused_experts``' bf16 / fp16 experts
 (no shared expert) at a few tokens on NVIDIA GPUs, for shapes that pass ``routed_fits``.
-The router's top-k program, as ``router_topk``, also serves softmax routers (``TopKRouter``).
+The router's top-k program, as ``router_topk``, also serves softmax routers (``TopKRouter``,
+``GptOssRouter``).
 
 Both paths' crossover and launch tiles of a (GPU, dtype, shape) come from the kernel registry's
 ``moe_decode`` tables where one has the shape, else from the built-in table for the GPU and
