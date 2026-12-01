@@ -1,6 +1,9 @@
 """The fused hyper-connection reads (`hyper_connection_kernels.hc_read`) against Hy4-flash's torch iHC, which they
 replace on the GPU: a block's read and its norm, with and without the previous block's write folded in, and the
-head's read, at Hy4-flash's width (4 streams of 3072, not a power of two) for a decode's rows and a prefill's."""
+head's read, at Hy4-flash's width (4 streams of 3072, not a power of two) for a decode's rows and a prefill's. The
+torch side runs its fp32 matmuls in full fp32, as the kernels do (the process default is TF32)."""
+
+import contextlib
 
 import pytest
 import torch
@@ -11,6 +14,16 @@ from mstar.model.hy4_flash.components.ihc import HyperConnection, HyperHead, mer
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernels")
 
 M, D, EPS, HC_EPS, NORM_EPS = 4, 3072, 1e-6, 1e-6, 1e-5
+
+
+@contextlib.contextmanager
+def _full_fp32():
+    was = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(was)
 
 
 def _rms(x, w):
@@ -35,7 +48,8 @@ def test_a_site_read_matches_the_torch_read(rows, written):
     streams = torch.randn(rows, M, D, device=dev, dtype=torch.bfloat16)
     write = (torch.rand(rows, M, device=dev) * 2, torch.randn(rows, D, device=dev, dtype=torch.bfloat16))
     want_streams = merge(*write, streams) if written else streams
-    want_post, x = hc(want_streams)
+    with _full_fp32():
+        want_post, x = hc(want_streams)
     want_x = _rms(x, norm_w)
     got_streams, got_post, got_x = hck.hc_read(
         streams, hc.hc_fn, hc.hc_scale, hc.hc_base, norm_w, rms_eps=EPS, hc_eps=HC_EPS, norm_eps=NORM_EPS,
@@ -57,7 +71,8 @@ def test_the_head_read_matches_the_torch_head():
     norm_w = torch.randn(D, device=dev, dtype=torch.bfloat16)
     streams = torch.randn(5, M, D, device=dev, dtype=torch.bfloat16)
     write = (torch.rand(5, M, device=dev) * 2, torch.randn(5, D, device=dev, dtype=torch.bfloat16))
-    want = _rms(head(merge(*write, streams)), norm_w)
+    with _full_fp32():
+        want = _rms(head(merge(*write, streams)), norm_w)
     _, post, got = hck.hc_read(streams, head.hc_head_fn, head.hc_head_scale, head.hc_head_base, norm_w, rms_eps=EPS,
                                hc_eps=HC_EPS, norm_eps=NORM_EPS, write=write)
     assert post is None

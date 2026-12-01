@@ -71,7 +71,13 @@ def test_the_selection_kernel_picks_what_the_sort_picks(tied):
     q = torch.randn(len(ROWS), HEADS, DIM, device="cuda")
     weights = torch.randn(len(ROWS), HEADS, device="cuda")
     got = triton_dsa.select(1, q, weights)
-    want = torch_dsa.select(1, q, weights)
+    # the sort's scores in full fp32, as the kernel's (the process default is TF32)
+    was = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        want = torch_dsa.select(1, q, weights)
+    finally:
+        torch.set_float32_matmul_precision(was)
     assert got.shape == want.shape == (len(ROWS), TOPK) and got.dtype == torch.int32
     for row in range(len(ROWS)):
         assert sorted(got[row].tolist()) == sorted(want[row].tolist()), row
