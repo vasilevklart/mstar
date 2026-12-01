@@ -19,6 +19,10 @@ from mstar.utils.fused_moe.kernels import (
 )
 from mstar.utils.quant_fp8 import FP8_DTYPE
 
+# Software pipeline depth cap. A gfx942 CU has 64 KiB of LDS (an H100 SM 228 KiB): the
+# 64-row gate/up tile is 24 KiB of fp8 operands a stage, so AMD GPUs double-buffer.
+_MAX_STAGES = 2 if torch.version.hip is not None else 4
+
 
 @triton.jit
 def _down_kernel(a, a_scale, w, w_scale, topk_w, sorted_ids, expert_ids, padded, out,
@@ -67,8 +71,8 @@ def _down(a, a_scale, w2, s2, topk_weights, ids, sorted_ids, expert_ids, padded,
     _down_kernel[(triton.cdiv(em, rows), 4)](
         a, a_scale, w2, s2, topk_weights, sorted_ids, expert_ids, padded, out, ids.numel(),
         w2.stride(0), w2.stride(1), s2.stride(0), s2.stride(1),
-        N=n, BM=rows, BN=64, BK=block_size[1], GN=block_size[0], SPLIT=4, STAGES=3,
-        num_warps=4,
+        N=n, BM=rows, BN=64, BK=block_size[1], GN=block_size[0], SPLIT=4,
+        STAGES=min(3, _MAX_STAGES), num_warps=4,
     )
 
 
@@ -166,8 +170,8 @@ def tiles(num_tokens: int, num_experts: int, block_k: int) -> tuple[dict, dict]:
     group, as the kernel requires."""
     rows = 16 if num_tokens <= num_experts else 64
     gate_up = dict(BLOCK_SIZE_M=rows, BLOCK_SIZE_N=128, BLOCK_SIZE_K=block_k, GROUP_SIZE_M=8,
-                   num_warps=4, num_stages=4)
-    return gate_up, dict(gate_up, num_stages=3)
+                   num_warps=4, num_stages=min(4, _MAX_STAGES))
+    return gate_up, dict(gate_up, num_stages=min(3, _MAX_STAGES))
 
 
 def experts(x, w13, w2, s13, s2, topk_weights, topk_ids, *, block_size, swiglu_limit=None,

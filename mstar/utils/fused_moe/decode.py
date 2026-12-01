@@ -23,6 +23,15 @@ from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
 from mstar.kernels import Impl, KernelOp, TableEntry, Tolerance, register
 from mstar.kernels.registry import on_reset
+from mstar.platforms import current_platform
+
+
+def runs_on(device: torch.device) -> bool:
+    """Whether these kernels (the router, the per-pair and grouped decode chain) run on
+    ``device``: NVIDIA GPUs only. Their tiles come from NVIDIA sweeps and their launches pass
+    ``launch_pdl``, an option a HIP build's Triton refuses; on an AMD GPU a block-fp8 MoE runs
+    the grouped kernels (``fused_moe.prefill``) at every batch size, routed by torch."""
+    return torch.device(device).type == "cuda" and current_platform.is_cuda()
 
 
 @dataclasses.dataclass(frozen=True)

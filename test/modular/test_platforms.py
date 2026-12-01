@@ -92,6 +92,26 @@ def test_cuda_arch_and_capability(monkeypatch, capability, arch, hopper):
     assert platform.has_cuda_capability(*capability)
 
 
+@pytest.mark.parametrize(("capability", "dots"), [((8, 0), False), ((8, 9), True), ((9, 0), True)])
+def test_cuda_fp8_dots_from_ada(monkeypatch, capability, dots):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    assert CudaPlatform().has_fp8_dot() is dots
+    assert not CudaPlatform().has_fp8_dot(torch.device("cpu"))
+
+
+@pytest.mark.parametrize(
+    ("gcn", "dots"),
+    [("gfx942:sramecc+:xnack-", True), ("gfx950", True), ("gfx90a:sramecc+:xnack-", False), ("gfx1100", False)],
+)
+def test_rocm_fp8_dots_on_cdna3_and_cdna4(monkeypatch, gcn, dots):
+    """An MI300X's (9, 4) says nothing here: its arch does."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 4))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: SimpleNamespace(gcnArchName=gcn))
+    assert RocmPlatform().has_fp8_dot() is dots
+    assert not RocmPlatform().has_fp8_dot(torch.device("cpu"))
+    assert not CpuPlatform().has_fp8_dot()
+
+
 def test_cuda_cpu_device_has_no_capability(monkeypatch):
     """A CPU device on a GPU host (a resource built with CPU stand-ins) asks no GPU."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))

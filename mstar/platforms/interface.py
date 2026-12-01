@@ -55,6 +55,10 @@ class Platform:
         """cuBLASLt's MXFP8 and NVFP4 GEMMs (``torch._scaled_mm``) run on this GPU."""
         return False
 
+    def has_fp8_dot(self, device=None) -> bool:
+        """Triton's ``tl.dot`` over e4m3 (OCP) operands runs on this GPU."""
+        return False
+
     def inductor_overrides(self, num_tokens: int | None = None) -> dict[str, object]:
         """``torch._inductor.config`` values to patch in while the engine
         compiles a forward for ``num_tokens`` tokens, a capture bucket's count,
@@ -148,6 +152,10 @@ class CudaPlatform(Platform):
     def has_block_scaled_gemm(self, device=None) -> bool:
         return self.has_cuda_capability(10, 0, device)
 
+    def has_fp8_dot(self, device=None) -> bool:
+        # fp8 tensor-core dots from Ada / Hopper
+        return self.has_cuda_capability(8, 9, device)
+
     def pci_address(self, device_index: int) -> str | None:
         return _torch_pci_address(device_index)
 
@@ -168,6 +176,13 @@ class RocmPlatform(Platform):
     def arch(self, device=None) -> str:
         # "gfx942:sramecc+:xnack-": what follows the colon are target features
         return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+
+    def has_fp8_dot(self, device=None) -> bool:
+        # CDNA3 (MI300X, MI325X), whose fp8 MFMA takes the fnuz formats, so Triton emulates
+        # OCP e4m3 dots there, and CDNA4 (MI350X, MI355X), which takes OCP e4m3
+        if device is not None and torch.device(device).type != "cuda":
+            return False
+        return self.arch(device) in ("gfx942", "gfx950")
 
     def inductor_overrides(self, num_tokens: int | None = None) -> dict[str, object]:
         # none until one is measured to help on AMD GPUs
