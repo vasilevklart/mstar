@@ -185,13 +185,13 @@ def compile_per_shape(
     """
     from torch.fx.experimental import _config as fx_config
 
-    compiled = torch.compile(fn, fullgraph=False, dynamic=True, backend=PerShapeInductor(mode, options))
+    traced = torch.compile(fn, fullgraph=False, dynamic=True, backend=PerShapeInductor(mode, options))
 
     def call(*args, **kwargs):
         with fx_config.patch(use_duck_shape=False), torch._dynamo.config.patch(
             specialize_float=True, allow_unspec_int_on_nn_module=False,
         ):
-            return compiled(*args, **kwargs)
+            return traced(*args, **kwargs)
 
     return call
 
