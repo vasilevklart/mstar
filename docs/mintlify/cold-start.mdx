@@ -55,12 +55,16 @@ Keep these directories on writable persistent storage. The conductor logs the re
 export TORCHINDUCTOR_CACHE_DIR=/cache/torchinductor
 export FLASHINFER_WORKSPACE_BASE=/cache
 export HF_HOME=/cache/huggingface
+# ROCm: MIOpen's convolution database and compiled kernels
+export MIOPEN_USER_DB_PATH=/cache/miopen MIOPEN_CUSTOM_CACHE_DIR=/cache/miopen
 mstar serve qwen3_5_0.8b
 ```
 
 Use a separate compile cache for each GPU model and software stack. After a driver or `ptxas` change, choose a fresh cache or change `TORCH_COMPILE_CACHE_KEY_TAG`. On a shared filesystem, copy a matching warm cache to node-local storage at job start. Changing `HF_HOME` alone moves the weights, not the compiled kernels.
 
-On ROCm, an empty MIOpen database makes the first convolution of each size search for its kernel, so models with convolutions (vocoders, VAEs) spend much of a first start there. A model that turns on `cudnn.benchmark` while it sizes its captures, as Kokoro does, gets MIOpen’s exhaustive search, which also tunes each kernel: on an MI325X with empty caches, Kokoro’s shipped config was still sizing its captures after 20 minutes. `MIOPEN_FIND_MODE=FAST` does not skip a search the model asks for. A start from a saved MIOpen database skips the search for what it holds, so keep one copy per GPU model and per torch, HIP and Triton version, as for the Inductor cache. MIOpen’s lock files are node-local: on a home shared between nodes, give each job node-local copies and write the saved copy back from one job at a time.
+On ROCm, MIOpen picks the kernel for each convolution size the first time it meets it, by timing the kernels that apply, and saves the pick in its database. Models with many convolution sizes (vocoders, VAEs) spend much of a first start there: on an MI300X with empty caches, Kokoro’s shipped config took 860 seconds to start, and 145 seconds on a restart that kept its caches. For Kokoro on MI300X and MI325X with PyTorch 2.12.1’s ROCm 7.2 wheel, M\* ships the picks such a start makes (in review) and adds them to the user database before the first start sizes its captures, only for the sizes the database lacks. Kokoro then starts in about 255 seconds from empty caches, most of the rest being Inductor’s compile, and runs as fast as after its own search. On another GPU or PyTorch build, the log says that no table applies and MIOpen searches as before. `MIOPEN_FIND_MODE=FAST` skips the search, but for a size the database lacks it runs a slower fallback kernel (Kokoro: 4.6 to 8 times slower).
+
+So keep MIOpen’s database across restarts and containers: mount `~/.config/miopen` (the database) and `~/.cache/miopen` (compiled kernels) on persistent storage, or point `MIOPEN_USER_DB_PATH` and `MIOPEN_CUSTOM_CACHE_DIR` at it as above. When `~/.config/miopen` is on a network filesystem (NFS, SMB, Lustre, Ceph and the like), MIOpen keeps its database in the temp directory instead, so set `MIOPEN_USER_DB_PATH` to keep it. Keep one copy per GPU model and per torch, HIP and Triton version, as for the Inductor cache. MIOpen’s lock files are node-local: on a home shared between nodes, give each job node-local copies and write the saved copy back from one job at a time.
 
 ## Diagnose a failed start {#startup-errors}
 

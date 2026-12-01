@@ -55,7 +55,7 @@ These ran on one MI300X (ROCm 7.2.0) in December 2026, on main plus the pull req
 | Model key | Ran with | What ran |
 | --- | --- | --- |
 | `qwen3_5_0.8b`, `qwen3_5_9b` | #686 (on #684) | Text and image input, one request at a time and 16 and 64 at once. Prefix caching is off: AITER’s gated DeltaNet kernels keep no state checkpoints. Steps do not split over SP ranks. |
-| `kokoro` | #690 (on #689), and main | Speech from text on a smaller config (`compile_decoder: false`, three frame buckets, batch 1). The shipped config’s cold start searches MIOpen’s convolutions exhaustively and had not finished after 20 minutes on an MI325X; see [Reuse compiled kernels](/cold-start#compile-cache). |
+| `kokoro` | #690 (on #689), and main | Speech from text on a smaller config (`compile_decoder: false`, three frame buckets, batch 1). On main the shipped config’s cold start tunes MIOpen’s convolutions exhaustively, which takes hours on an MI300X; with the two Kokoro changes in review it started in about 255 seconds from empty caches on an MI300X (860 seconds without the shipped MIOpen picks), and its clips transcribe word for word. See [Reuse compiled kernels](/cold-start#compile-cache). |
 | `whisper_large_v3_turbo` | #690 (on #689), and main | Transcription of WAV uploads (Kokoro’s clips, transcribed word for word). The first start took about 15 minutes. |
 | `flux2_klein` | #690 (on #689), and main | Images from text, 1024 x 1024. The first start, compiling with empty caches, took about 18 minutes. |
 
