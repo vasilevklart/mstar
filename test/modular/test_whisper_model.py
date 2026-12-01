@@ -312,6 +312,35 @@ def test_encoder_submodule_batches_and_declares_one_capture_per_batch_size():
     assert torch.allclose(out["a"]["encoder_states"][0], single["encoder_states"][0], atol=1e-5)
 
 
+def test_encoder_capture_traces_the_encoder_once_for_every_batch_size():
+    """The per-request outputs are built outside the compiled frame: inside it, the request list's length guards
+    the batch size, and every captured batch size would trace the whole encoder again."""
+    from torch._dynamo.utils import counters
+
+    from mstar.engine.accelerator_graph_runner import compile_captured
+
+    cfg = _tiny_config()
+    encoder = WhisperEncoderModel(cfg)
+    encoder.load_weights(list(_hf_encoder(cfg).state_dict().items()))
+    sub = WhisperEncoderSubmodule(encoder, cfg).eval()
+    torch._dynamo.reset()
+    counters.clear()
+    compiled = compile_captured(sub.forward_batched, "default")
+    try:
+        with torch.no_grad():
+            for bs in (2, 3, 4):
+                rids = [f"r{i}" for i in range(bs)]
+                features = torch.randn(bs, cfg.num_mel_bins, cfg.num_frames)
+                out = compiled(PREFILL_WALK, _engine_inputs(rids), audio_features=features)
+                want = sub.forward_batched(PREFILL_WALK, _engine_inputs(rids), audio_features=features)
+                assert set(out) == set(rids)
+                for rid in rids:
+                    torch.testing.assert_close(out[rid]["encoder_states"][0], want[rid]["encoder_states"][0])
+        assert counters["frames"]["ok"] == 1
+    finally:
+        torch._dynamo.reset()
+
+
 # --------------------------------------------------------------------------
 # decoder submodule: step declaration
 # --------------------------------------------------------------------------
