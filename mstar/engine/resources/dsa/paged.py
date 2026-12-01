@@ -307,6 +307,14 @@ class PagedDSAManager(Resource):
         """Whether this step's rows attend a pick rather than every key."""
         return self._plans[label].needs_selection
 
+    def last_rows(self, label: str = _MAIN) -> torch.Tensor:
+        """Each request's last row of the step, in the plan's order, on the device (int64)."""
+        plan = self._plans[label]
+        if not plan.spans:
+            # a decode planned from columns: a row per request
+            return torch.arange(plan.row_position.numel(), device=self._device)
+        return torch.tensor([s.q_start + s.q_len - 1 for s in plan.spans], device=self._device)
+
     # -- addressing -----------------------------------------------------------------------------------------------
 
     def _page(self, plan: _Plan, rows: torch.Tensor, position: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

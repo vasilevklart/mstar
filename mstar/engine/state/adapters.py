@@ -1170,7 +1170,17 @@ def _skip_captured_plans(attn: Any, dsa: Any) -> None:
             attn.dense_reach = dsa.config.topk
 
 
-class _SelectedRead(_LatentRead):
+class _PagedLastRows:
+    """Each request's last row from the DSA resource's plan when the MLA resource planned none for the step (it
+    skips a step whose every row takes the DSA path, ``dense_reach``)."""
+
+    def select_last_hidden(self, x: torch.Tensor, label: str = "main") -> torch.Tensor:
+        if getattr(self._attn, "dense_reach", None) is not None and self._attn.qo_indptr_buf(label) is None:
+            return x.index_select(0, self._dsa.last_rows(label))
+        return super().select_last_hidden(x, label=label)
+
+
+class _SelectedRead(_PagedLastRows, _LatentRead):
     """A latent read through a `Selected` mask, which runs the dense plan where the model passes no picks."""
 
     def __init__(self, array: Array, attn: Any, dsa: Any, scale: float):
@@ -1242,7 +1252,7 @@ class WindowLatentAttend(PagedLatentAttend):
 WINDOW_LATENT_ATTEND = WindowLatentAttend()
 
 
-class _WindowRead(_LatentRead):
+class _WindowRead(_PagedLastRows, _LatentRead):
     """A latent read through a `Window`, which runs the dense plan while no row reaches past the window."""
 
     def __init__(self, array: Array, attn: Any, dsa: Any, scale: float, size: int):
