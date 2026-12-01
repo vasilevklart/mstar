@@ -364,8 +364,10 @@ call is AITER 0.1.25's:
                      a["is_python_module"], a["is_standalone"], a["torch_exclude"], a["third_party"])
    EOF
 
-Each TP rank's startup log says whether the fused kernel is available. ``all-reduce fusion
-workspace: AITER CustomAllreduce, up to N tokens ...`` means it is, for the all-reduces it takes
+In a model that sets up this fused path for its TP group (Qwen3.5, for example), each TP rank's
+startup log says whether the fused kernel is available; a model that doesn't, such as a TP Whisper
+decoder, logs neither line. ``all-reduce fusion workspace: AITER CustomAllreduce, up to N tokens
+...`` means it is, for the all-reduces it takes
 (up to N tokens, of the checked hidden size and dtype); the rest run on RCCL. Otherwise the log
 says why, ending ``using RCCL + separate norm``: ``failed its startup check (..., residual rounds
 toward zero ...)`` is the rounding this rebuild fixes, while ``doesn't cover`` (a group, hidden

@@ -528,8 +528,9 @@ walks (e.g. BAGEL's ``vit_encoder`` / ``vae_encoder`` / ``LLM``, Orpheus's ``LLM
 
 **Fused all-reduce on AMD GPUs.** On ROCm, a TP group can run an all-reduce together with the
 residual add and RMSNorm in one AITER kernel, once that kernel passes a startup check on every
-rank, and otherwise uses RCCL and a separate norm. Each rank's startup log says whether the kernel
-is available; with the AITER wheels we tested it takes a rebuild of one module (see
+rank, and otherwise uses RCCL and a separate norm. In a model that sets up this fused path
+(Qwen3.5, for example), each rank's startup log says whether the kernel is available; with the
+AITER wheels we tested it takes a rebuild of one module (see
 :ref:`rocm-aiter-allreduce`).
 
 **Resource overrides.** A model declares the KV caches, attention backends, positions and
