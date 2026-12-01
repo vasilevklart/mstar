@@ -50,8 +50,10 @@ services:
       - HF_HUB_OFFLINE=1
     volumes:
       - ${MODELS_DIR:-~/.cache/huggingface}:/models:ro
-      # compiled kernels, so a recreated worker starts warm
+      # compiled kernels (Inductor's and Triton's, then FlashInfer's JIT
+      # builds), so a recreated worker starts warm
       - mstar-cache:/root/.cache/mstar
+      - flashinfer-cache:/root/.cache/flashinfer
     # The SHM tensor transport and the worker processes allocate from
     # /dev/shm; the 64 MB container default is far too small.
     shm_size: 32gb
@@ -62,3 +64,4 @@ services:
 
 volumes:
   mstar-cache:
+  flashinfer-cache:

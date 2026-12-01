@@ -63,6 +63,7 @@ LLM serving stacks assume inference is a single autoregressive loop. Composite m
 uv venv --python 3.12 --seed
 source .venv/bin/activate
 uv pip install --torch-backend=auto "mstar-ai[all]"   # install M* from PyPI
+flashinfer install-jit-cache-wheel --mode minimal     # prebuilt FlashInfer kernels: minutes off the first start
 mstar serve bagel          # one command — launch a server (default: http://localhost:8000)
 ```
 
