@@ -38,3 +38,21 @@ def test_more_values_than_the_destination_holds_are_refused():
     with pytest.raises(ValueError):
         PinnedStager(torch.int64).copy_(buf[:4], np.arange(1, 9, dtype=np.int64))
     assert buf.tolist() == [0] * 16
+
+
+@pytest.mark.parametrize("side_stream", [False, True])
+def test_a_segment_is_rewritten_only_after_its_queued_copies(side_stream):
+    """Copies queued behind a sleeping GPU, past the ring's segments: a segment
+    comes back only once the copies out of it ran, on a side stream and on the
+    default one, whose raw handle 0 the events have to map back to it."""
+    stager = PinnedStager(torch.int64, numel=4, depth=2)
+    seg = stager._seg_numel  # one copy a segment
+    dsts = [torch.full((seg,), -1, dtype=torch.int64, device="cuda") for _ in range(6)]
+    stream = torch.cuda.Stream() if side_stream else torch.cuda.default_stream()
+    stream.wait_stream(torch.cuda.default_stream())  # the fills first
+    with torch.cuda.stream(stream):
+        torch.cuda._sleep(50_000_000)
+        for i, dst in enumerate(dsts):
+            stager.copy_(dst, np.full(seg, i, dtype=np.int64))
+    torch.cuda.synchronize()
+    assert [int(d.unique().item()) for d in dsts] == list(range(6))
