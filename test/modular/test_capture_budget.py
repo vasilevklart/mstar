@@ -281,7 +281,7 @@ def test_every_slot_is_warmed_before_any_capture(measured):
 
 
 def test_a_spec_is_warmed_up_to_size_it_and_not_again_to_capture_it(measured, monkeypatch):
-    """Sizing runs every spec's forward. Capture ran each twice more
+    """Sizing runs every spec's forward once. Capture ran each twice more
     before its real capture, as it had to when nothing ran before it: 5 s of
     the 10 s sizing added to Bagel's 66 s boot."""
     runner = _StubMeasuredRunner(torch.device("cuda", 0), {_DECODE: CaptureCost(_GIB, 2 * _GIB, 0, 2)})
@@ -299,14 +299,19 @@ def test_a_spec_is_warmed_up_to_size_it_and_not_again_to_capture_it(measured, mo
     assert runner.forwards == [1, 1, 0, 0], "a spec sizing warmed up is captured without another forward"
 
 
-def test_a_bucket_is_measured_on_its_last_slot(measured):
+@pytest.mark.parametrize("num_slots", [2, 3])
+def test_a_bucket_is_measured_on_its_last_slot(measured, num_slots):
     """Sizing ran each slot's forward twice and read the peak off the second,
     as the first may compile, autotune or search cuDNN's algorithms: four
-    forwards a bucket on a runner with two slots. The second slot runs the same
+    forwards a bucket on a runner with two slots. Later slots run the same
     shapes after the first compiled them, so each runs once and the peak is
     read off the last."""
-    steps = {_DECODE: CaptureCost(_GIB, 2 * _GIB, 0, 2)}
+    steps = {_DECODE: CaptureCost(_GIB, 2 * _GIB, 0, num_slots)}
     runner = _StubMeasuredRunner(torch.device("cuda", 0), steps)
+    runner._num_slots = num_slots
+    runner.prepare_for_capture = lambda: [
+        CGSlotSpec(bucket=_DECODE, slot=slot, config=SimpleNamespace()) for slot in range(num_slots)
+    ]
     warmed = runner._warmed
 
     @contextmanager
@@ -319,20 +324,42 @@ def test_a_bucket_is_measured_on_its_last_slot(measured):
 
     costs = _sized(runner.size_captures())
 
-    assert runner.forwards == [1, 1], "each slot of a bucket runs its forward once"
+    assert runner.forwards == [1] * num_slots, "each slot of a bucket runs its forward once"
     assert costs == steps, "the peak is the last slot's, without what the first slot's compile took"
 
 
 def test_a_bucket_of_one_slot_runs_every_warm_up_forward_on_it(measured):
-    """With one slot, the clean forward is that slot's last."""
+    """With one slot, the clean forward is that slot's second, so it runs both."""
     runner = _StubMeasuredRunner(torch.device("cuda", 0), {_DECODE: CaptureCost(_GIB, 2 * _GIB, 0, 1)})
     runner._num_slots = 1
     runner.prepare_for_capture = lambda: [CGSlotSpec(bucket=_DECODE, slot=0, config=SimpleNamespace())]
 
-    costs = _sized(runner.size_captures())
+    runner.size_captures()
 
     assert runner.forwards == [AcceleratorGraphRunner.NUM_WARMUP]
-    assert costs == {_DECODE: CaptureCost(_GIB, 2 * _GIB, 0, 1)}
+
+
+def test_a_buckets_slots_are_sized_together_in_slot_order():
+    """Sizing reads a bucket's peak off its last slot, after its first slot's
+    forward compiled and tuned, and with no other bucket's throwaway capture
+    between them, which frees the cuBLAS workspace a forward then allocates
+    again. Two configs whose buckets are the same size keep theirs apart."""
+    configs = [SimpleNamespace(
+        capture_graph_walk=walk, additional_key_info=None, get_config_type=lambda: None,
+        get_total_tokens=lambda bs: [bs, 4 * bs],
+    ) for walk in ("decode", "mixed")]
+    runner = SimpleNamespace(
+        _capture_configs=configs, _resources={}, _num_slots=2, _batch_sizes=lambda config: [1, 4],
+    )
+
+    specs = sorted(
+        AcceleratorGraphRunner._get_slot_specs(runner), key=accelerator_graph_runner._capture_order, reverse=True,
+    )
+
+    buckets = [spec.bucket for spec in specs]
+    assert [spec.slot for spec in specs] == [0, 1] * (len(specs) // 2)
+    assert buckets[::2] == buckets[1::2], "a bucket's two slots come one after the other"
+    assert buckets[::2] == sorted(buckets[::2], key=lambda b: (b.bs, b.num_tokens), reverse=True)
 
 
 class _StubPiecewiseRunner:

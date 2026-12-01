@@ -510,10 +510,21 @@ def _sizing_forwards(num_warmup: int, num_slots: int) -> int:
     """The forwards sizing runs on each slot of a bucket, whose peak it reads off the last slot's last forward.
 
     A bucket's first forward may compile, autotune, or search cuDNN's algorithms, which its peak must leave out. Its
-    slots run the same shapes over buffers of their own, so with two or more, each runs it once and the last slot's
-    is the clean one. One slot runs all ``num_warmup``.
+    slots differ only in their padding rows and their resources' plans, which are built before a forward's peak is
+    read, and what a first forward compiles or tunes is kept by shape, not by slot. So with two or more slots, each
+    runs it once, and the last slot's forward, after the first slot's, is the clean one; ``num_warmup`` above one
+    counts only for a single slot, which runs them all. A bucket's slots are sized together, in slot order
+    (`_capture_order`).
     """
     return num_warmup if num_slots == 1 else min(num_warmup, 1)
+
+
+def _capture_order(spec: CGSlotSpec) -> tuple:
+    """The key, sorted in reverse, of the order a runner sizes and captures its specs in: every plain bucket before
+    any lean twin, each by batch size, then total tokens, largest first. A stable sort of `_get_slot_specs`, which
+    lists a bucket's slots together and in slot order, keeps them so, as sizing needs (`_sizing_forwards`): with
+    the slot in the key, two buckets of one size would interleave theirs."""
+    return not spec.bucket.lean, spec.bs, spec.num_tokens
 
 
 def _size_in_walk(
@@ -945,9 +956,8 @@ class AcceleratorGraphRunner:
         """
         if self._prepared_slot_specs is None:
             slot_specs = self._get_slot_specs()
-            # every plain bucket before any lean twin, each by batch size, then total
-            # tokens (largest first), so sizing and capture place the plain ones first
-            slot_specs.sort(key=lambda s: (not s.bucket.lean, s.bs, s.num_tokens), reverse=True)
+            # so sizing and capture place the plain buckets first
+            slot_specs.sort(key=_capture_order, reverse=True)
             blocked_configs = set()
             checked_configs = set()
             # config -> the lean resources its step drives: a twin leaving lean one it
@@ -1090,7 +1100,7 @@ class AcceleratorGraphRunner:
 
     def warmup_and_capture(self, planned: Collection[BucketKey] | None):
         """Capture the ``planned`` buckets, of every config and batch size.
-        With no plan, every bucket, each warmed up first as sizing would have."""
+        With no plan, every bucket, each slot warmed up first (``NUM_WARMUP`` forwards)."""
         # the plan has read free memory, and the graphs captured here reuse what the copies held
         for executable in self._executables.values():
             executable.release()
