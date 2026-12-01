@@ -28,9 +28,9 @@ from mstar.utils.h2d import PinnedStager, to_device_nonblocking
 
 try:
     from mstar.engine.resources.dsa import paged_triton
-    from mstar.engine.resources.dsa.sparse_mla import sparse_mla_paged
+    from mstar.engine.resources.dsa.sparse_mla import sparse_mla_paged, window_mla_tiles, window_tiles
 except ImportError:  # pragma: no cover -- no Triton: the torch gather serves every device
-    paged_triton = sparse_mla_paged = None
+    paged_triton = sparse_mla_paged = window_mla_tiles = window_tiles = None
 
 _MAIN = "main"
 # fp32 bytes one chunk of `attend` may gather, (rows, picks, rank + rope), and one chunk of a prefill's scores
@@ -121,6 +121,8 @@ class _Plan:
     row_position: torch.Tensor | None = None
     # the most complete runs a row of the step reaches, the width a read scores (static under a lease)
     max_runs: int = 0
+    # a prefill's tiles for the window reads (`window_tiles`), made by the step's first window read
+    window_tiles: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 class PagedDSAManager(Resource):
@@ -257,21 +259,28 @@ class PagedDSAManager(Resource):
 
     def _stage(self, plan: _Plan, key: CGSlotKey | None) -> None:
         """Every layer of the step reads the same tables, so they go to the device once, here."""
-        rows = sum(s.q_len for s in plan.spans)
+        spans = plan.spans
+        q_lens = np.fromiter((s.q_len for s in spans), np.int64, len(spans))
+        rows = int(q_lens.sum())
         if plan.per_row:
             width = self.width
             pages = []
-            for s in plan.spans:
+            for s in spans:
                 table = s.pages or [SINK_PAGE]
                 pages.extend(table[:width] + [table[-1]] * (width - min(width, len(table))))
-            offsets = [r * width for r in range(rows)]
+            pages = np.asarray(pages, dtype=np.int64)
+            offsets = np.arange(rows, dtype=np.int64) * width
         else:
-            pages = [page for s in plan.spans for page in s.pages]
-            table_at = list(itertools.accumulate((len(s.pages) for s in plan.spans[:-1]), initial=0))
-            offsets = [at for s, at in zip(plan.spans, table_at, strict=True) for _ in range(s.q_len)]
-        starts = [s.page_start for s in plan.spans for _ in range(s.q_len)]
-        positions = [p for s in plan.spans for p in range(s.ctx_start, s.ctx_start + s.q_len)]
-        self._put(plan, np.asarray(pages + offsets + starts + positions, dtype=np.int64), len(pages), rows, key)
+            # a prefill's rows, per span in numpy: a request's table offset and first slot for each of its rows, and
+            # the rows' consecutive positions
+            n_pages = np.fromiter((len(s.pages) for s in spans), np.int64, len(spans))
+            pages = np.fromiter(itertools.chain.from_iterable(s.pages for s in spans), np.int64, int(n_pages.sum()))
+            offsets = np.repeat(np.cumsum(n_pages) - n_pages, q_lens)
+        starts = np.repeat(np.fromiter((s.page_start for s in spans), np.int64, len(spans)), q_lens)
+        first_row = np.cumsum(q_lens) - q_lens
+        positions = (np.repeat(np.fromiter((s.ctx_start for s in spans), np.int64, len(spans)) - first_row, q_lens)
+                     + np.arange(rows, dtype=np.int64))
+        self._put(plan, np.concatenate([pages, offsets, starts, positions]), len(pages), rows, key)
 
     def _put(self, plan: _Plan, host: np.ndarray, n: int, rows: int, key: CGSlotKey | None) -> None:
         """``host``, the ``n`` pages then each of ``rows``' table offset, first slot and position, on the device: a
@@ -391,6 +400,15 @@ class PagedDSAManager(Resource):
         itself, in chunks of rows whose fp32 partial outputs stay under the budget."""
         flat = latent_layer.reshape(-1, latent_layer.shape[-1])
         num_rows, heads, rank = q_nope.shape
+        if window and not plan.per_row:
+            # a prefill: tiles of each request's consecutive rows read the keys their windows reach once
+            if plan.window_tiles is None:
+                plan.window_tiles = window_tiles([s.q_start for s in plan.spans], [s.q_len for s in plan.spans],
+                                                 flat.device)
+            return window_mla_tiles(
+                q_nope.to(flat.dtype), q_pe.to(flat.dtype), flat, plan.pages, plan.row_page_offset, plan.row_start,
+                plan.row_position, self.page_size, sm_scale, window, plan.window_tiles, sinks=sinks,
+            ).to(q_nope.dtype)
         out = q_nope.new_empty(num_rows, heads, rank, dtype=flat.dtype)
         # the kernel splits a row's picks only while the rows are too few to fill the GPU, so a chunk of many rows
         # keeps one fp32 partial output per row and head
