@@ -20,6 +20,9 @@ import torch
 import triton
 import triton.language as tl
 
+# the most runs a row's selection holds in one block's registers
+_ONE_BLOCK = 8192
+
 
 @triton.jit
 def _slot(pages_ptr, table, first, p, live, PAGE: tl.constexpr):
@@ -102,21 +105,31 @@ def _top_runs_kernel(
     COUNT: tl.constexpr, COUNTP: tl.constexpr, G: tl.constexpr, BLOCK: tl.constexpr, ONE: tl.constexpr,
 ):
     """Row t's B best live runs (score above -inf), ties to the earlier run, as the stable descending sort picks
-    them: the B-th best key by a binary search over the key bits, then every run above it and the earliest of those
-    equal to it, written in run order as positions; -1 up to the row's own run, which fills the last G entries."""
+    them: the B-th best key (a byte-wise radix select on a row that fits one block, a bit-wise binary search over
+    passes on a longer one), then every run above it and the earliest of those equal to it, written in run order as
+    positions; -1 up to the row's own run, which fills the last G entries."""
     t = tl.program_id(0).to(tl.int64)
     row = scores_ptr + t * s_s_t
     best = tl.zeros([], tl.int64)
     if ONE:
-        # the row in one block, kept in registers across the search
+        # the row in one block, kept in registers; the target-th best key a byte at a time from the top: each pass
+        # counts the live keys that share the bytes found so far by their next byte (the rest in bins past 255), and
+        # keeps the byte where the count from the top reaches what is still needed
         j = tl.arange(0, BLOCK)
         s = tl.load(row + j, mask=j < R, other=float("-inf"))
         live = s > float("-inf")
         key = _order_key(s)
         target = tl.minimum(tl.sum(live.to(tl.int32), 0), B)
-        for bit in tl.static_range(31, -1, -1):
-            cand = best | (1 << bit)
-            best = tl.where(tl.sum(((key >= cand) & live).to(tl.int32), 0) >= target, cand, best)
+        need = target
+        b = tl.arange(0, 512)
+        for shift in tl.static_range(24, -8, -8):
+            same = live & ((key >> (shift + 8)) == (best >> (shift + 8)))
+            hist = tl.histogram(tl.where(same, (key >> shift) & 255, 256).to(tl.int32), 512)
+            hist = tl.where(b < 256, hist, 0)
+            from_top = tl.sum(hist, 0) - tl.cumsum(hist, 0) + hist
+            d = tl.max(tl.where((from_top >= need) & (b < 256), b, -1), 0)
+            need -= tl.sum(tl.where(b > d, hist, 0), 0)
+            best = best | (d.to(tl.int64) << shift)
         above = tl.sum(((key > best) & live).to(tl.int32), 0)
     else:
         live_n = tl.zeros([], tl.int32)
@@ -205,8 +218,8 @@ def select_runs(q: torch.Tensor, weights: torch.Tensor, pooled: torch.Tensor, pa
         q, weights, pooled, pages, row_table, row_first, row_position, scores,
         H, runs, q.stride(0), q.stride(1), weights.stride(0), scores.stride(0),
         HP=max(16, triton.next_power_of_2(H)), D=D, G=group, PAGE=page_size, BLOCK_R=block, num_warps=4)
-    # a row of up to 8192 runs sits in one block's registers through the search; a longer one is read per pass
-    block = min(8192, triton.next_power_of_2(runs))
+    # a row of up to _ONE_BLOCK runs sits in one block's registers through the search; a longer one is read per pass
+    block = min(_ONE_BLOCK, triton.next_power_of_2(runs))
     _top_runs_kernel[(T,)](scores, row_position, out, runs, count // group - 1, scores.stride(0), out.stride(0),
                            COUNT=count, COUNTP=triton.next_power_of_2(count), G=group, BLOCK=block,
                            ONE=runs <= block, num_warps=8 if block >= 2048 else 4)

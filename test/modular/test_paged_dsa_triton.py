@@ -61,7 +61,13 @@ def test_the_key_kernels_store_what_the_torch_path_stores():
 
 
 @pytest.mark.parametrize("tied", [False, True])
-def test_the_selection_kernel_picks_what_the_sort_picks(tied):
+@pytest.mark.parametrize("one_block", [True, False])
+def test_the_selection_kernel_picks_what_the_sort_picks(tied, one_block, monkeypatch):
+    from mstar.engine.resources.dsa import paged_triton
+
+    if not one_block:
+        # rows longer than a block: the search reads the scores per pass
+        monkeypatch.setattr(paged_triton, "_ONE_BLOCK", 64)
     triton_dsa, torch_dsa = _managers()
     if tied:
         # every pooled key one of three, so most runs tie, and the earlier runs must win the ties
