@@ -2240,7 +2240,15 @@ class KVManager(AttentionResource):
             ready: list[CacheStream] = []
             rows = step.segments
             repeats = ctx.repeats
-            if not ctx.capture and not ahead and repeats == 1 and len(self._groups) == 1:
+            # A pre-fork target takes its source's length when `plan` copies it, before this
+            # step writes it, so a segment on the target reserves past that length, off the
+            # fast path, which reads the stream's own.
+            forked = self._pending_fork_state(step, ctx) if step.pre_forks else {}
+            inherited = {
+                (s.request_id, s.label): forked[s.request_id, s.label][0]
+                for s in rows if s.span and (s.request_id, s.label) in forked
+            } if forked else {}
+            if not ctx.capture and not ahead and repeats == 1 and len(self._groups) == 1 and not inherited:
                 ready, slow = self._arena.admit_rows(streams, rows, ctx.real_rows(), sink or None, page_size)
                 rows = [rows[i] for i in slow]
             for segment in rows:
@@ -2265,7 +2273,9 @@ class KVManager(AttentionResource):
                 span = segment.span * repeats
                 if ahead and reserve_ahead.holds_for(rid):
                     span += ahead.get(rid, 0)
-                seq_len = span + stream.stored_len
+                # a pool with a window refuses forks above, so only group 0 inherits a length
+                held = inherited.get((rid, label), stream.stored_len) if inherited else stream.stored_len
+                seq_len = span + held
                 # the common decode row: its pages already cover the token it
                 # appends, so there is nothing to acquire and nothing to record
                 if (
@@ -2275,10 +2285,11 @@ class KVManager(AttentionResource):
                 ):
                     continue
                 for g in range(len(self._groups)):
-                    alloc_res = self._alloc(rid, label, span + stream.group(g).stored_len, group=g, undoable=undoable)
+                    stored = held if g == 0 else stream.group(g).stored_len
+                    alloc_res = self._alloc(rid, label, span + stored, group=g, undoable=undoable)
                     if not alloc_res.success:
                         return AdmitOutcome(
-                            ok=False, reason=self._sized_refusal(step, ctx, alloc_res.error),
+                            ok=False, reason=self._sized_refusal(step, ctx, alloc_res.error, inherited),
                         )
                     if alloc_res.new_pages:
                         self._admit_reserved_pages.append(Reservation(
@@ -2302,6 +2313,7 @@ class KVManager(AttentionResource):
 
     def _sized_refusal(
         self, step: KVStep, ctx: StepContext, error: AdmitFailedReason,
+        inherited: dict[tuple[str, str], int] | None = None,
     ) -> AdmitFailedReason:
         """``error`` with the step's ``rows_fit`` and ``rows_fit_alone`` filled
         in, or a terminal refusal naming a request of the step that needs more
@@ -2316,6 +2328,8 @@ class KVManager(AttentionResource):
         and a span-0 one needs nothing beyond what it holds, as in `admit`. The
         pool is every page but the sink, cached prefixes included, since those
         can be evicted. ``rows_sized`` is how many real rows were counted.
+        ``inherited``: the length a written pre-fork target takes from its
+        source, which `admit` reserves past.
         """
         if not isinstance(error, AllocationFailed):
             return error
@@ -2344,6 +2358,8 @@ class KVManager(AttentionResource):
                 part = None if stream is None else stream.group(g)
                 pages = () if part is None else part.page_indices
                 stored = 0 if part is None else part.stored_len
+                if g == 0 and inherited:
+                    stored = inherited.get((rid, segment.label), stored)
                 # as `admit` reserves it: a chunked row's whole walk
                 more = -(-(stored + segment.span + walk_ahead) // group.page_size) - len(pages)
                 key = (rid, segment.label, g)

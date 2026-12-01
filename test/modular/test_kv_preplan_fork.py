@@ -20,7 +20,7 @@ sys.path.insert(0, ".")
 import pytest
 import torch
 
-from mstar.engine.resources import Segment, StepContext
+from mstar.engine.resources import AdmitRuntimeError, Segment, StepContext
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
@@ -88,10 +88,9 @@ def _forking_step(rid: str, *, address_target: bool) -> KVStep:
     )
 
 
-def _prepared(address_target: bool) -> tuple[KVManager, KVStep]:
-    """A manager holding `RESIDENT` committed tokens on ``main``, with the
-    forking step admitted (so its target is reserved) but not yet planned."""
-    mgr = _make_manager()
+def _grown(device: str = "cuda") -> KVManager:
+    """A manager holding `RESIDENT` committed tokens on ``main``."""
+    mgr = _make_manager(device)
     mgr.ingest_request("r0")
     grow = KVStep(segments=(Segment("r0", "main", RESIDENT),))
     assert mgr.admit(grow, _ctx("r0")).ok
@@ -100,7 +99,13 @@ def _prepared(address_target: bool) -> tuple[KVManager, KVStep]:
     # distinct per page, so the fork's copy can be checked exactly
     for i, page in enumerate(mgr._streams["r0"]["main"].page_indices):
         mgr.kv_cache.tensor[:, page] = float(i + 1)
+    return mgr
 
+
+def _prepared(address_target: bool) -> tuple[KVManager, KVStep]:
+    """`_grown`, with the forking step admitted (so its target is reserved)
+    but not yet planned."""
+    mgr = _grown()
     step = _forking_step("r0", address_target=address_target)
     assert mgr.admit(step, _ctx("r0")).ok
     return mgr, step
@@ -173,6 +178,37 @@ def test_staged_addressing_accounts_for_the_pending_fork():
     # and promotion keeps it that way
     promoted = staged.plan(staged_step, _ctx("r0"))
     assert promoted["cfg"].views == want["cfg"].views
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_a_fork_target_the_step_writes_reserves_past_the_copied_tokens(staged: bool):
+    """The copy fills the target to `RESIDENT` tokens, a page boundary, and the
+    step appends one more there: it gets a page past the copied ones, and
+    attention reads all `RESIDENT` + 1 tokens."""
+    mgr = _grown("cpu")
+    step = _forking_step("r0", address_target=True)
+    if staged:
+        assert mgr.admit(step, _ctx("r0", is_preplan=True)).ok
+        mgr.plan(step, _ctx("r0", is_preplan=True))
+    assert mgr.admit(step, _ctx("r0")).ok
+    plan = mgr.plan(step, _ctx("r0"))["cfg"].cpu_indptrs
+
+    pages = list(mgr._streams["r0"]["cfg"].page_indices)
+    assert len(pages) == RESIDENT // PAGE_SIZE + 1
+    assert plan.paged_kv_indices.tolist() == pages
+    assert plan.paged_kv_last_page_len.tolist() == [1]
+    assert plan.kv_lens.tolist() == [RESIDENT + 1]
+
+
+def test_a_written_fork_target_no_pool_could_hold_is_refused_for_good():
+    """A refusal counts the target's pages as admit reserves them, past the
+    copied tokens: the 2 copied pages and the 14 the step writes are more than
+    the 15 the pool holds, so no eviction can make the step fit."""
+    mgr = _grown("cpu")
+    step = KVStep(segments=(Segment("r0", "cfg", 14 * PAGE_SIZE),), pre_forks=(("main", "cfg"),))
+    outcome = mgr.admit(step, _ctx("r0"))
+    assert not outcome.ok
+    assert isinstance(outcome.reason, AdmitRuntimeError), outcome.reason
 
 
 def test_an_abandoned_stage_drops_a_label_its_admit_made():

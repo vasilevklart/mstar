@@ -254,7 +254,7 @@ def test_an_undone_admit_gives_its_pages_back_in_the_order_it_took_them():
         assert kv.admit(prefill, _ctx(rid)).ok
         kv.commit(prefill, _ctx(rid))
     free = kv._arena.free_pages()
-    step = KVStep(segments=tuple(Segment(rid, "fork", 2 * PAGE) for rid in (1, 2)), pre_forks=(("main", "fork"),))
+    step = KVStep(segments=tuple(Segment(rid, "fork", PAGE) for rid in (1, 2)), pre_forks=(("main", "fork"),))
     assert kv.admit(step, _ctx(1, 2)).ok
 
     kv.rollback_admit(step, _ctx(1, 2))
