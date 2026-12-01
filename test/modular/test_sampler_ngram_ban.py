@@ -181,9 +181,12 @@ def test_the_prompt_joins_in_order_and_a_rebuild_adds_nothing():
     res.ingest_request("a", SamplingReqConfig(no_repeat_ngram_size=3))
     res.ingest_request("plain", SamplingReqConfig())
     assert res._ngram_rids == {"a"} and "plain" not in res._ngram._rid_to_slot
-    # a prefix-cache hit kept the prompt's first 3 tokens out of the step's inputs
-    inputs = SimpleNamespace(input_ids=torch.tensor([1, 2, 3, 4, 5]))
-    res.apply_cached_prefix("a", "LLM", "prefill", inputs, CachedPrefix("main", 3, 3))
+    # prefix-cache hits: a first walk served whole, and the first token of the next one
+    res.apply_cached_prefix(
+        "a", "LLM", "prefill_text", SimpleNamespace(input_ids=torch.tensor([1, 2])), CachedPrefix("main", 2, 2),
+    )
+    inputs = SimpleNamespace(input_ids=torch.tensor([3, 4, 5]))
+    res.apply_cached_prefix("a", "LLM", "prefill", inputs, CachedPrefix("main", 1, 3))
     step = SamplerStep(prefill_tracked_tokens={"a": torch.tensor([4, 5]), "plain": torch.tensor([7])})
     res.plan(step, StepContext(request_ids=("a", "plain"), graph_walk="prefill", slot=0, capture=False))
     assert res._ngram_this_step
