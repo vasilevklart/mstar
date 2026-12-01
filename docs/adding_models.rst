@@ -1331,7 +1331,8 @@ The spec types are:
        builds its schedule on the host, so ``GDNManager.can_capture_step`` refuses a prefill
        capture bucket larger than ``max_captured_prefill_tokens`` (512 by default), which
        runs eagerly while the config's other buckets capture; smaller ones capture it on a
-       chunk schedule the bucket bounds (K = V = 128 on gfx942/gfx950), or else a
+       chunk schedule the bucket bounds (bf16 activations, K = V = 128 on gfx942/gfx950
+       with FlyDSL installed, and no more rows than the pool has slots), or else a
        sequential kernel whose cost grows with the longest row. A config whose every bucket
        is refused is dropped as KDA's is: nothing of it is captured or warmed up, and it no
        longer caps its walk's batch.

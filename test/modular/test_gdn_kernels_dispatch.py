@@ -90,23 +90,23 @@ def aiter_installed(monkeypatch):
 
 
 def pool_spec(
-    geometry=QWEN35, state_dtype=torch.float32, disable_sink=False,
+    geometry=QWEN35, state_dtype=torch.float32, disable_sink=False, max_slots=8,
 ) -> RecurrentStateSpec:
     return RecurrentStateSpec(
         POOL, {"llm"},
         RecurrentStateConfig(
             num_layers=2, blocks=geometry.to_blocks(state_dtype=state_dtype),
-            max_slots=8, disable_sink_slot=disable_sink,
+            max_slots=max_slots, disable_sink_slot=disable_sink,
         ),
     )
 
 
-def build(device=CPU, pool=None, **config):
+def build(device=CPU, pool=None, compute_dtype=torch.bfloat16, **config):
     pool = pool or pool_spec()
     config.setdefault("variant", LinearAttnVariant.GDN)
     return LinearAttnManager.build(
         LinearAttnSpec(BACKEND, {"llm"}, LinearAttnConfig(recurrent_state=POOL, **config)),
-        EngineResourceInfo(device=device, dependencies={POOL: pool}),
+        EngineResourceInfo(device=device, dependencies={POOL: pool}, compute_dtype=compute_dtype),
     )
 
 
@@ -312,9 +312,9 @@ def test_aiter_refuses_prefill_buckets_past_its_bound(on_platform, aiter_install
     # asked about a step alone, with no bucket, it refuses nothing
     assert manager.can_capture_step(LinearAttnStep())
     # a refused bucket warms up on the eager kernel it runs on when serving, a captured one on the bucket's
-    big, small = packed(1, 2 * bound), packed(16, bound)
+    big, small = packed(1, 2 * bound), packed(8, bound)
     with caplog.at_level("INFO", logger="mstar.engine.resources.linear_attn.gdn"):
-        manager.build_accelerator_graph_buffers([big, small], max_bs=16, max_seq_len=2 * bound)
+        manager.build_accelerator_graph_buffers([big, small], max_bs=8, max_seq_len=2 * bound)
     # the runner names the refused buckets; the reason, with the setting that moves the bound, is logged here once
     reasons = [r.getMessage() for r in caplog.records if r.name == "mstar.engine.resources.linear_attn.gdn"]
     assert len(reasons) == 1 and "runs 1 capture buckets eagerly" in reasons[0], reasons
@@ -322,6 +322,35 @@ def test_aiter_refuses_prefill_buckets_past_its_bound(on_platform, aiter_install
     assert type(manager._get_wrapper("main", False, lease=SlotLease(0, big.bucket))._kernel) is AiterChunkedPrefill
     small_kernel = manager._get_wrapper("main", False, lease=SlotLease(0, small.bucket))._kernel
     assert type(small_kernel) is AiterCapturedChunkedPrefill
+
+
+def test_a_captured_bucket_of_more_rows_than_the_pools_state_takes_the_sequential_kernel(
+    on_platform, aiter_installed,
+):
+    """AITER 0.1.25's hidden-state stage requires initial_state.size(0) >= rows,
+    padding rows included, though they all address the sink. The pool's layer
+    state here is 8 rows (max_slots 8, no prefix slots)."""
+    on_platform(_Mi300x())
+    manager = build(device=torch.device("cuda"))
+    assert manager._kernels.chunked_capture and manager._kernels.pool_rows == 8
+    fits, past = packed(8, 256), packed(16, 256)
+    manager.build_accelerator_graph_buffers([fits, past], max_bs=16, max_seq_len=256)
+    kernel = lambda spec: type(manager._get_wrapper("main", False, lease=SlotLease(0, spec.bucket))._kernel)  # noqa: E731
+    assert kernel(fits) is AiterCapturedChunkedPrefill
+    assert kernel(past) is AiterSequentialPrefill
+
+
+@pytest.mark.parametrize("compute_dtype", [torch.float16, None], ids=["fp16", "unknown"])
+def test_fp16_or_unknown_activations_capture_the_sequential_kernel(
+    on_platform, aiter_installed, compute_dtype,
+):
+    """The chunked stages are checked against a bucket's schedule for bf16 only;
+    fp16 (and nodes that disagree) keep the sequential kernel, which takes both."""
+    on_platform(_Mi300x())
+    manager = build(device=torch.device("cuda"), compute_dtype=compute_dtype)
+    assert not manager._kernels.chunked_capture
+    captured = manager._get_wrapper("main", False, lease=lease("prefill_text", 1, 64))
+    assert type(captured._kernel) is AiterSequentialPrefill
 
 
 def test_a_captured_bucket_takes_the_sequential_kernel_where_the_chunked_stages_dont_serve(
@@ -406,7 +435,9 @@ def test_a_split_walk_runs_both_halves_on_aiters_kernels(on_platform, aiter_inst
     resource's kernels, eagerly and under capture. The caller normalises q and
     k for both halves, so neither does it again."""
     on_platform(_Mi300x())
-    manager = build(device=torch.device("cuda"), splits=(MIXED,))
+    # the captured split's prefill half plans up to 9 rows (8 prompt rows and
+    # the decode run's), which the pool's state must hold for the chunked kernel
+    manager = build(device=torch.device("cuda"), pool=pool_spec(max_slots=16), splits=(MIXED,))
     eager = manager._get_wrapper("main", False, split=MIXED)
     assert type(eager) is GDNMixedWrapper
     assert type(eager._prefill._kernel) is AiterChunkedPrefill
@@ -421,6 +452,10 @@ def test_a_split_walk_runs_both_halves_on_aiters_kernels(on_platform, aiter_inst
     # the resource's own decode still normalises in the kernel
     assert manager._kernels.qk_l2norm
     assert manager._get_wrapper("main", is_decode=True).qk_l2norm_in_kernel
+    # on an 8-slot pool those 9 rows take the sequential kernel
+    small = build(device=torch.device("cuda"), splits=(MIXED,))
+    captured = small._get_wrapper("main", False, lease=lease("mixed", 8, 64), split=MIXED)
+    assert type(captured._prefill._kernel) is AiterSequentialPrefill
 
 
 def test_a_split_walk_on_flashinfer_skips_only_the_decode_halfs_norm(on_platform):
