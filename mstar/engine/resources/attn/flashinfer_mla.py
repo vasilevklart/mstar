@@ -28,6 +28,7 @@ from mstar.engine.resources.kv.config import KVConfig, KVLayout
 from mstar.engine.resources.kv.plan import KVPlanOutputs
 from mstar.engine.resources.step import SlotLease, StepContext
 from mstar.utils.h2d import PinnedStager
+from mstar.utils.profiler import phase_end, phase_start
 
 logger = logging.getLogger(__name__)
 
@@ -71,8 +72,11 @@ def _kv_lens(kv_indptr: torch.Tensor, last_page_len: torch.Tensor, page_size: in
 _FA_MAX_WORK_ITEMS = 16384
 
 _GRAPH_BUFFERS = ("_qo_indptr_buf", "_kv_indptr_buf", "_kv_indices_buf", "_kv_len_arr_buf")
-# A/B only (bench branch, never for landing): FlashInfer's full plan every step
-_AB_NO_DIRECT = __import__("os").environ.get("MSTAR_AB_MLA_NO_DIRECT") == "1"
+# A/B only (bench branch, never for landing): "1" plans through FlashInfer every step, "alt"
+# alternates the two paths, one plan each
+_AB_MODE = __import__("os").environ.get("MSTAR_AB_MLA_NO_DIRECT", "0")
+_AB_NO_DIRECT = _AB_MODE == "1"
+_AB_FLIP = False
 
 
 def _direct_mla_backend(wrapper, num_heads: int, buffers: tuple[torch.Tensor, ...]) -> object | None:
@@ -193,12 +197,26 @@ class FlashInferMLAWrapper:
         **kwargs,
     ):
         """Inputs may be CPU tensors (the KV plan builds them on the host)."""
+        # A/B only: time each plan by the path it took; "alt" flips a captured wrapper's
+        # later plans between the direct call and FlashInfer's plan, in one process
+        global _AB_FLIP
+        if _AB_MODE == "alt" and self._planner_key is not None:
+            _AB_FLIP = not _AB_FLIP
+        t0 = phase_start()
+        direct = self._plan_ab(qo_indptr, paged_kv_indptr, paged_kv_indices, paged_kv_last_page_len,
+                               causal, dtype, kv_dtype)
+        if self.use_cuda_graph and self._planner_key is not None:
+            phase_end("mla.plan.direct" if direct else "mla.plan.flashinfer", t0)
+
+    def _plan_ab(self, qo_indptr, paged_kv_indptr, paged_kv_indices, paged_kv_last_page_len,
+                 causal, dtype, kv_dtype) -> bool:
         kv_len_arr = _kv_lens(paged_kv_indptr, paged_kv_last_page_len, self.page_size)
         key = (bool(causal), dtype, kv_dtype or dtype)
-        if self._planner_key == key and not _AB_NO_DIRECT and self._plan_direct(
+        no_direct = _AB_NO_DIRECT or (_AB_MODE == "alt" and _AB_FLIP)
+        if self._planner_key == key and not no_direct and self._plan_direct(
             qo_indptr, paged_kv_indptr, paged_kv_indices, kv_len_arr, key[0],
         ):
-            return
+            return True
         if not self.use_cuda_graph or self.fallback:
             # eager: keep the qo_indptr on device for select_last_hidden
             self._qo_indptr_buf = qo_indptr.to(self.device, dtype=torch.int32, non_blocking=True)
