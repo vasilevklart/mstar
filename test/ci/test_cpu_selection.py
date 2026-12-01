@@ -3,6 +3,7 @@
 import fnmatch
 import re
 import runpy
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -298,6 +299,27 @@ class CpuSelectionTests(unittest.TestCase):
         self.assertTrue(any(value(x).endswith("${{ matrix.args || env.CPU_CORE }}") for x in step
                             if not x.strip().startswith("#")),
                         "the shards would run without the shared CPU_CORE arguments")
+        # a per-test limit on every leg, or a hung test holds it until the job's timeout, unnamed; pytest reads
+        # an option's last occurrence, which a leg's own arguments can give, as the shell hands them over
+        script, commands = [x.strip() for x in step[[value(x) for x in step].index("run: |") + 1:]], [""]
+        for line in script:
+            commands[-1] += line.removesuffix("\\")
+            if not line.endswith("\\"):
+                commands.append("")
+        command = next(c for c in commands if c.startswith("python -m pytest"))
+        self.assertIn("${{ matrix.args || env.CPU_CORE }}", command)
+        for leg in legs:
+            args = shlex.split(
+                command.replace("${{ matrix.args || env.CPU_CORE }}", leg.get("args") or cpu_core), comments=True,
+            )
+            options = {}
+            for i, token in enumerate(args):
+                name, eq, given = token.partition("=")
+                if name in ("--timeout", "--timeout-method"):
+                    options[name] = given if eq else (args[i + 1] if i + 1 < len(args) else "")
+            self.assertIn(("-p", "pytest_timeout"), list(zip(args, args[1:], strict=False)), leg["name"])
+            self.assertGreater(float(options.get("--timeout") or 0), 0, f"{leg['name']} has no per-test limit")
+            self.assertEqual(options.get("--timeout-method"), "thread", leg["name"])
         modules = [path for path in repo_test_modules() if IS_COLLECTED(path, EXPANDED_PATHS)]
         config = unittest.mock.Mock(rootpath=REPO_ROOT)
         for shards in sorted({total, 3}):

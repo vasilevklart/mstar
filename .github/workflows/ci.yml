@@ -59,10 +59,11 @@ jobs:
             id: cpu-tests-2
             shard: 2/2
           # Its three simulations take up to 3.5 minutes each on these runners,
-          # longer than either shard's slowest file, so they run beside them.
+          # longer than either shard's slowest file, so they run beside them,
+          # with a per-test limit that has room over that.
           - name: CPU Core (TP lockstep sim)
             id: cpu-tests-tp-sim
-            args: -n 3 test/modular/test_tp_async_lockstep_sim.py
+            args: -n 3 test/modular/test_tp_async_lockstep_sim.py --timeout=600
     # A new push to a PR cancels its older run. On main each merge commit gets
     # its own group and is never cancelled, so every merge reports a result.
     concurrency:
@@ -119,7 +120,7 @@ jobs:
           uv pip install diffusers==0.39.0
           # pytest is pinned with the rest of the test stack, so a release can't
           # change fixture behaviour under every PR at once.
-          uv pip install pytest==9.2.0 pytest-xdist==3.8.0
+          uv pip install pytest==9.2.0 pytest-xdist==3.8.0 pytest-timeout==2.4.0
           # The AudioSeal watermark streaming tests build its generator with
           # random weights (no download).
           uv pip install "audioseal>=0.2,<0.3"
@@ -148,8 +149,12 @@ jobs:
           # decode tests stall.
           OMP_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
+        # The per-test limit names a hung test, which the job's timeout would
+        # cancel unnamed along with the rest of its shard. A watchdog thread,
+        # not SIGALRM: the eval CLI the tests drive installs its own handler.
         run: |
           python -m pytest -q -ra --strict-markers --durations=20 -p xdist \
+            -p pytest_timeout --timeout=300 --timeout-method=thread \
             --junitxml=${{ matrix.id }}.xml ${{ matrix.args || env.CPU_CORE }}
       - name: Upload CPU test report
         if: always()
