@@ -161,9 +161,10 @@ def _mla_step(rng, rows, q_len, pad=0):
     sink = POOL - 1
     t = torch.from_numpy
     spans = np.r_[np.full(real, q_len), np.zeros(pad, dtype=np.int64)]
+    row_pages = np.r_[pages, np.ones(pad, dtype=np.int64)]
     batch = dict(
         qo_indptr=t(np.concatenate(([0], np.cumsum(spans))).astype(np.int32)),
-        paged_kv_indptr=t(np.concatenate(([0], np.cumsum(np.r_[pages, np.ones(pad, dtype=np.int64)]))).astype(np.int32)),
+        paged_kv_indptr=t(np.concatenate(([0], np.cumsum(row_pages))).astype(np.int32)),
         paged_kv_indices=t(np.r_[rng.permutation(sink)[: int(pages.sum())], np.full(pad, sink)].astype(np.int32)),
         paged_kv_last_page_len=t(np.r_[lens - (pages - 1) * PAGE, np.full(pad, PAGE)].astype(np.int32)),
     )
@@ -185,6 +186,7 @@ def _count_direct(wrapper):
 @pytest.mark.parametrize("heads,rope,q_len,pad,backend", [
     (8, 64, 1, 0, "auto"), (16, 0, 1, 0, "auto"), (64, 64, 1, 0, "auto"),
     (8, 64, 4, 0, "auto"), (16, 0, 3, 0, "auto"),  # MTP verify blocks
+    (64, 64, 2, 0, "auto"), (16, 0, 8, 2, "auto"),  # over 64 query-head rows a row: 2-SM clusters
     (16, 0, 1, 3, "auto"), (8, 64, 4, 2, "auto"),  # a bucket's padding rows
     (8, 64, 1, 0, "fa2"), (16, 0, 4, 2, "fa2"),
 ])
@@ -279,7 +281,7 @@ def test_direct_plan_leaves_what_it_cannot_repeat_to_flashinfer():
     i32 = torch.int32
     kvp, indices, lens = (torch.tensor(v, dtype=i32) for v in ([0, 1, 2], [3, 4], [5, 5]))
     for qo, kv_indptr, idx, kv_lens in (
-        (torch.tensor([0, 70000, 140000], dtype=i32), kvp, indices, lens),  # 140k queries x 8 heads
+        (torch.tensor([0, 2**20, 2**21], dtype=i32), kvp, indices, lens),  # 2M queries x 8 heads
         (torch.tensor([0, 1, 2, 3], dtype=i32), torch.tensor([0, 1, 2, 3], dtype=i32), torch.arange(3, dtype=i32),
          torch.full((3,), 5, dtype=i32)),  # 3 rows
         (torch.tensor([0, 1, 2]), kvp, indices, lens),  # int64

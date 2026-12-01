@@ -81,10 +81,10 @@ def _direct_mla_backend(wrapper, num_heads: int, buffers: tuple[torch.Tensor, ..
     Most of FlashInfer's MLA ``plan`` is Python that gives the same answer every step of a
     captured wrapper: argument dataclasses, checks of what the wrapper fixes (backend, dims,
     dtypes, buffer shapes), and device snapshots to roll back to. Of its per-step checks, the
-    direct call keeps the work-list bound and its int32 range; trusts the KV plan's CSR arrays,
-    which it builds well-formed; and drops the causal tile boundary, which cannot fire when
-    ``num_heads`` divides the 64-row query tile (so 128 heads, or 12, always plan through
-    FlashInfer)."""
+    direct call keeps the work-list bound, its int32 range and that ``kv_indptr`` names no more
+    pages than given; trusts the rest of the CSR checks, since the KV plan builds its arrays
+    well-formed; and drops the causal tile boundary, which cannot fire when ``num_heads``
+    divides the 64-row query tile (so 128 heads, or 12, always plan through FlashInfer)."""
     if not _direct_plan_supported():
         return None
     backend = getattr(wrapper, "_planned_backend", None)
@@ -252,7 +252,8 @@ class FlashInferMLAWrapper:
         # MLAPlan splits no shorter than the mean KV per SM cluster: tiles plus one item per
         # cluster bound the list (``_fa_plan_work_count``). The product keeps its int32 split
         # arithmetic in range.
-        packed = int(qo_indptr.numpy()[-1]) * self.num_qo_heads
+        qo = qo_indptr.numpy()
+        packed = int(qo[-1] - qo[0]) * self.num_qo_heads
         cluster = 2 if packed // rows > 64 else 1
         tiles = -(-packed // (64 * cluster)) + rows
         if (
