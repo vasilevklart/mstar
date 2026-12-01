@@ -628,9 +628,13 @@ gpt-oss (``gpt_oss_20b``, ``gpt_oss_120b``)
   parallelism of the MXFP4 experts aren't implemented. The serving config's
   ``model_kwargs.experts_backend`` (``flashinfer_sm90`` or ``bf16``) overrides the choice.
   On FlashInfer's, the load times its MoE tactics for the experts' shape at FlashInfer's token
-  buckets up to the node's 2048-token step budget: about 1 minute of the 20b's start and 3 of
-  the 120b's. A deployment that raises ``max_batch_tokens`` or turns chunking off runs its
-  larger steps on the 2048 tactic.
+  buckets up to the node's 2048-token step budget: about 1 minute of the 20b's first start and
+  3 of the 120b's. It keeps them beside the compile caches
+  (``$TORCHINDUCTOR_CACHE_DIR/flashinfer_moe_tactics/``, one file per GPU model, FlashInfer
+  version and bucket range), and a later start loads them instead: on an H200 a warm restart
+  takes 61 s instead of 121 s for the 20b and 102 s instead of 277 s for the 120b. A deployment
+  that raises ``max_batch_tokens`` or turns chunking off runs its larger steps on the 2048
+  tactic.
   ``configs/gpt_oss_120b.yaml`` needs a 141 GB GPU (H200). With the shipped config on an
   emulated 80 GB GPU it ran out of memory sizing its graph captures, at 1024 and at 512 KV
   pages alike, so the 120b doesn't serve on 80 GB GPUs yet.
