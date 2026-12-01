@@ -13,7 +13,7 @@ class RequestKwargsTests(unittest.TestCase):
         base = model.get_request_resource_configs([], [], {})[SAMPLER]
         sent = {
             "temperature": 0.0, "top_p": 0.5, "top_k": 7, "min_p": 0.2, "repetition_penalty": 1.3, "ignore_eos": True,
-            "penalize_prompt": False,
+            "penalize_prompt": False, "no_repeat_ngram_size": 3, "no_repeat_ngram_window_size": 16,
         }
         for key, value in sent.items():
             self.assertIn(key, declared)

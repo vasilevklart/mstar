@@ -123,6 +123,7 @@ def test_request_kwargs_are_the_keys_it_reads():
     assert _model().request_kwargs() == {
         "max_output_tokens", "temperature", "top_p", "top_k", "min_p",
         "repetition_penalty", "penalize_prompt", "ignore_eos",
+        "no_repeat_ngram_size", "no_repeat_ngram_window_size",
     }
 
 
@@ -166,7 +167,8 @@ def test_a_hub_id_reads_the_cached_file_and_never_fetches(tmp_path):
 
 def test_every_knob_reaches_the_sampler():
     sent = {"temperature": 0.3, "top_p": 0.5, "top_k": 7, "min_p": 0.1,
-            "repetition_penalty": 1.2, "penalize_prompt": False, "ignore_eos": True}
+            "repetition_penalty": 1.2, "penalize_prompt": False, "ignore_eos": True,
+            "no_repeat_ngram_size": 3, "no_repeat_ngram_window_size": 16}
     assert set(sent) == set(SAMPLING_KEYS)
     cfg = _model().get_request_resource_configs([], [], sent)[SAMPLER_RESOURCE]
     assert {k: getattr(cfg, k) for k in sent} == sent
