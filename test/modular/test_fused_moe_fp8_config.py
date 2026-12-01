@@ -222,9 +222,11 @@ def test_fused_experts_fp8_decode_tiles_per_launch(fp8_fakes):
     assert tuple(up["C"].shape) == (tokens * top_k, 2 * inter) and up["C"].dtype == torch.bfloat16
     assert up["B_scale"] is w1_s and tuple(up["A_scale"].shape) == (tokens, hidden // 128)
     assert (up["top_k"], up["mul_routed_weight"], up["block_shape"]) == (top_k, False, BLOCK)
+    # AMD GPUs cap the pipeline (kernels.max_fp8_stages)
+    cap = kernels.max_fp8_stages()
     assert up["config"] == {
         "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 8,
-        "num_warps": 4, "num_stages": 5,
+        "num_warps": 4, "num_stages": min(5, cap),
     }
     # Down: N=hidden, K=inter, top_k=1 (slot-indexed rows), routed weight folded in.
     assert tuple(down["A"].shape) == (tokens * top_k, inter) and down["A"].dtype == FP8_DTYPE
@@ -252,7 +254,7 @@ def test_fused_experts_fp8_above_decode_threshold_uses_block_fp8_tiles(fp8_fakes
     # M=17 > E=8 keeps the large-batch BLOCK_SIZE_M; the rest is vLLM's block-fp8 default.
     expected = {
         "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 32,
-        "num_warps": 4, "num_stages": 3,
+        "num_warps": 4, "num_stages": min(3, kernels.max_fp8_stages()),
     }
     assert up["config"] == expected and down["config"] == expected
     assert up["config"] is not down["config"]
