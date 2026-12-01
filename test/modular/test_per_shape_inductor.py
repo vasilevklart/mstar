@@ -171,6 +171,34 @@ def test_a_shape_a_later_trace_took_compiles_on_one_eager_call(stack):
     torch.testing.assert_close(out, _transposed(columns[:, :32], weight))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="captures a CUDA graph")
+def test_a_refused_capture_captures_after_one_eager_call(stack):
+    """The same inside CUDA graph captures: the refusal leaves `capture_into_graph` as itself, the pool usable, and
+    the capture after one eager call replays the shape."""
+    from mstar.engine.accelerator_graph_runner import capture_into_graph
+    from mstar.utils.device import DeviceCapability
+
+    device = torch.device("cuda", 0)
+    pool = DeviceCapability.of("cuda").graph_backend.graph_pool_handle()
+    compiled = compile_captured(_transposed, "default")
+    columns, weight = torch.randn(16, 32, device=device), torch.randn(4, 16, device=device)
+    with torch.no_grad():
+        for width in (32, 8, 16):
+            compiled(columns[:, :width], weight)
+
+        def widest():
+            return compiled(columns[:, :32], weight)
+
+        with pytest.raises(platform_compile.CompileRefused):
+            capture_into_graph(widest, pool, device, None)
+        widest()
+        graph, out = capture_into_graph(widest, pool, device, None)
+        columns.copy_(torch.randn_like(columns))
+        graph.replay()
+        torch.cuda.synchronize()
+    torch.testing.assert_close(out, _transposed(columns[:, :32], weight))
+
+
 def _gates(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.sigmoid(a).sum(-1) + b.sum(-1)
 

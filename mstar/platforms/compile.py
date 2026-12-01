@@ -180,8 +180,9 @@ def compile_per_shape(
     an eager region inherits all of this, so it pins its own (`compiled`).
 
     A frame traced again for a later shape (a guard on a size the first trace specialized) can take an earlier
-    shape from the trace that compiled it; a capture of that shape is then refused (`CompileRefused`), and the
-    capture runner warms it up once more and captures it again.
+    shape from the trace that compiled it; a capture of that shape is then refused (`CompileRefused`). The
+    whole-forward capture runner warms it up once more and captures it again; the piecewise runner, none of whose
+    regions compiles today, and the thrown-away captures that size lent buckets leave it to run eagerly.
     """
     from torch.fx.experimental import _config as fx_config
 
