@@ -27,6 +27,25 @@ from mstar.model.kokoro.components.masking import mask_channels
 ENVELOPE_FLOOR = 1e-11  # torch.istft's NOLA threshold
 
 
+@torch.library.custom_op("mstar::kokoro_stft", mutates_args=())
+def stft_op(x: torch.Tensor, window: torch.Tensor, hop_length: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Magnitude and phase ``[B, bins, frames]`` of ``torch.stft`` over padded rows ``[B, L]``
+    (``n_fft`` = the window's length, not centered), as an opaque op: the FFT's meta can't
+    size an output whose batch dim is unbacked."""
+    n_fft = window.shape[0]
+    spectrum = torch.stft(
+        x, n_fft, hop_length=hop_length, win_length=n_fft, window=window, center=False, return_complex=True
+    )
+    return spectrum.abs().contiguous(), spectrum.angle().contiguous()
+
+
+@stft_op.register_fake
+def _(x, window, hop_length):
+    n_fft = window.shape[0]
+    shape = (x.shape[0], n_fft // 2 + 1, (x.shape[1] - n_fft) // hop_length + 1)
+    return x.new_empty(shape), x.new_empty(shape)
+
+
 class RealSTFT(nn.Module):
     """Hann-windowed, centered STFT with ``win_length == n_fft`` and its inverse."""
 
@@ -78,18 +97,10 @@ class RealSTFT(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``[B, L]`` waveform -> (magnitude, phase) ``[B, bins, frames]`` and the
         per-row frame counts. Frames past a row's end are zero."""
-        spectrum = torch.stft(
-            self._reflect_pad(x, lengths),
-            self.n_fft,
-            hop_length=self.hop_length,
-            win_length=self.n_fft,
-            window=self.window,
-            center=False,
-            return_complex=True,
-        )
+        magnitude, phase = stft_op(self._reflect_pad(x, lengths), self.window, self.hop_length)
         frame_lengths = self.frame_lengths(lengths)
-        mask = length_mask(frame_lengths, spectrum.shape[-1])
-        return mask_channels(spectrum.abs(), mask), mask_channels(spectrum.angle(), mask), frame_lengths
+        mask = length_mask(frame_lengths, magnitude.shape[-1])
+        return mask_channels(magnitude, mask), mask_channels(phase, mask), frame_lengths
 
     def inverse(self, magnitude: torch.Tensor, phase: torch.Tensor, frame_lengths: torch.Tensor) -> torch.Tensor:
         """(magnitude, phase) ``[B, bins, frames]`` -> ``[B, (frames - 1) * hop]``

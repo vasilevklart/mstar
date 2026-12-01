@@ -80,7 +80,7 @@ class AdainResBlk1d(nn.Module):
             lengths = lengths * 2
             mask = length_mask(lengths, 2 * x.shape[-1])
             h = mask_channels(self.pool(h), mask)
-            shortcut = F.interpolate(shortcut, scale_factor=2, mode="nearest")
+            shortcut = F.interpolate(shortcut, size=2 * shortcut.shape[-1], mode="nearest")
         h = mask_channels(self.conv1(h), mask)
         h = F.leaky_relu(self.norm2(h, style, mask), LEAKY_SLOPE)
         h = mask_channels(self.conv2(h), mask)

@@ -131,7 +131,7 @@ class SineSource(nn.Module):
         # the reference's single-row call uses, including the clamped tail.
         frame_index = torch.arange(num_frames, device=f0.device)[None, None, :]
         edge_index = torch.minimum(frame_index, (frame_lengths - 1)[:, None, None]).expand_as(phase)
-        phase = F.interpolate(phase.gather(2, edge_index) * self.upsample, scale_factor=self.upsample, mode="linear")
+        phase = F.interpolate(phase.gather(2, edge_index) * self.upsample, size=num_samples, mode="linear")
         # ``[B, L, H]`` as a transposed view: the reference's noise is drawn
         # with ``randn_like`` on a tensor of exactly these strides, and the
         # normal kernel's output order depends on them.

@@ -835,9 +835,10 @@ def _recording_submodule():
     config.max_batch_frames = 64
     submodule = KokoroSynthSubmodule(tiny_model(), config)
     model, text_calls, frame_calls = submodule.model, [], []
-    encode, synth = model.encode_text, model.synthesize_frames
+    encode, decode = model.encode_text, model.decode_frames
     model.encode_text = lambda ids, *a: text_calls.append(ids.shape[0]) or encode(ids, *a)
-    model.synthesize_frames = lambda d, *a: frame_calls.append((d.shape[0], a[3])) or synth(d, *a)
+    # (rows, frames) of every decode_frames call
+    model.decode_frames = lambda en, *a: frame_calls.append(tuple(en.shape[:2])) or decode(en, *a)
     return submodule, text_calls, frame_calls
 
 
@@ -876,6 +877,68 @@ def test_oversized_batch_calls_stay_bounded():
     assert sum(bs for bs, _ in frame_calls) == 7
     assert any(frames > 64 for _, frames in frame_calls)
     assert all(bs * frames <= submodule.config.max_batch_frames or bs == 1 for bs, frames in frame_calls)
+
+
+def test_compiled_frame_half_is_one_trace_for_every_batch_size():
+    """The frame half compiled as the engine compiles a region (dynamic=True) is one graph, no
+    breaks, and the frame regions' captures at every batch size, one row included, and a lone row
+    on the eager path all run that trace: the submodule passes the batch dim unbacked (a backed
+    one specializes sizes 0 and 1, so a batch of one would trace again)."""
+    from torch._dynamo.utils import counters
+
+    from mstar.engine.accelerator_graph_config import PiecewiseCallInputs, PiecewiseCaptureShape
+    from mstar.model.kokoro.submodules import frame_region
+
+    config = tiny_config()
+    config.frame_buckets = [48, 64]
+    config.capture_batch_sizes = [1, 2, 4]
+    config.max_batch_frames = 256
+    submodule = KokoroSynthSubmodule(tiny_model(), config)
+    traces = []
+
+    def backend(gm, example_inputs):
+        traces.append(gm)
+        return gm.forward
+
+    def capture(name, bs):
+        cfg = regions[name]
+        shape = PiecewiseCaptureShape(bs=bs, seq_lens=[cfg.seq_len] * bs, total_tokens=bs * cfg.seq_len)
+        cfg.capture_fn(PiecewiseCallInputs(static_inputs=cfg.make_static_inputs(shape), engine_inputs=None))
+
+    torch._dynamo.reset()
+    model = submodule.model
+    model.decode_frames = torch.compile(model.decode_frames, backend=backend, dynamic=True)
+    try:
+        regions = submodule.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32)
+        with torch.no_grad():
+            for name in (frame_region(48), frame_region(64)):
+                for bs in sorted(regions[name].capture_batch_sizes, reverse=True):
+                    capture(name, bs)
+            padded, lengths, style = _random_batch(5, (6,))
+            pcm = submodule._synthesize(padded, lengths, style, torch.tensor([1.0]), _keys(1), {})
+        assert len(pcm) == 1
+        assert len(traces) == 1 and not counters["graph_break"]
+    finally:
+        torch._dynamo.reset()
+
+
+def test_kokoro_ops_fakes_match_their_outputs():
+    from mstar.model.kokoro.components.lstm import lstm_op
+    from mstar.model.kokoro.components.stft import stft_op
+
+    torch.manual_seed(0)
+    lstm = torch.nn.LSTM(6, 5, batch_first=True)
+    x = torch.randn(3, 7, 6)
+    torch.library.opcheck(lstm_op, (x, *lstm._flat_weights), test_utils=("test_schema", "test_faketensor"))
+    assert torch.equal(lstm_op(x, *lstm._flat_weights), lstm(x)[0])
+    stft = RealSTFT(20, 5)
+    signal = torch.randn(2, 97)
+    torch.library.opcheck(stft_op, (signal, stft.window, 5), test_utils=("test_schema", "test_faketensor"))
+    spectrum = torch.stft(
+        signal, 20, hop_length=5, win_length=20, window=stft.window, center=False, return_complex=True
+    )
+    magnitude, phase = stft_op(signal, stft.window, 5)
+    assert torch.equal(magnitude, spectrum.abs()) and torch.equal(phase, spectrum.angle())
 
 
 # --------------------------------------------------------------------------

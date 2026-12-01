@@ -17,6 +17,23 @@ from mstar.model.components.masking import length_mask
 from mstar.model.kokoro.components.masking import mask_features, reverse_padded
 
 
+@torch.library.custom_op("mstar::kokoro_lstm", mutates_args=())
+def lstm_op(
+    x: torch.Tensor, w_ih: torch.Tensor, w_hh: torch.Tensor, b_ih: torch.Tensor, b_hh: torch.Tensor
+) -> torch.Tensor:
+    """A batch-first single-layer LSTM from a zero state, ``[B, T, in] -> [B, T, hidden]``, as an opaque op: a
+    compiled caller traces through it (Dynamo breaks the graph at ``nn.LSTM``)."""
+    zeros = x.new_zeros(1, x.shape[0], w_hh.shape[1])
+    out, _, _ = torch._VF.lstm(x, (zeros, zeros), [w_ih, w_hh, b_ih, b_hh], True, 1, 0.0, False, False, True)
+    # cuDNN's output is time-major underneath; the fake below is contiguous
+    return out.contiguous()
+
+
+@lstm_op.register_fake
+def _(x, w_ih, w_hh, b_ih, b_hh):
+    return x.new_empty(x.shape[0], x.shape[1], w_hh.shape[1])
+
+
 class MaskedBiLSTM(nn.Module):
     """Single-layer bidirectional LSTM, ``[B, T, in] -> [B, T, 2 * hidden]``.
 
@@ -31,6 +48,7 @@ class MaskedBiLSTM(nn.Module):
         self.fwd = nn.LSTM(input_size, hidden_size, batch_first=True)
         self.bwd = nn.LSTM(input_size, hidden_size, batch_first=True)
         self.fused: nn.LSTM | None = None
+        self._weights: tuple[torch.Tensor, ...] = ()
 
     @torch.no_grad()
     def fuse(self) -> None:
@@ -65,12 +83,21 @@ class MaskedBiLSTM(nn.Module):
                         dst[r : r + h, cols : cols + block.shape[1]] = block
         fused.flatten_parameters()
         self.fused = fused.eval().requires_grad_(False)
+        self._weights = tuple(fused._flat_weights)
         del self.fwd, self.bwd
 
+    def _apply(self, fn, recurse=True):
+        out = super()._apply(fn, recurse)
+        if self.fused is not None:
+            # nn.LSTM re-flattens its weights on a move
+            self._weights = tuple(self.fused._flat_weights)
+        return out
+
     def forward(self, x: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-        if self.fused is None:
+        # the weights, not the nn.LSTM, which a compiled caller can't touch
+        if not self._weights:
             raise ValueError("MaskedBiLSTM.fuse() must run once its weights are loaded")
-        out, _ = self.fused(torch.cat([x, reverse_padded(x, lengths)], dim=-1))
+        out = lstm_op(torch.cat([x, reverse_padded(x, lengths)], dim=-1), *self._weights)
         forward_out, backward_out = out.split(self.hidden_size, dim=-1)
         out = torch.cat([forward_out, reverse_padded(backward_out, lengths)], dim=-1)
         return mask_features(out, length_mask(lengths, x.shape[1]))

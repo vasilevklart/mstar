@@ -280,9 +280,8 @@ class KokoroSynthSubmodule(NodeSubmodule):
                 )["audio"]
             else:
                 num_frames = max(sizes[r] for r in rows)
-                audio, _ = self.model.synthesize_frames(
-                    d[index], t_en[index], pred_dur[index], style[index], num_frames, noise_key[index]
-                )
+                en, asr, group_lengths = self.model.align(d[index], t_en[index], pred_dur[index], num_frames)
+                audio = self._decode_frames(en, asr, group_lengths, style[index], noise_key[index])
             audio = (audio.clamp(-1, 1) * PCM16_SCALE).to(torch.int16)
             for i, row in enumerate(rows):
                 pcm[row] = audio[i, : sizes[row] * self.config.samples_per_frame]
@@ -379,10 +378,16 @@ class KokoroSynthSubmodule(NodeSubmodule):
 
     def _frames_capture(self, inp: PiecewiseCallInputs) -> dict[str, torch.Tensor]:
         si = inp.static_inputs
-        audio = self.model.decode_frames(
-            si["en"], si["asr"], si["frame_lengths"].clamp(min=1), si["style"], si["noise_key"]
-        )
+        audio = self._decode_frames(si["en"], si["asr"], si["frame_lengths"].clamp(min=1), si["style"], si["noise_key"])
         return {"audio": audio}
+
+    def _decode_frames(self, *inputs: torch.Tensor) -> torch.Tensor:
+        """``model.decode_frames`` with every input's batch dim unbacked: compiled
+        (``compile_regions``), one trace then serves every batch size, one row included,
+        where a backed size specializes 0 and 1 and a batch of one traces again."""
+        for x in inputs:
+            torch._dynamo.decorators.mark_unbacked(x, 0)
+        return self.model.decode_frames(*inputs)
 
     def _text_static_inputs(self, shape: PiecewiseCaptureShape, bucket: int, device) -> dict[str, torch.Tensor]:
         return {

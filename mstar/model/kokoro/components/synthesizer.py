@@ -103,6 +103,12 @@ class KokoroTTS(nn.Module):
         ``noise_keys`` (int64 ``[B, 2]``) seeds each row's source noise; None
         draws it from the global RNG, as the reference does.
         """
+        # One batch of at least one row: what a compile with the batch dim unbacked
+        # needs to know (the submodule's ``_decode_frames``); a no-op eagerly.
+        rows = en.shape[0]
+        torch._check(rows >= 1)
+        for x in (asr, frame_lengths, style) if noise_keys is None else (asr, frame_lengths, style, noise_keys):
+            torch._check(x.shape[0] == rows)
         decoder_style, predictor_style = self._split_style(style)
         f0, energy = self.predictor.f0n(en, predictor_style, frame_lengths)
         return self.decoder(asr, f0, energy, decoder_style, frame_lengths, noise_keys)
