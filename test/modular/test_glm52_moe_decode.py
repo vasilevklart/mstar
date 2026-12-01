@@ -113,7 +113,8 @@ def _block(*, hidden=6144, inter=256, experts=256, top_k=8, bias_std=0.02, seed=
         for p in block.shared_expert.parameters():
             p.normal_(0.0, 0.02, generator=gen)
     block.process_weights_after_loading("cuda")
-    assert block._use_fused and block._decode_kernel
+    # the decode chain on NVIDIA only; an AMD GPU runs the grouped kernels at every size
+    assert block._use_fused and block._decode_kernel == current_platform.is_cuda()
     return block
 
 

@@ -202,8 +202,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
     # ── capture configs ──
 
     def _moe_resolved_fused(self) -> bool:
-        """True iff the loaded MoE blocks resolved to the fused fp8 kernel, on the native align
-        op (its torch fallback can't be captured)."""
+        """True iff the loaded MoE blocks resolved to the fused fp8 kernel."""
         from mstar.model.glm52.components.moe import Glm52SparseMoeBlock
 
         lm = getattr(self, "language_model", None)
@@ -211,7 +210,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
             return False
         for module in lm.modules():
             if isinstance(module, Glm52SparseMoeBlock):
-                return bool(getattr(module, "_use_fused", False)) and getattr(module, "_align_native", True)
+                return bool(getattr(module, "_use_fused", False))
         return False
 
     def _moe_capture_blocked(self, tp_world_size: int) -> bool:

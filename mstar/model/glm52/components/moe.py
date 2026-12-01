@@ -87,8 +87,6 @@ class Glm52SparseMoeBlock(nn.Module):
         # Resolved on the real device by process_weights_after_loading;
         # blocks used without the load hook (CPU tests) stay on reference.
         self._use_fused = False
-        # whether the MoE align op built natively: its torch fallback can't be captured
-        self._align_native = True
         # the decode chain (w8a16, fp32 routing weights) and the router kernel (ids can differ
         # at exact ties, weights by an ulp) change numerics, so only kernels: auto takes them;
         # the prefill kernels keep the runner's bits, so every fused block does
@@ -373,7 +371,6 @@ class Glm52SparseMoeBlock(nn.Module):
         self._use_fused = (self.fp8_experts and self.kernels == "auto"
                            and fused_fp8_available(dev, self.block_size))
         if self._use_fused:
-            from mstar.utils.fused_moe import align
             from mstar.utils.fused_moe import decode as moe_decode
 
             # the decode chain and the router kernel run on NVIDIA only; elsewhere every
@@ -381,10 +378,6 @@ class Glm52SparseMoeBlock(nn.Module):
             chain = moe_decode.runs_on(dev)
             self._decode_kernel = self._decode_kernel and chain
             self._router_kernel = self._router_kernel and chain
-            self._align_native = align.native_op_available()
-            if not self._align_native:
-                logger.warning("Glm52SparseMoeBlock: the MoE align op did not build, so its torch "
-                               "fallback runs and the fused experts run eager, uncaptured")
         self.gate.finalize_weights(topk_kernel=self._use_fused and self._router_kernel)
         if not self.fp8_experts:
             return

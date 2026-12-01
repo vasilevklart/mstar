@@ -140,9 +140,8 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
     # -- CUDA-graph configs ----------------------------------------------
 
     def _moe_resolved_fused(self) -> bool:
-        """Whether the loaded MoE blocks resolved to the fused fp8 kernel, on the native align
-        op. The reference loop hosts ``.nonzero()`` and cannot be captured, nor can the align
-        op's torch fallback."""
+        """Whether the loaded MoE blocks resolved to the fused fp8 kernel. The reference
+        loop hosts ``.nonzero()`` and cannot be captured."""
         from mstar.model.glm5_next.components.moe import Glm5NextSparseMoeBlock
 
         lm = getattr(self, "language_model", None)
@@ -150,7 +149,7 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
             return False
         for module in lm.modules():
             if isinstance(module, Glm5NextSparseMoeBlock):
-                return bool(getattr(module, "_use_fused", False)) and getattr(module, "_align_native", True)
+                return bool(getattr(module, "_use_fused", False))
         return False
 
     def _moe_capture_blocked(self, tp_world_size: int) -> bool:
