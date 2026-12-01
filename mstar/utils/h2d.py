@@ -109,9 +109,7 @@ class PinnedStager:
 
     def _leave_segment(self) -> None:
         streams = self._streams[self._seg]
-        self._events[self._seg] = [
-            (torch.cuda.ExternalStream(s) if isinstance(s, int) else s).record_event() for s in streams
-        ]
+        self._events[self._seg] = [_record_event(s) for s in streams]
         streams.clear()
 
     def _claim(self, total: int) -> int:
@@ -190,6 +188,8 @@ class PinnedStager:
                     raise RuntimeError(f"cudaMemcpyAsync failed with error {err}")
             else:
                 dst.view(-1)[:total].copy_(self._arena[at:at + total], non_blocking=True)
+            if direct:
+                stream = (stream, dst.get_device())
             streams = self._streams[self._seg]
             if stream not in streams:
                 streams.append(stream)
@@ -237,10 +237,23 @@ class PinnedStager:
                 else:
                     dst.view(-1).copy_(self._arena[at:at + n], non_blocking=True)
                 at += n
+            if direct:
+                stream = (stream, device.index)
             streams = self._streams[self._seg]
             if stream not in streams:
                 streams.append(stream)
             self.copies += len(dsts)
+
+
+def _record_event(stream) -> torch.Event:
+    """An event after the copies a segment issued on ``stream``: a torch stream, or the direct
+    path's (raw handle, device). ``ExternalStream(0)`` is not the legacy default stream the
+    handle 0 names (torch hands back another stream, whose event completes at once), so 0 maps
+    to that device's default stream."""
+    if isinstance(stream, tuple):
+        raw, device = stream
+        stream = torch.cuda.default_stream(device) if raw == 0 else torch.cuda.ExternalStream(raw, device=device)
+    return stream.record_event()
 
 
 _H2D = 1  # cudaMemcpyHostToDevice
