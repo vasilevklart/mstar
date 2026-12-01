@@ -38,7 +38,7 @@ def _managers():
         dsa.keys.copy_(keys)
         dsa.pooled.copy_(pooled)
         dsa.plan(DSAStep(), SimpleNamespace(plan_results={"kv": {"main": SimpleNamespace(views=views)}},
-                                            slot_lease=None))
+                                            slot_lease=None, is_preplan=False))
     triton_dsa, torch_dsa = made
     torch_dsa._kernels = lambda x: False
     torch_dsa._triton = lambda *args: False

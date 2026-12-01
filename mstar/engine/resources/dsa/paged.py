@@ -161,6 +161,8 @@ class PagedDSAManager(Resource):
         else:
             self.keys = self.pooled = None
         self._plans: dict[str, _Plan] = {}
+        # a pre-plan's plans, until its step plans (or the engine drops them)
+        self._preplans: dict[str, _Plan] | None = None
         self._static: dict[CGSlotKey, torch.Tensor] = {}
         self._stager = PinnedStager(torch.long, numel=4096)
 
@@ -169,20 +171,40 @@ class PagedDSAManager(Resource):
 
     # -- plan -----------------------------------------------------------------------------------------------------
 
+    @property
+    def supports_preplan(self) -> bool:
+        """A pre-plan stages the next captured step's tables into its own lease's buffers, which the replay in
+        flight doesn't read, and keeps its plans apart until that step plans."""
+        return True
+
+    def clear_preplan(self) -> None:
+        self._preplans = None
+
     def plan(self, step: DSAStep, ctx: StepContext) -> dict[str, _Plan]:
         """Each label's rows, as the latent pool's plan placed them, staged on the device."""
         del step
+        if self._preplans is not None and not ctx.is_preplan:
+            # staged a step early, against this step's pool plan
+            self._plans, self._preplans = self._preplans, None
+            return self._plans
         plan_outputs: KVPlanOutputs = ctx.plan_results.get(self.config.kv_cache)
         assert plan_outputs is not None, f"PagedDSA expected a plan result from {self.config.kv_cache}"
         lease = ctx.slot_lease
         captured = lease is not None and lease.bucket is not None
-        self._plans = {}
+        if ctx.is_preplan and (not captured or self._preplans is not None):
+            raise RuntimeError(f"PagedDSA over {self.config.kv_cache!r}: a pre-plan "
+                               + ("of an uncaptured step" if not captured else "while another is pending"))
+        plans: dict[str, _Plan] = {}
+        if ctx.is_preplan:
+            self._preplans = plans
+        else:
+            self._plans = plans
         for label, kv_out in plan_outputs.items():
             key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label) if captured else None
             # a decode from a plan built from columns skips the views; any other step reads them
             cols = getattr(kv_out, "columns", None)
             if cols is not None and len(cols.kv_lens) and np.all(np.diff(cols.qo_indptr) == 1):
-                self._plans[label] = self._plan_decode(cols, captured, key)
+                plans[label] = self._plan_decode(cols, captured, key)
                 continue
             spans, q_start = [], 0
             for view in kv_out.views:
@@ -206,8 +228,8 @@ class PagedDSAManager(Resource):
                                    "per request")
             plan.max_runs = (self.max_len if captured else reach) // self.config.group if self.config.num_layers else 0
             self._stage(plan, key)
-            self._plans[label] = plan
-        return self._plans
+            plans[label] = plan
+        return plans
 
     def _plan_decode(self, cols, captured: bool, key: CGSlotKey | None) -> _Plan:
         """A decode's plan straight from the pool plan's host columns (`PlanColumns`), with no views or lists: row
