@@ -13,9 +13,9 @@ import triton.language as tl
 
 from mstar.utils.fused_moe.align import moe_align_block_size
 from mstar.utils.fused_moe.kernels import (
-    MAX_FP8_STAGES,
     _grid_rows,
     invoke_fused_moe_kernel_fp8_w8a8,
+    max_fp8_stages,
     moe_sum_reduce_triton,
 )
 from mstar.utils.quant_fp8 import FP8_DTYPE
@@ -69,7 +69,7 @@ def _down(a, a_scale, w2, s2, topk_weights, ids, sorted_ids, expert_ids, padded,
         a, a_scale, w2, s2, topk_weights, sorted_ids, expert_ids, padded, out, ids.numel(),
         w2.stride(0), w2.stride(1), s2.stride(0), s2.stride(1),
         N=n, BM=rows, BN=64, BK=block_size[1], GN=block_size[0], SPLIT=4,
-        STAGES=min(3, MAX_FP8_STAGES), num_warps=4,
+        STAGES=min(3, max_fp8_stages()), num_warps=4,
     )
 
 
@@ -166,9 +166,10 @@ def tiles(num_tokens: int, num_experts: int, block_k: int) -> tuple[dict, dict]:
     64 above), wider N tiles and deeper pipelines than its defaults, and a K tile of one quant
     group, as the kernel requires."""
     rows = 16 if num_tokens <= num_experts else 64
+    cap = max_fp8_stages()
     gate_up = dict(BLOCK_SIZE_M=rows, BLOCK_SIZE_N=128, BLOCK_SIZE_K=block_k, GROUP_SIZE_M=8,
-                   num_warps=4, num_stages=min(4, MAX_FP8_STAGES))
-    return gate_up, dict(gate_up, num_stages=min(3, MAX_FP8_STAGES))
+                   num_warps=4, num_stages=min(4, cap))
+    return gate_up, dict(gate_up, num_stages=min(3, cap))
 
 
 def experts(x, w13, w2, s13, s2, topk_weights, topk_ids, *, block_size, swiglu_limit=None,

@@ -33,12 +33,15 @@ import triton.language as tl
 
 from mstar.kernels import Impl, KernelOp, TableEntry, Target, Tolerance, register
 from mstar.kernels.registry import on_reset
+from mstar.platforms import current_platform
 from mstar.utils.quant_fp8 import FP8_DTYPE
 
-# The fp8 launch configs' software pipeline depth cap. A gfx942 CU has 64 KiB of LDS (an H100
-# SM 228 KiB): a 64-row gate/up tile is 24 KiB of fp8 operands a stage, so AMD GPUs
-# double-buffer.
-MAX_FP8_STAGES = 2 if torch.version.hip is not None else 8
+
+def max_fp8_stages() -> int:
+    """The fp8 launch configs' software pipeline depth cap. A gfx942 CU has 64 KiB of LDS (an
+    H100 SM 228 KiB): a 64-row gate/up tile is 24 KiB of fp8 operands a stage, so AMD GPUs
+    double-buffer (gfx950's 160 KiB would take more: not tuned yet)."""
+    return 2 if current_platform.is_rocm() else 8
 
 # ---------------------------------------------------------------------------
 # Main grouped-GEMM kernel (used for both gate_up and down projections)
