@@ -122,6 +122,8 @@ def _block(*, hidden=6144, inter=256, experts=256, top_k=8, bias_std=0.02, seed=
 def rank_block():
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
+    if current_platform.is_rocm() and not current_platform.has_fp8_dot():
+        pytest.skip("the fused fp8 MoE needs gfx942 or gfx950 on AMD")
     return _block()
 
 
