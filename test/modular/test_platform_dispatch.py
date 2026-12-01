@@ -16,7 +16,7 @@ from mstar import platforms
 from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
 from mstar.engine.engine import Engine
 from mstar.platforms import CpuPlatform, CudaPlatform, Platform, RocmPlatform, XpuPlatform
-from mstar.platforms.compile import with_inductor_overrides
+from mstar.platforms.compile import with_inductor_overrides, with_specialized_floats
 from mstar.platforms.dispatch import PlatformDispatch
 from mstar.testing_utils.engine import make_mgmt
 
@@ -190,6 +190,38 @@ def test_overrides_are_undone_when_the_call_raises(on_platform):
     with pytest.raises(RuntimeError, match="compile failed"):
         with_inductor_overrides(fails, 8)()
     assert inductor_config.max_autotune_gemm_backends == before
+
+
+# --- with_specialized_floats ------------------------------------------------
+
+_SLOPE = 0.1
+
+
+def _leaky(x):
+    return torch.nn.functional.leaky_relu(x, _SLOPE)
+
+
+def test_specialized_floats_keep_a_dynamic_compiles_floats_constant():
+    """Dynamic, Dynamo makes a float the code reads a graph input (which lowering then
+    specializes, restarting the trace); wrapped, it stays a constant, as a static compile has it."""
+    inputs = []
+
+    def backend(gm, example_inputs):
+        inputs.append([n.name for n in gm.graph.nodes if n.op == "placeholder"])
+        return gm.forward
+
+    before = torch._dynamo.config.specialize_float
+    for wrap in (False, True):
+        torch._dynamo.reset()
+        compiled = torch.compile(_leaky, backend=backend, dynamic=True)
+        if wrap:
+            compiled = with_specialized_floats(compiled)
+        x = torch.randn(3, 4)
+        assert torch.equal(compiled(x), _leaky(x))
+    torch._dynamo.reset()
+    floats = [[name for name in graph if "slope" in name.lower()] for graph in inputs]
+    assert floats[0] and not floats[1]
+    assert torch._dynamo.config.specialize_float == before
 
 
 # --- the engine's compile sites ---------------------------------------------

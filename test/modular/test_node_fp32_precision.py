@@ -519,12 +519,14 @@ def test_compile_regions_are_compiled_and_warmed(monkeypatch):
         events.append(("compile", name, kwargs.get("dynamic")))
 
         def compiled(*args):
-            events.append(("call", name))
+            # Dynamo's float setting where the compiled call runs (it traces there)
+            events.append(("call", name, torch._dynamo.config.specialize_float))
             return fn(*args)
         return compiled
 
     monkeypatch.setattr(torch, "compile", fake_compile)
     monkeypatch.setattr(engine_module, "with_inductor_overrides", lambda fn, *a, **k: fn, raising=False)
+    monkeypatch.setattr(torch._dynamo.config, "specialize_float", False)
     node = _Regions()
     engine = _engine({"n": node})
     engine._compile_regions()
@@ -532,9 +534,11 @@ def test_compile_regions_are_compiled_and_warmed(monkeypatch):
     with monkeypatch.context() as on_gpu:
         on_gpu.setattr(engine, "_device_capability", SimpleNamespace(is_available=True))
         engine._compile_regions()
-    assert events == [("compile", "forward", True), ("call", "forward"), ("compile", "scale", True)]
+    # dynamic, with Python floats kept constant
+    assert events == [("compile", "forward", True), ("call", "forward", True), ("compile", "scale", True)]
     node.inner(torch.ones(1, 4))
-    assert node.scale(torch.ones(1)) == 2 and events[-2:] == [("call", "forward"), ("call", "scale")]
+    assert node.scale(torch.ones(1)) == 2
+    assert events[-2:] == [("call", "forward", True), ("call", "scale", True)]
 
     # regions are for a node whose forward is not compiled whole
     whole = _Regions()

@@ -98,7 +98,11 @@ from mstar.model.submodule_base import (
     StopPolicy,
     engine_step,
 )
-from mstar.platforms.compile import keep_split_scans_in_their_workspace, with_inductor_overrides
+from mstar.platforms.compile import (
+    keep_split_scans_in_their_workspace,
+    with_inductor_overrides,
+    with_specialized_floats,
+)
 from mstar.profile.worker import ExecTimings
 from mstar.utils import knobs
 from mstar.utils.client_errors import client_error_text
@@ -1091,9 +1095,10 @@ class Engine:
 
     def _compile_regions(self) -> None:
         """Compile and warm each node's ``compile_regions`` with dynamic=True
-        (a whole-forward compile uses dynamic=None) in torch.compile's default
-        mode: the compile level (``MSTAR_COMPILE_LEVEL``) tunes captured
-        forwards, whose shapes are fixed per bucket."""
+        (a whole-forward compile uses dynamic=None) and Python floats constant
+        (``with_specialized_floats``) in torch.compile's default mode: the
+        compile level (``MSTAR_COMPILE_LEVEL``) tunes captured forwards, whose
+        shapes are fixed per bucket."""
         if not self.device_capability.is_available:
             return
         for node_name, submodule_mgmt in self._submodules.items():
@@ -1113,7 +1118,8 @@ class Engine:
                 if isinstance(target, torch.nn.Module):
                     owner, name, target = target, "forward", target.forward
                 # an instance attribute shadows the method for every caller
-                setattr(owner, name, with_inductor_overrides(torch.compile(target, dynamic=True)))
+                compiled = with_specialized_floats(torch.compile(target, dynamic=True))
+                setattr(owner, name, with_inductor_overrides(compiled))
                 with torch.no_grad(), fp32_precision_scope(submodule_mgmt.fp32_precision), autocast_scope(
                     self._autocast_dtype_for(node_name), self._device.type, node_name,
                 ), _outside_steps(submodule_mgmt):

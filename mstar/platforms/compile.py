@@ -44,6 +44,20 @@ def with_inductor_overrides(
     return forward
 
 
+def with_specialized_floats(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap ``fn``, a ``torch.compile(..., dynamic=True)``'d callable, so Dynamo keeps Python
+    floats constant, as a static compile does. Dynamic, it makes each float a symbol, and when
+    the graph is lowered it specializes them again and restarts its analysis of the frame: such a
+    frame is traced twice. A float that changes from call to call then compiles again, as it
+    would statically."""
+
+    def forward(*args, **kwargs):
+        with torch._dynamo.config.patch(specialize_float=True):
+            return fn(*args, **kwargs)
+
+    return forward
+
+
 def _split_scan_minimum(meta: dict) -> int:
     return meta.get("min_split_scan_rblock", 256)  # Inductor's default; it always sets the key
 
