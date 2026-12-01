@@ -1415,13 +1415,19 @@ async fn videos_generations(
         return error(400, &e, "invalid_request_error");
     }
     let (dir, remote) = (st.upload_dir.clone(), st.allow_remote);
-    let model = req.model.clone();
+    let (model, fps) = (req.model.clone(), req.fps);
     let translated = blocking(move || adapter.video_to_request(&req, &dir, remote)).await;
     let mut args = match translated {
         Ok(a) => a,
         Err(e) => return error(400, &e, "invalid_request_error"),
     };
     schedule_upload_cleanup(&st.upload_dir, &args);
+    // A forwarded fps that isn't finite reaches the kwargs as a null, which the
+    // API server drops: refused here, as the Python route's submission refuses it.
+    if let Some(x) = fps.filter(|x| !x.is_finite() && args.model_kwargs.get("fps").is_some_and(Value::is_null)) {
+        let message = format!("fps must be a finite number > 0; got {}", adapters::py_float_repr(x));
+        return error(400, &message, "invalid_request_error");
+    }
     if let Err(r) = select_lora(&st, model.as_deref(), &mut args) {
         return r;
     }

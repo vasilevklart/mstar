@@ -24,6 +24,7 @@ from mstar.api_server.entrypoint import APIServer
 from mstar.api_server.openai._util import check_inline_result
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
 from mstar.api_server.served_models import ServedModels
+from mstar.utils.generation_kwargs import normalize_generation_kwargs
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not built")
 
@@ -263,3 +264,31 @@ def test_a_stream_video_the_engine_refuses_at_once_gets_its_status_on_both(tmp_p
         status, _, data = _post(port, body)
     assert status == py.status_code == 400
     assert json.loads(data) == py.json()
+
+
+def _checked(submit):
+    """``submit`` behind the check ``APIServer.submit_request`` makes of the kwargs."""
+    def checked(**kwargs):
+        normalize_generation_kwargs(kwargs.get("model_kwargs"))
+        return submit(**kwargs)
+    return checked
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream_video"])
+@pytest.mark.parametrize("fps", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("cls", VIDEO_CLASSES)
+def test_a_frame_rate_that_is_not_finite_is_refused_alike(cls, fps, stream, tmp_path, monkeypatch):
+    """Refused at submission, before anything runs, on both: a model that
+    takes a frame rate never runs at its default one instead."""
+    model = _model_of(cls)
+    body = {"model": model, "prompt": "a cat", "fps": fps, **({"stream_video": True} if stream else {})}
+    server = _PythonVideoServer(model, tmp_path, b"mp4")
+    server.submit_request = _checked(server.submit_request)
+    monkeypatch.setattr(entrypoint, "api_server", server)
+    py = TestClient(entrypoint.app).post("/v1/videos/generations", json=body)
+    stub = _RustVideoStub(b"mp4")
+    stub.submit_request = _checked(stub.submit_request)
+    with _model_stack(model, stub) as (port, _upload):
+        status, _, data = _post(port, body)
+    assert (status, json.loads(data)) == (py.status_code, py.json())
+    assert status == 400 and not stub.submitted and not server.submitted
