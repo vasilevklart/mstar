@@ -103,7 +103,8 @@ class _ASR:
     """The engine for both frontends: a step's text grows with the audio it heard
     and continues from its assistant prefix; language "xx" is a 400, as is a
     prompt "paths" (its error naming the upload and other paths), and a prompt
-    "boom" a 500."""
+    "boom" a 500. With a prompt "flaky" every step that hears one second fails
+    (a 500), and with "once" only the first."""
 
     def __init__(self, upload_dir: Path):
         self.model_name = "qwen3_asr"
@@ -131,7 +132,10 @@ class _ASR:
             error = (f"cannot read {self.upload_dir}/rt-abc-1.wav "
                      "(not under /models/, nor /tmp, nor '/srv/my models/a b.json')")
             chunks = [_Chunk("error", error.encode(), {"status": 400})]
-        elif mk.get("initial_prompt") == "boom":
+        elif mk.get("initial_prompt") == "boom" or len(data) == rate and (
+            mk.get("initial_prompt") == "flaky"
+            or mk.get("initial_prompt") == "once" and sum(step["seconds"] == 1 for step in self.steps) == 1
+        ):
             chunks = [_Chunk("error", b"CUDA error: device-side assert", {"status": 500})]
         else:
             head = "" if mk.get("language") else "language English<asr_text>"
@@ -195,14 +199,15 @@ END = {"type": "mstar.end"}
 
 
 def _normalized(events: list[dict]) -> list[dict]:
-    """Ids and timestamps aside: items numbered in order of appearance, error ids as X."""
+    """Ids and timestamps aside: items numbered in order of appearance, error ids as X
+    (in an error event and in a failed item's error)."""
     import re
 
     items: dict = {}
     out = []
     for e in events:
         e = {k: v for k, v in e.items() if k not in ("event_id", "created")}
-        if e.get("type") == "error":
+        if isinstance(e.get("error"), dict):
             message = re.sub(r"error id [0-9a-f]{12}", "error id X", e["error"]["message"])
             e = {**e, "error": {**e["error"], "message": message}}
         if "item_id" in e:
@@ -373,6 +378,32 @@ def test_protocol_errors_read_as_pythons(stack, monkeypatch):
     ]
     py, rust = _both(stack, monkeypatch, events)
     _assert_same(py, rust)
+
+
+@pytest.mark.parametrize(("prompt", "seconds", "outcome"), [
+    ("boom", 0.25, "failed"),      # the commit's own decode fails
+    ("flaky", 1.0, "failed"),      # the last step's did, and so does the commit's of the same audio
+    ("once", 1.0, "completed"),    # the last step's did, and the commit's of the same audio does not
+    ("flaky", 1.5, "completed"),   # a later step decoded it all again
+])
+def test_an_item_whose_last_decode_failed_is_reported_failed(stack, monkeypatch, prompt, seconds, outcome):
+    """An item whose last decode failed ends with
+    conversation.item.input_audio_transcription.failed, carrying that decode's
+    error; the next item starts clean."""
+    audio = _speech_16k()[: int(16000 * seconds)]
+    events = [_session(mstar={"chunk_seconds": 0.5}, input_audio_transcription={"language": "en", "prompt": prompt}),
+              *_appends(audio, 16000, 0.5), {"type": "input_audio_buffer.commit"},
+              _session(input_audio_transcription={"prompt": None}),
+              *_appends(audio[:4000], 16000), {"type": "input_audio_buffer.commit"}]
+    py, rust = _both(stack, monkeypatch, events)
+    _assert_same(py, rust)
+    ends = [e for e in py[0] if e["type"] in (
+        "conversation.item.input_audio_transcription.completed", "conversation.item.input_audio_transcription.failed")]
+    assert [e["type"].rsplit(".", 1)[1] for e in ends] == [outcome, "completed"]
+    if outcome == "failed":
+        errors = [e["error"] for e in py[0][: py[0].index(ends[0])] if e["type"] == "error"]
+        assert ends[0]["error"] == errors[-1]
+        assert ends[0]["error"]["type"] == "server_error"
 
 
 def test_an_append_or_item_past_the_cap_is_refused_alike(stack, monkeypatch):

@@ -421,6 +421,9 @@ struct Session {
     emitted: String,
     item_id: String,
     failures: ItemFailures,
+    /// The error event of the item's last step, when it failed: the hypothesis
+    /// misses the audio that step heard, so the item's commit reports it failed.
+    step_error: Option<Value>,
     odd_byte: Option<u8>,
     input_format: AudioFormat,
     resampler: Option<StreamResampler>,
@@ -523,6 +526,7 @@ impl Session {
         self.chunk_id = 0;
         self.raw_hypothesis.clear();
         self.emitted.clear();
+        self.step_error = None;
         self.item_id = item_id();
     }
 
@@ -748,9 +752,13 @@ impl Realtime {
         self.send(error_event(&message, "server_error", Some("end_of_turn_failed"))).await;
     }
 
+    /// Finish the item: decode what is left, report it, start a new one. An
+    /// item whose last decode failed is reported failed, with its error.
     async fn commit(&mut self) {
         match self.s.flush() {
             Some(tail) => self.step(tail, true).await,
+            // nothing left to hear, but the last step failed: decode it all once more
+            None if self.s.step_error.is_some() => self.step(Vec::new(), true).await,
             None => {
                 // nothing left to hear: what was held back is final now
                 let text = self.current_text();
@@ -759,11 +767,17 @@ impl Realtime {
         }
         let committed = event("input_audio_buffer.committed", json!({"item_id": self.s.item_id}));
         self.send(committed).await;
-        let completed = event(
-            "conversation.item.input_audio_transcription.completed",
-            json!({"item_id": self.s.item_id, "transcript": self.current_text()}),
-        );
-        self.send(completed).await;
+        let outcome = match &self.s.step_error {
+            Some(failed) => event(
+                "conversation.item.input_audio_transcription.failed",
+                json!({"item_id": self.s.item_id, "content_index": 0, "error": failed["error"]}),
+            ),
+            None => event(
+                "conversation.item.input_audio_transcription.completed",
+                json!({"item_id": self.s.item_id, "transcript": self.current_text()}),
+            ),
+        };
+        self.send(outcome).await;
         self.s.clear();
     }
 
@@ -890,6 +904,8 @@ impl Realtime {
                 return;
             }
         }
+        // it decoded everything heard, so an earlier step's failure is made good
+        self.s.step_error = None;
         // a coalesced step counts every chunk it heard
         let chunks = (chunk_len as f64 / self.s.chunk_samples() as f64).round_ties_even() as i64;
         self.s.chunk_id += chunks.max(1);
@@ -935,13 +951,13 @@ impl Realtime {
                 id
             }
         };
-        if e.client {
-            let message = clip(&scrub_paths(&e.message, &self.st.upload_dir));
-            self.send(invalid(&message)).await;
+        let failed = if e.client {
+            invalid(&clip(&scrub_paths(&e.message, &self.st.upload_dir)))
         } else {
-            let message = format!("realtime step failed (error id {error_id})");
-            self.send(error_event(&message, "server_error", None)).await;
-        }
+            error_event(&format!("realtime step failed (error id {error_id})"), "server_error", None)
+        };
+        self.s.step_error = Some(failed.clone());
+        self.send(failed).await;
     }
 
     /// Send the part of `text` past what was sent, minus its last `hold`
@@ -1056,6 +1072,7 @@ pub async fn realtime(
         emitted: String::new(),
         item_id: item_id(),
         failures: ItemFailures::default(),
+        step_error: None,
         odd_byte: None,
         input_format: AudioFormat::pcm(SAMPLE_RATE),
         resampler: None,

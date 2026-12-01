@@ -189,6 +189,9 @@ class RealtimeSession:
     # error ids of this item's distinct step failures (at most
     # MAX_FAILURES_PER_ITEM), so a failure that repeats is logged once per item
     failures: tuple[str, dict] = ("", {})
+    # the error event of the item's last step, when it failed: the hypothesis
+    # misses the audio that step heard, so the item's commit reports it failed
+    step_error: dict | None = None
     # the first byte of a sample whose second byte is in the next append;
     # kept across commit (the byte stream goes on), dropped by clear
     odd_byte: bytes = b""
@@ -298,7 +301,7 @@ class RealtimeSession:
     def clear(self) -> None:
         """Start a new item; the stream state (resampler, segmenter, odd byte) goes on."""
         self.pending, self.pending_samples, self.heard, self.short = [], 0, [], 0
-        self.chunk_id, self.raw_hypothesis, self.emitted = 0, "", ""
+        self.chunk_id, self.raw_hypothesis, self.emitted, self.step_error = 0, "", "", None
         self.item_id = f"item_{uuid.uuid4().hex[:12]}"
 
 
@@ -776,19 +779,29 @@ class RealtimeTranscription:
         ))
 
     async def commit(self) -> None:
-        """Finish the item: decode what is left, report it, start a new one."""
+        """Finish the item: decode what is left, report it, start a new one.
+        An item whose last decode failed is reported failed, with its error."""
         s = self.session
         tail = s.flush()
         if tail is not None and tail.size:
             await self.step(tail, final=True)
+        elif s.step_error is not None:
+            # nothing left to hear, but the last step failed: decode it all once more
+            await self.step(np.zeros(0, dtype=np.float32), final=True)
         else:
             # nothing left to hear: what was held back is final now
             await self.emit(self.current_text(), hold=0)
         await self.send(server_event("input_audio_buffer.committed", item_id=s.item_id))
-        await self.send(server_event(
-            "conversation.item.input_audio_transcription.completed",
-            item_id=s.item_id, transcript=self.current_text(),
-        ))
+        if s.step_error is not None:
+            await self.send(server_event(
+                "conversation.item.input_audio_transcription.failed",
+                item_id=s.item_id, content_index=0, error=s.step_error["error"],
+            ))
+        else:
+            await self.send(server_event(
+                "conversation.item.input_audio_transcription.completed",
+                item_id=s.item_id, transcript=self.current_text(),
+            ))
         s.clear()
 
     def update(self, session: dict) -> None:
@@ -867,6 +880,8 @@ class RealtimeTranscription:
         except Exception as exc:  # noqa: BLE001 — report it as an event, keep the session
             await self._step_failed(exc)
             return
+        # it decoded everything heard, so an earlier step's failure is made good
+        s.step_error = None
         # a coalesced step counts every chunk it heard, so the prefix that keeps
         # sent text fixed starts after the same audio as with one step per chunk
         # (rounded: at 24 kHz a chunk can be short by the resampler's lookahead)
@@ -913,10 +928,10 @@ class RealtimeTranscription:
                 error_id, s.session_id, s.item_id, exc_info=exc,
             )
         if client_error:
-            message = _clip(_scrub_paths(detail, self.api.upload_dir))
-            await self.send(error_event(message))
+            s.step_error = error_event(_clip(_scrub_paths(detail, self.api.upload_dir)))
         else:
-            await self.send(error_event(f"realtime step failed (error id {error_id})", kind="server_error"))
+            s.step_error = error_event(f"realtime step failed (error id {error_id})", kind="server_error")
+        await self.send(s.step_error)
 
     async def emit(self, text: str, hold: int) -> None:
         """Send the part of ``text`` past what was already sent, minus the
