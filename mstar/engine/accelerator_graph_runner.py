@@ -440,8 +440,8 @@ _MEASURE_BYTES = 16 * 2**20
 _MEASURE_TRIES = 4
 _MEASURE_COPIES = 512
 
-# A capture's outcome on one rank, agreed over the group with MAX: a failure anywhere leaves the spec to the plain
-# drop, and a refusal anywhere else captures it again (`AcceleratorGraphRunner.warmup_and_capture`).
+# A capture's outcome on one rank, agreed over the group with MAX: a failure on any rank drops the spec everywhere;
+# otherwise a refusal on any rank captures it again (`AcceleratorGraphRunner.warmup_and_capture`).
 _CAPTURED, _REFUSED, _FAILED = 0, 1, 2
 
 
@@ -1157,7 +1157,7 @@ class AcceleratorGraphRunner:
                 )
                 return _FAILED
             captured.setdefault(spec.bucket, {})[spec.slot] = (spec, slot)
-            if  len(captured[spec.bucket]) == self._num_slots:
+            if len(captured[spec.bucket]) == self._num_slots:
                 logger.info(
                     "Captured accelerator graph for %s: %s (%d slots)",
                     self._submodule_name, spec.bucket, self._num_slots
@@ -1177,7 +1177,14 @@ class AcceleratorGraphRunner:
             # compiles it there, and the capture runs again, in its place in the order. The forward may hold
             # collectives, so where any rank was refused and none failed otherwise, every rank runs it, and a rank
             # whose capture passed runs only the forward. One host all-reduce a spec, free on one rank.
-            if self._comm_group.agree([outcome], ReduceOp.MAX)[0] != _REFUSED:
+            agreed = self._agree_outcome(outcome)
+            if agreed != _REFUSED:
+                if outcome == _REFUSED:
+                    logger.log(
+                        logging.WARNING if spec.bucket.lean else logging.ERROR,
+                        "Failed to capture accelerator graph for %s: %s: a compiled forward refused to compile "
+                        "inside it, and another rank failed it", self._submodule_name, spec,
+                    )
                 continue
             if outcome == _REFUSED:
                 logger.info(
@@ -1225,6 +1232,10 @@ class AcceleratorGraphRunner:
 
         mem_after = self._graph_backend.memory_allocated()
         self._log_memory(mem_before, mem_after)
+
+    def _agree_outcome(self, outcome: int) -> int:
+        """One capture's outcome over the group (`_CAPTURED`, `_REFUSED`, `_FAILED`), the worst any rank had."""
+        return self._comm_group.agree([outcome], ReduceOp.MAX)[0]
 
     def _report_dropped(self, wanted: list, kept) -> None:
         """Say loudly which buckets run eagerly. A dropped bucket is a silent
@@ -1313,7 +1324,8 @@ class AcceleratorGraphRunner:
         )
 
     def _capture_one(self, spec: CGSlotSpec, forwards: int) -> AcceleratorGraphSlot:
-        # no forward after sizing, which already ran this spec's
+        # ``forwards`` eager forwards first: none after sizing, which already ran this spec's, but where a compiled
+        # forward refused to compile in the capture before
         with self._warmed(spec, forwards) as warmed:
             # what preparing it left cached in the allocator is out of the
             # capture pool's reach

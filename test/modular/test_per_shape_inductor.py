@@ -8,8 +8,9 @@ import torch
 from torch._dynamo.utils import counters
 from torch._inductor.utils import run_and_get_code
 
-from mstar.engine.accelerator_graph_runner import compile_captured
+from mstar.engine.accelerator_graph_runner import capture_into_graph, compile_captured
 from mstar.platforms import compile as platform_compile
+from mstar.utils.device import DeviceCapability
 
 BUCKETS = (8, 2, 4, 16, 32)
 # Inductor's names for size symbols in generated code
@@ -175,9 +176,6 @@ def test_a_shape_a_later_trace_took_compiles_on_one_eager_call(stack):
 def test_a_refused_capture_captures_after_one_eager_call(stack):
     """The same inside CUDA graph captures: the refusal leaves `capture_into_graph` as itself, the pool usable, and
     the capture after one eager call replays the shape."""
-    from mstar.engine.accelerator_graph_runner import capture_into_graph
-    from mstar.utils.device import DeviceCapability
-
     device = torch.device("cuda", 0)
     pool = DeviceCapability.of("cuda").graph_backend.graph_pool_handle()
     compiled = compile_captured(_transposed, "default")

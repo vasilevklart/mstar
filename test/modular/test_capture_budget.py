@@ -763,29 +763,24 @@ def test_the_same_costs_give_the_same_plan_in_any_order():
 
 
 class _PeerGroup:
-    """One of two ranks, whose peer's flags are ``peer``, and whose capture outcomes are ``outcomes`` in capture
-    order, then captured: a MAX of one value is a capture's outcome, unless ``peer`` has one flag and no outcome is
-    left."""
+    """One of two ranks, whose peer's flags are ``peer``."""
 
     world_size = 2
 
-    def __init__(self, peer: list[bool], outcomes: list[int] = ()):
+    def __init__(self, peer: list[bool]):
         self._peer = peer
-        self._outcomes = list(outcomes)
 
     def barrier(self):
         pass
 
     def agree(self, values, op):
         pick = min if op == ReduceOp.MIN else max
-        peer = self._peer
-        if op == ReduceOp.MAX and len(values) == 1 and (self._outcomes or len(peer) != 1):
-            peer = [self._outcomes.pop(0) if self._outcomes else accelerator_graph_runner._CAPTURED]
-        return [int(pick(a, b)) for a, b in zip(values, peer, strict=True)]
+        return [int(pick(a, b)) for a, b in zip(values, self._peer, strict=True)]
 
 
 class _StubPlannedRunner:
-    """The real capture loop over stub captures, one slot per bucket, on a rank whose peer planned ``peer``."""
+    """The real capture loop over stub captures, one slot per bucket, on a rank whose peer planned ``peer`` and
+    whose captures end as ``peer_outcomes`` says, in capture order, then captured."""
 
     warmup_and_capture = AcceleratorGraphRunner.warmup_and_capture
     _buckets_captured_everywhere = AcceleratorGraphRunner._buckets_captured_everywhere
@@ -824,15 +819,18 @@ class _StubPlannedRunner:
         self.warmed: list[tuple[BucketKey, int]] = []
         # each eager forward, in order, with what a group syncs on (`_PairRank`)
         self.events: list[tuple] = []
+        self.peer_outcomes: list[int] = []
 
     def prepare_for_capture(self):
         return self._specs
 
+    def _agree_outcome(self, outcome):
+        return max(outcome, self.peer_outcomes.pop(0) if self.peer_outcomes else accelerator_graph_runner._CAPTURED)
+
     def _capture_one(self, spec, forwards):
         self.tried.append(spec.bucket)
         self.forwards.append(forwards)
-        if forwards:
-            self.events.append(("forward", spec.bucket))
+        self.events.extend([("forward", spec.bucket)] * forwards)
         if spec.bucket in self.failing:
             raise RuntimeError("out of memory")
         if spec.bucket in self.refusing_always or (spec.bucket in self.refusing and not forwards):
@@ -907,7 +905,7 @@ def test_a_capture_refused_a_compile_is_captured_again_in_its_place_after_one_ea
 def test_a_rank_runs_the_forward_of_a_capture_its_peer_tries_again():
     """The forward may hold collectives, so every rank of the group runs it."""
     runner = _StubPlannedRunner([_DECODE, _PREFILL], peer=[True, True])
-    runner._comm_group.instance = _PeerGroup([True, True], outcomes=[accelerator_graph_runner._REFUSED])
+    runner.peer_outcomes = [accelerator_graph_runner._REFUSED]
 
     runner.warmup_and_capture({_DECODE, _PREFILL})
 
@@ -916,16 +914,29 @@ def test_a_rank_runs_the_forward_of_a_capture_its_peer_tries_again():
     assert set(runner._buckets) == {_DECODE, _PREFILL}
 
 
-def test_a_capture_another_rank_failed_is_not_tried_again():
+def test_a_capture_another_rank_failed_is_not_tried_again(caplog):
     """A bucket a rank failed to capture for another reason is dropped on every rank anyway."""
     runner = _StubPlannedRunner([_DECODE, _PREFILL], peer=[True, True])
-    runner._comm_group.instance = _PeerGroup([True, True], outcomes=[accelerator_graph_runner._FAILED])
+    runner.peer_outcomes = [accelerator_graph_runner._FAILED]
     runner.refusing = {_DECODE}
 
     runner.warmup_and_capture({_DECODE, _PREFILL})
 
     assert runner.tried == [_DECODE, _PREFILL] and runner.warmed == []
     assert runner.dropped_buckets == [_DECODE]
+    assert "refused to compile inside it, and another rank failed it" in caplog.text, "the refusal is logged here"
+
+
+def test_a_refusal_raised_over_is_still_a_refusal():
+    """A capture that ends with forked work still out raises its own error, over the refusal."""
+    try:
+        try:
+            raise CompileRefused("a compiled forward met a shape its trace has not compiled")
+        except CompileRefused:
+            raise RuntimeError("operation not permitted when stream is capturing")  # noqa: B904
+    except RuntimeError as e:
+        assert accelerator_graph_runner._refused(e)
+    assert not accelerator_graph_runner._refused(RuntimeError("out of memory"))
 
 
 def test_a_capture_refused_twice_runs_eagerly(caplog):
@@ -964,29 +975,43 @@ class _PairRank:
 
 
 @pytest.mark.parametrize(
-    ("refusing", "failing"), [([{_DECODE}, set()], [set(), set()]), ([{_DECODE}, {_PREFILL}], [set(), set()]),
-                              ([{_DECODE}, set()], [set(), {_DECODE}]), ([set(), {_PREFILL}], [set(), set()])],
-    ids=["one_rank_refused", "each_refused_one", "refused_and_failed", "the_other_rank_refused"],
+    ("refusing", "refusing_always", "failing", "kept"), [
+        ([{_DECODE}, set()], [set(), set()], [set(), set()], {_DECODE, _PREFILL}),
+        ([{_DECODE}, {_PREFILL}], [set(), set()], [set(), set()], {_DECODE, _PREFILL}),
+        ([set(), {_PREFILL}], [set(), set()], [set(), set()], {_DECODE, _PREFILL}),
+        ([{_DECODE}, set()], [set(), set()], [set(), {_DECODE}], {_PREFILL}),
+        ([set(), set()], [{_DECODE}, set()], [set(), set()], {_PREFILL}),
+    ],
+    ids=["one_rank_refused", "each_refused_one", "the_other_rank_refused", "refused_and_failed", "refused_twice"],
 )
-def test_the_ranks_of_a_group_run_the_same_syncs_and_forwards(refusing, failing):
+def test_the_ranks_of_a_group_run_the_same_syncs_and_forwards(refusing, refusing_always, failing, kept):
     """A rank that runs a forward its peer skips, or syncs where its peer
-    doesn't, hangs the group in a collective."""
-    gate, shared = threading.Barrier(2), [None, None]
+    doesn't, hangs the group in a collective. Two ranks in threads, through
+    the real agreements."""
+    gate, shared, errors = threading.Barrier(2), [None, None], []
     runners = []
     for rank in (0, 1):
         runner = _StubPlannedRunner([_DECODE, _PREFILL], peer=[])
-        runner.refusing, runner.failing = refusing[rank], failing[rank]
+        runner.refusing, runner.refusing_always, runner.failing = refusing[rank], refusing_always[rank], failing[rank]
+        runner._agree_outcome = partial(AcceleratorGraphRunner._agree_outcome, runner)
         runner._comm_group.instance = _PairRank(gate, shared, rank, runner.events)
         runners.append(runner)
-    threads = [threading.Thread(target=runner.warmup_and_capture, args=({_DECODE, _PREFILL},)) for runner in runners]
+
+    def run(runner):
+        try:
+            runner.warmup_and_capture({_DECODE, _PREFILL})
+        except BaseException as e:  # noqa: BLE001 -- a thread's exception would otherwise only warn
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(runner,)) for runner in runners]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(timeout=30)
 
-    assert not any(thread.is_alive() for thread in threads) and not gate.broken, "a rank was left waiting"
+    assert not errors and not any(thread.is_alive() for thread in threads), errors or "a rank was left waiting"
     assert runners[0].events == runners[1].events, "every rank syncs and runs its forwards in one order"
-    assert set(runners[0]._buckets) == set(runners[1]._buckets), "every rank keeps the same buckets"
+    assert set(runners[0]._buckets) == set(runners[1]._buckets) == kept
 
 
 @pytest.mark.parametrize(
