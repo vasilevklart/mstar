@@ -295,10 +295,10 @@ pub struct GraphRuntime {
     /// Send frames in order. Each is first tried without blocking, with the
     /// GIL held: a send that goes through costs no GIL reacquisition, which
     /// the released-GIL form paid at up to a millisecond per step on the
-    /// worker's main thread. From the first frame a peer cannot take (its
-    /// high-water mark), the rest go out blocking with the GIL released, as
-    /// every send did before, so a stalled peer still cannot freeze the
-    /// other Python threads.
+    /// worker's main thread. From the first frame a peer cannot take now (its
+    /// high-water mark, or another thread's send to it), the rest go out
+    /// blocking with the GIL released, as every send did before, so a stalled
+    /// peer still cannot freeze the other Python threads.
     fn send_frames(
         &self, py: Python<'_>, frames: Vec<(String, Vec<u8>)>,
     ) -> PyResult<()> {
@@ -3741,7 +3741,7 @@ impl GraphRuntime {
         let t_call = std::time::Instant::now();
         // Encoding and bookkeeping run with the GIL held (tens of
         // microseconds); the frames go out through send_frames, which
-        // releases the GIL only for a peer at its high-water mark.
+        // releases the GIL only for a peer that can't take a frame now.
         let t_body = std::time::Instant::now();
         let built = self.build_send_frames(
             completion_id, info_rids, request_infos, ntc_rids, new_token_counts,

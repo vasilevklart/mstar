@@ -47,10 +47,11 @@ class BaseCommunicator(ABC):
         pass
 
     def try_send_bytes(self, entity_id: str, data: bytes) -> bool:
-        """Send a message already encoded with ``self.codec`` without
-        blocking: False, with nothing sent, when the peer is at its high-water
-        mark. A loop that must keep reading its own input while a peer is slow
-        sends with this and retries later (see ``OutboxCommunicator``)."""
+        """Send a message already encoded with ``self.codec`` without waiting
+        on the peer: False, with nothing sent, when the peer is at its
+        high-water mark or another thread is sending to it. A loop that must
+        keep reading its own input while a peer is slow sends with this and
+        retries later (see ``OutboxCommunicator``)."""
         raise NotImplementedError(f"{type(self).__name__} has no non-blocking send")
 
     @abstractmethod
@@ -184,8 +185,8 @@ def make_communicator(
 
 class OutboxCommunicator:
     """A communicator whose sends never block: a send the peer can't take now
-    (at its high-water mark) is queued, in order behind any earlier one to the
-    same peer, and retried by ``flush``.
+    (at its high-water mark, or busy with another thread's send) is queued, in
+    order behind any earlier one to the same peer, and retried by ``flush``.
 
     For a loop that peers block on while it sends to them (the conductor
     against the workers, and the API server's preprocess thread against the

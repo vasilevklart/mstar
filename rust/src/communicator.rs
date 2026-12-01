@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use serde::{de::DeserializeOwned, Serialize};
@@ -110,7 +110,7 @@ pub struct RawZmqCommunicator {
     // across it would let one stalled peer freeze sends to every other peer
     // (and registration) process-wide. The per-socket lock serializes sends
     // to one peer (a zmq socket is single-user), preserving per-peer FIFO.
-    peers: Mutex<HashMap<String, std::sync::Arc<Mutex<zmq::Socket>>>>,
+    peers: Mutex<HashMap<String, Arc<Mutex<zmq::Socket>>>>,
     // peer id -> explicit endpoint (tcp or ipc), overriding the dir scheme.
     peer_endpoints: Mutex<HashMap<String, String>>,
     // External fds polled alongside the PULL socket (mstar's worker registers
@@ -211,51 +211,44 @@ impl RawZmqCommunicator {
         }
     }
 
+    /// `peer_id`'s PUSH socket, connected on first use. The map lock is
+    /// released on return: an HWM-blocked send stalls only that peer.
+    fn peer_socket(&self, peer_id: &str) -> Result<Arc<Mutex<zmq::Socket>>, CommError> {
+        let mut peers = self.peers.lock().expect("peers lock");
+        if let Some(s) = peers.get(peer_id) {
+            return Ok(s.clone());
+        }
+        let endpoint = self.resolve(peer_id)?;
+        let push = self.ctx.socket(zmq::PUSH)?;
+        push.set_linger(0)?;
+        push.connect(&endpoint)?;
+        let s = Arc::new(Mutex::new(push));
+        peers.insert(peer_id.to_string(), s.clone());
+        Ok(s)
+    }
+
     /// Send one opaque byte frame to `peer_id` (fire-and-forget). Queues if
     /// the peer isn't bound yet and reconnects transparently if it restarted.
     pub fn send(&self, peer_id: &str, payload: &[u8]) -> Result<(), CommError> {
-        let socket = {
-            let mut peers = self.peers.lock().expect("peers lock");
-            match peers.get(peer_id) {
-                Some(s) => s.clone(),
-                None => {
-                    let endpoint = self.resolve(peer_id)?;
-                    let push = self.ctx.socket(zmq::PUSH)?;
-                    push.set_linger(0)?;
-                    push.connect(&endpoint)?;
-                    let s = std::sync::Arc::new(Mutex::new(push));
-                    peers.insert(peer_id.to_string(), s.clone());
-                    s
-                }
-            }
-        }; // map lock dropped: an HWM-blocked send stalls only THIS peer
+        let socket = self.peer_socket(peer_id)?;
         socket.lock().expect("peer socket lock").send(payload, 0)?;
         Ok(())
     }
 
-    /// `send` that never blocks: Ok(true) when the frame was queued, Ok(false)
-    /// when the peer is at its high-water mark (the caller then falls back to
-    /// the blocking `send`, with the GIL released if it holds it).
+    /// `send` that doesn't wait on the peer: Ok(true) when the frame was
+    /// queued, Ok(false), with nothing sent, when the peer is at its
+    /// high-water mark or another thread is in a `send` to it. Its callers may
+    /// hold the GIL, and send a refused frame later or with the GIL released.
     pub fn try_send(&self, peer_id: &str, payload: &[u8]) -> Result<bool, CommError> {
-        let socket = {
-            let mut peers = self.peers.lock().expect("peers lock");
-            match peers.get(peer_id) {
-                Some(s) => s.clone(),
-                None => {
-                    let endpoint = self.resolve(peer_id)?;
-                    let push = self.ctx.socket(zmq::PUSH)?;
-                    push.set_linger(0)?;
-                    push.connect(&endpoint)?;
-                    let s = std::sync::Arc::new(Mutex::new(push));
-                    peers.insert(peer_id.to_string(), s.clone());
-                    s
-                }
-            }
+        let socket = self.peer_socket(peer_id)?;
+        // A blocking `send` holds the socket's lock until the peer drains, so
+        // waiting for it here would block with the caller's GIL held.
+        let socket = match socket.try_lock() {
+            Ok(socket) => socket,
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(e @ TryLockError::Poisoned(_)) => panic!("peer socket lock: {e}"),
         };
-        let result = socket
-            .lock()
-            .expect("peer socket lock")
-            .send(payload, zmq::DONTWAIT);
+        let result = socket.send(payload, zmq::DONTWAIT);
         match result {
             Ok(()) => Ok(true),
             Err(zmq::Error::EAGAIN) => Ok(false),
@@ -578,6 +571,28 @@ mod tests {
             std::thread::sleep(Duration::from_millis(4));
         }
         panic!("frame never arrived");
+    }
+
+    #[test]
+    fn try_send_does_not_wait_for_another_threads_send() {
+        // A blocking send to a peer at its high-water mark holds the peer's
+        // socket lock until the peer drains; try_send, called with the GIL
+        // held, must report would-block rather than wait behind it.
+        let dir = tmpdir("trybusy");
+        let a = Arc::new(RawZmqCommunicator::bind("a", &dir).unwrap());
+        let _b = RawZmqCommunicator::bind("b", &dir).unwrap();
+        a.send("b", b"first").unwrap();
+        let socket = a.peers.lock().unwrap()["b"].clone();
+        let in_send = socket.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sender = {
+            let a = a.clone();
+            std::thread::spawn(move || tx.send(a.try_send("b", b"second").unwrap()).unwrap())
+        };
+        let got = rx.recv_timeout(Duration::from_secs(2));
+        drop(in_send);
+        sender.join().unwrap();
+        assert_eq!(got, Ok(false));
     }
 
     #[test]

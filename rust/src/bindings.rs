@@ -78,8 +78,8 @@ impl PyZmqCommunicator {
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
-    /// `send` that never blocks: false when the peer is at its high-water
-    /// mark, with nothing sent.
+    /// `send` that doesn't wait on the peer: false, with nothing sent, when the
+    /// peer is at its high-water mark or another thread is in a `send` to it.
     fn try_send(&self, peer_id: &str, data: &[u8]) -> PyResult<bool> {
         self.inner.try_send(peer_id, data)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
