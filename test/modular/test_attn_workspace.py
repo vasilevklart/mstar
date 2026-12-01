@@ -279,53 +279,65 @@ def test_other_planner_errors_are_not_retried(message):
 
 
 @pytest.fixture
-def kernel_lookup(monkeypatch):
-    """A FlashInfer whose prebuilt-kernel lookup answers from ``artifacts`` on a GPU of ``major``."""
-    state = SimpleNamespace(artifacts=(), major=9, asked=[])
+def kernel_lookup(monkeypatch, tmp_path):
+    """A FlashInfer on a GPU of ``major`` whose prebuilt-kernel lookup answers ``artifacts`` and
+    whose JIT cache is ``tmp_path``."""
+    state = SimpleNamespace(artifacts=(), major=9, asked=[], jit_dir=tmp_path)
 
     def get_aot_artifacts(name):
         state.asked.append(name)
         return state.artifacts
 
-    jit = SimpleNamespace(env=SimpleNamespace(get_aot_artifacts=get_aot_artifacts))
+    jit = SimpleNamespace(env=SimpleNamespace(get_aot_artifacts=get_aot_artifacts, FLASHINFER_JIT_DIR=tmp_path))
     monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(__version__="0.7.2", jit=jit))
     monkeypatch.setitem(sys.modules, "flashinfer.jit", jit)
     monkeypatch.setitem(sys.modules, "flashinfer.jit.env", jit.env)
     monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (state.major, 0))
     workspace_mod.warn_if_flashinfer_kernels_missing.cache_clear()
     yield state
     workspace_mod.warn_if_flashinfer_kernels_missing.cache_clear()
 
 
-def test_a_gpu_without_prebuilt_flashinfer_kernels_warns_once_with_the_command(kernel_lookup, caplog):
-    gpu = torch.device("cuda", 0)
+def _warnings(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_a_cuda_pool_without_prebuilt_flashinfer_kernels_warns_once_with_the_command(kernel_lookup, caplog):
     with caplog.at_level("WARNING", logger=workspace_mod.__name__):
-        workspace_mod.warn_if_flashinfer_kernels_missing(gpu)
-        workspace_mod.warn_if_flashinfer_kernels_missing(gpu)
-    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        # building a pool allocates nothing, so it needs no GPU
+        WorkspacePool(torch.device("cuda", 0), size_mb=1)
+        WorkspacePool(torch.device("cuda", 1), size_mb=1)
+        WorkspacePool("cuda", size_mb=1)
+    warnings = _warnings(caplog)
     assert len(warnings) == 1
     assert "flashinfer-python 0.7.2" in warnings[0]
     assert "flashinfer install-jit-cache-wheel --mode minimal" in warnings[0]
     assert kernel_lookup.asked == ["sampling"]
 
 
-@pytest.mark.parametrize("case", ["installed", "pre-sm80", "rocm", "cpu", "no lookup"])
-def test_prebuilt_flashinfer_kernels_or_a_gpu_they_dont_cover_stay_quiet(kernel_lookup, monkeypatch, caplog, case):
-    device = torch.device("cuda", 0)
+@pytest.mark.parametrize("case", ["installed", "built", "pre-sm80", "rocm", "no cuda", "no lookup"])
+def test_prebuilt_or_built_flashinfer_kernels_or_a_gpu_they_dont_cover_stay_quiet(
+    kernel_lookup, monkeypatch, caplog, case
+):
     if case == "installed":
         kernel_lookup.artifacts = (SimpleNamespace(provider_id="sm90a"),)
+    elif case == "built":  # the JIT cache kept from an earlier start
+        (kernel_lookup.jit_dir / "sampling").mkdir()
+        (kernel_lookup.jit_dir / "sampling" / "sampling.so").touch()
     elif case == "pre-sm80":
         kernel_lookup.major = 7
     elif case == "rocm":
         monkeypatch.setattr(torch.version, "hip", "6.4")
-    elif case == "cpu":
-        device = CPU
+    elif case == "no cuda":  # a CPU torch, or a CUDA one with no driver: the CPU suite's stand-in devices
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: 1 / 0)
     else:  # a FlashInfer older than the provider lookup
         del sys.modules["flashinfer.jit.env"].get_aot_artifacts
     with caplog.at_level("WARNING", logger=workspace_mod.__name__):
-        workspace_mod.warn_if_flashinfer_kernels_missing(device)
-    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+        WorkspacePool(torch.device("cuda", 0), size_mb=1)
+    assert not _warnings(caplog)
 
 
 def test_a_cpu_pool_never_looks_for_flashinfer_kernels(kernel_lookup):

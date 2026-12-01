@@ -14,20 +14,20 @@ _MIB = 1024 * 1024
 
 
 @functools.cache
-def warn_if_flashinfer_kernels_missing(device: torch.device) -> None:
-    """Warn once when no prebuilt FlashInfer kernel (``flashinfer-jit-cache``) matches this GPU and
-    the installed ``flashinfer-python``. FlashInfer then compiles each kernel on its first use,
-    3 to 4 minutes of a first start on an H200 (the installation docs, "Prebuilt FlashInfer
-    kernels"). The sampling module stands in for the rest: every LLM sampler loads it."""
-    if device.type != "cuda" or torch.version.hip is not None:
-        return
-    # FlashInfer's prebuilt kernels start at sm80
-    if torch.cuda.get_device_capability(device)[0] < 8:
+def warn_if_flashinfer_kernels_missing() -> None:
+    """Warn once a process when FlashInfer is about to compile its kernels: no prebuilt one
+    (``flashinfer-jit-cache``) matches this machine's GPUs and the installed ``flashinfer-python``,
+    and its JIT cache holds no build yet. That is 3 to 4 minutes of a first start on an H200 (the
+    installation docs, "Prebuilt FlashInfer kernels"). The sampling module stands for the rest."""
+    if torch.version.hip is not None or not torch.cuda.is_available():
         return
     try:
+        # FlashInfer's prebuilt kernels start at sm80
+        if torch.cuda.get_device_capability()[0] < 8:
+            return
         from flashinfer.jit import env
 
-        if env.get_aot_artifacts("sampling"):
+        if env.get_aot_artifacts("sampling") or (env.FLASHINFER_JIT_DIR / "sampling" / "sampling.so").exists():
             return
         import flashinfer
 
@@ -35,12 +35,14 @@ def warn_if_flashinfer_kernels_missing(device: torch.device) -> None:
     except Exception:  # noqa: BLE001 - a FlashInfer without the lookup (or a stand-in): say nothing
         return
     logger.warning(
-        "No prebuilt FlashInfer kernels (flashinfer-jit-cache) match this GPU and flashinfer-python "
-        "%s, so FlashInfer compiles each kernel on its first use, which adds minutes to a first "
-        "start. Install them with `flashinfer install-jit-cache-wheel --mode minimal` (it needs a "
-        "torch built for CUDA 12.9 or newer; see Prebuilt FlashInfer kernels in the installation docs).",
+        "No prebuilt FlashInfer kernels (flashinfer-jit-cache) match this machine's GPUs and "
+        "flashinfer-python %s, so FlashInfer compiles its kernels now, minutes of this start and of "
+        "any start with an empty ~/.cache/flashinfer. Install them with `flashinfer "
+        "install-jit-cache-wheel --mode minimal` (it needs a torch built for CUDA 12.9 or newer; see "
+        "Prebuilt FlashInfer kernels in the installation docs).",
         version,
     )
+
 
 # How a plan reports a short workspace. The paged wrappers can also be asked ahead of a plan
 # (`workspace_size`) but the ragged one can't, so this is the report every wrapper shares. A
@@ -166,7 +168,8 @@ class WorkspacePool:
 
     def __init__(self, device: torch.device, size_mb: int | None = None, owner: str = "attention"):
         # the first FlashInfer resource a worker builds, ahead of any kernel it loads
-        warn_if_flashinfer_kernels_missing(torch.device(device))
+        if torch.device(device).type == "cuda":
+            warn_if_flashinfer_kernels_missing()
         self._device = device
         self._owner = owner
         self._size = workspace_bytes(size_mb)

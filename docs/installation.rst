@@ -30,11 +30,12 @@ Python 3.12 environment:
    source .venv/bin/activate
 
    uv pip install --torch-backend=auto "mstar-ai[all]"
-   flashinfer install-jit-cache-wheel --mode minimal   # prebuilt FlashInfer kernels, see below
+   flashinfer install-jit-cache-wheel --mode minimal   # NVIDIA GPUs: prebuilt FlashInfer kernels
    mstar serve bagel
 
-The second line installs FlashInfer's prebuilt kernels for this machine's GPUs, which takes
-3 to 4 minutes off a first start (see `Prebuilt FlashInfer kernels`_).
+The ``flashinfer install-jit-cache-wheel`` line installs FlashInfer's prebuilt kernels for this
+machine's NVIDIA GPUs, which takes 3 to 4 minutes off a first start (see `Prebuilt FlashInfer
+kernels`_); skip it on AMD and Intel GPUs.
 
 The extras are the same as for a source install (see `Optional dependencies`_), so
 ``mstar-ai[bagel]`` or ``mstar-ai[qwen3_omni,audio]`` work the same way. The default
@@ -308,16 +309,17 @@ that for you (see `Matching your CUDA toolkit`_).
 Prebuilt FlashInfer kernels
 ---------------------------
 
-FlashInfer compiles each kernel the first time a server uses it. On one H200 that was 3 to 4
-minutes of a first start, and the prebuilt kernels remove it:
+FlashInfer compiles each kernel the first time a server uses it. On one H200 (torch
+2.12.1+cu132, FlashInfer 0.7.2, PyPI ``mstar-ai[bagel]``) the prebuilt kernels took 3 to 4 minutes
+off a first start:
 
-========================  =================  ========================
-first start, empty cache  without (seconds)  with the prebuilt kernels
-========================  =================  ========================
-Qwen3.5-0.8B              503                301
-Qwen3.5-9B                567                345
-BAGEL                     571                374
-========================  =================  ========================
+========================  =====================  ======================
+first start, empty cache  without them (s)       with them (s)
+========================  =====================  ======================
+Qwen3.5-0.8B              503                    301
+Qwen3.5-9B                567                    345
+BAGEL                     571                    374
+========================  =====================  ======================
 
 FlashInfer publishes those kernels per CUDA build and GPU architecture on its own wheel index,
 not on PyPI, so no extra can install them. After installing ``mstar-ai`` and its extras, in the
@@ -325,21 +327,23 @@ same environment:
 
 .. code-block:: bash
 
-   # the kernels for this machine's GPUs (an H100 or H200: 284 MB to download)
+   # the kernels for this machine's GPUs (an H100 or H200: 298 MB to download)
    flashinfer install-jit-cache-wheel --mode minimal
 
 It installs the ``flashinfer-jit-cache`` that matches the installed ``flashinfer-python`` and
 torch's CUDA build, with the provider wheel of each visible GPU's architecture
-(``flashinfer-jit-cache-sm90a`` on Hopper), using ``uv`` when ``uv`` made the environment.
-Without ``--mode minimal`` it installs every architecture's (1.3 GB to download), for an
-environment or image that runs on several GPU types; on a machine without a GPU, such as a
+(``flashinfer-jit-cache-sm90a`` on Hopper). It reads the provider list with ``pip``, so the
+environment needs pip (``uv venv --seed`` adds it), and installs with ``uv`` when ``uv`` made the
+environment. Without ``--mode minimal`` it installs every architecture's (1.3 GB to download), for
+an environment or image that runs on several GPU types; on a machine without a GPU, such as a
 Docker build, name them (``--mode minimal --sm sm90a --sm sm100a``). ``flashinfer show-config``
 lists what is installed.
 
-- A torch built for CUDA 13.2 (what ``--torch-backend=auto`` picks next to a recent driver) gets
-  the CUDA 13.0 kernels, which load next to it. FlashInfer publishes no ``+cu128`` kernels for
-  the pinned version, so next to a cu128 torch the command stops with "No compatible
-  flashinfer-jit-cache wheel found" and FlashInfer keeps compiling on first use.
+- It needs a torch built for CUDA 12.9 or newer. A CUDA 13.2 torch (what ``--torch-backend=auto``
+  picks next to a recent driver) gets the CUDA 13.0 kernels, which load next to it. FlashInfer
+  publishes no ``+cu128`` kernels for the pinned version, so next to a cu128 torch the command
+  stops with "No compatible flashinfer-jit-cache wheel found" and FlashInfer keeps compiling on
+  first use.
 - Installing by hand, keep the dependencies: ``flashinfer-jit-cache`` alone is a 28 KB shim whose
   kernels are in the provider wheels it depends on, so ``--no-deps`` leaves FlashInfer
   compiling. ``uv pip install flashinfer-jit-cache==0.7.2 --index-url
@@ -351,8 +355,8 @@ lists what is installed.
   ``trtllm_mnnvl_comm`` (about 50 s on an H200): FlashInfer prebuilds it for Blackwell only.
   It is cached like any other build (see :ref:`serving:Restarts and the compile cache`).
 
-A worker that finds no prebuilt kernel for its GPU logs a warning at startup that names the
-command.
+A worker about to compile FlashInfer's kernels (no prebuilt ones and no earlier build in
+``~/.cache/flashinfer``) logs a warning at startup that names the command.
 
 .. _rocm-flashinfer:
 
