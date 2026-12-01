@@ -459,6 +459,12 @@ def test_shipped_tables_are_well_formed(path):
             for _, choice in entry.rows:
                 if choice.impl == "w8a16" and choice.config is not None:
                     assert {"DOT", "BN", "BK", "SPLIT", "STAGES", "num_warps"} <= set(choice.config)
+                if entry.provenance.get("arch") == "gfx942" and choice.config is not None:
+                    assert choice.config.get("STAGES", 1) <= 2  # a gfx942 CU has 64 KiB of LDS
+            pytest.importorskip("triton")
+            from mstar.utils import dense_fp8
+
+            dense_fp8._check_rows(entry)
 
 
 def test_the_moe_decode_sweep_refuses_bf16_experts_and_a_bf16_miss_names_no_sweep(fake_moe_decode_sweep, on_gpu):

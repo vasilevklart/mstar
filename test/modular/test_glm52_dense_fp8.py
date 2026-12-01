@@ -1,6 +1,7 @@
 """The ``dense_fp8`` kernels at one GLM-5.2 TP8 rank's shapes: each path (w8a16 FMA and dot,
-flashinfer and cuBLAS W8A8) against a float64 oracle under a rounding bound, graph replay and
-torch.compile."""
+the Triton W8A8 kernel, flashinfer and cuBLAS W8A8) against a float64 oracle under a rounding
+bound, on the checkpoint's e4m3fn bytes and on the FNUZ rewrite a gfx942 loads; graph replay
+and torch.compile."""
 import sys
 from pathlib import Path
 
@@ -10,9 +11,29 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from mstar.utils.fp8_block import dequantize_fp8_block_weight  # noqa: E402
+from mstar.platforms import current_platform  # noqa: E402
+from mstar.utils.fp8_block import dequantize_fp8_block_weight, e4m3fn_to_e4m3fnuz_  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="dense_fp8 kernels need CUDA")
+FNUZ = torch.float8_e4m3fnuz
+
+
+def _native():
+    """The e4m3 format this GPU multiplies (None: no fp8 dot)."""
+    return current_platform.fp8_dtype(torch.device("cuda", torch.cuda.current_device()))
+
+
+# the weight formats the w8a16 kernel reads here: the checkpoint's, and FNUZ where the GPU loads it
+FORMATS = [torch.float8_e4m3fn] + ([FNUZ] if torch.cuda.is_available() and _native() == FNUZ else [])
+
+
+def _in_format(q, s, fmt):
+    """The weight's bytes and scales in ``fmt``: FNUZ is what a gfx942 loads (the same values)."""
+    if fmt != FNUZ:
+        return q, s
+    q, s = q.clone(), s.clone()
+    e4m3fn_to_e4m3fnuz_(q, s)
+    return q, s
 
 BLOCK = (128, 128)
 # (weight rows, K, glu) at one TP8 rank: fused q_a+kv_a (replicated), q_b (8 heads x 256),
@@ -97,17 +118,18 @@ def rank_weights(dense_fp8):
     return {name: _random_fp8(n, k, gen) for name, (n, k, _) in SHAPES.items()}
 
 
+@pytest.mark.parametrize("fmt", FORMATS, ids=str)
 @pytest.mark.parametrize("name", list(SHAPES))
 @pytest.mark.parametrize("tokens", [1, 2, 3, 4, 8, 16, 32, 64, 100])
-def test_w8a16_within_the_rounding_bound(dense_fp8, rank_weights, name, tokens):
+def test_w8a16_within_the_rounding_bound(dense_fp8, rank_weights, name, tokens, fmt):
     """w8a16: exact products, fp32 accumulation over K terms, one bf16 rounding of the
     output (2^-8 |ref|); the bf16 copies add a 2^-8 weight rounding, so fp8 must also beat
-    them in rms."""
+    them in rms. FNUZ bytes are the same values."""
     q, s = rank_weights[name]
     n, k, glu = SHAPES[name]
     gen = torch.Generator(device="cuda").manual_seed(tokens)
     x = _x(tokens, k, gen)
-    got = dense_fp8._w8a16(x, q, s, BLOCK, glu)
+    got = dense_fp8._w8a16(x, *_in_format(q, s, fmt), BLOCK, glu, None, fmt)
     ref, mag, _, _ = _oracle(x, q, s, glu)
     assert got.dtype == torch.bfloat16 and got.shape == ref.shape
     assert _worst(got, ref, 2.0**-8 * ref.abs() + k * 2.0**-24 * mag + 1e-30) <= 1.0
@@ -135,6 +157,66 @@ def test_w8a8_within_the_rounding_bound(dense_fp8, rank_weights, name, path, tok
     ref, mag, amag, imag = _oracle(x, q, s, glu)
     bound = 2.0**-8 * (ref.abs() + imag) + 1.07 * amag + 2.0**-11 * mag + 1e-30
     assert got.shape == ref.shape and _worst(got, ref, bound) <= 1.0
+
+
+@pytest.mark.parametrize("name", list(SHAPES))
+@pytest.mark.parametrize("tokens", [1, 3, 16, 33, 64, 100, 512, 1025])
+@pytest.mark.parametrize("tile", ["builtin", "small", "mid", "wide"])
+def test_triton_w8a8_within_the_rounding_bound(dense_fp8, rank_weights, name, tokens, tile):
+    """The Triton W8A8 kernel on the weights in the GPU's own e4m3 format (FNUZ on a gfx942,
+    OCP elsewhere): x rounded per 128-column group as in the W8A8 bound above (FNUZ's narrower
+    range and finer subnormals stay inside it), exact products in fp32, the SwiGLU on the fp32
+    sums. Ragged token and column tiles, at the built-in tile and three others (the wide one
+    spans two scale-block rows)."""
+    native = _native()
+    if native is None:
+        pytest.skip("no fp8 dot on this GPU")
+    q, s = rank_weights[name]
+    n, k, glu = SHAPES[name]
+    cfg = {"builtin": None, "small": dict(BM=16, BN=32, GROUP_M=1, STAGES=1, num_warps=2),
+           "mid": dict(BM=64, BN=64, GROUP_M=8, STAGES=2, num_warps=4),
+           "wide": dict(BM=32, BN=256, GROUP_M=8, STAGES=1, num_warps=4)}[tile]
+    gen = torch.Generator(device="cuda").manual_seed(tokens)
+    x = _x(tokens, k, gen)
+    got = dense_fp8._triton_w8a8(x, *_in_format(q, s, native), BLOCK, glu, native, cfg)
+    ref, mag, amag, imag = _oracle(x, q, s, glu)
+    bound = 2.0**-8 * (ref.abs() + imag) + 1.07 * amag + 2.0**-11 * mag + 1e-30
+    assert got.dtype == torch.bfloat16 and got.shape == ref.shape
+    assert _worst(got, ref, bound) <= 1.0
+
+
+def test_triton_w8a8_replays_bitwise_and_compiles_whole(dense_fp8, rank_weights):
+    """The Triton W8A8 kernel on weights in the GPU's own format at prefill size: a captured
+    graph replays the eager bits, and the op with the weights' format as an argument stays
+    whole under a fullgraph compile (the op runs that kernel at this size on FNUZ weights;
+    on NVIDIA, flashinfer's or cuBLAS's GEMM)."""
+    native = _native()
+    if native is None:
+        pytest.skip("no fp8 dot on this GPU")
+    q, s = _in_format(*rank_weights["dense_gu"], native)
+    x = _x(300, 6144, torch.Generator(device="cuda").manual_seed(3))
+    eager = dense_fp8._triton_w8a8(x, q, s, BLOCK, True, native)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        dense_fp8._triton_w8a8(x, q, s, BLOCK, True, native)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = dense_fp8._triton_w8a8(x, q, s, BLOCK, True, native)
+    for _ in range(5):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, eager)
+
+    if native == FNUZ:  # N is one half of the [gate; up] rows
+        assert dense_fp8._choose(x.device, q.shape[0] // 2, 6144, True, 300, fp8_dtype=native)[0] == "triton_w8a8"
+
+    def f(x):
+        return dense_fp8.linear(x * 2.0, q, s, BLOCK, glu=True, fp8_dtype=native) + 1.0
+
+    torch._dynamo.reset()
+    assert torch.equal(torch.compile(f, fullgraph=True)(x), f(x))
 
 
 def test_graph_replay_is_bitwise_and_leaves_the_counters_at_zero(dense_fp8, rank_weights):

@@ -228,3 +228,41 @@ def test_cpu_forward_is_bitwise_the_bf16_model(cpu_flashinfer):
         logits.append(_forward_cpu(model.eval(), cfg, ids))
     assert torch.isfinite(logits[0]).all()
     assert torch.equal(logits[0], logits[1])
+
+
+def test_fnuz_bytes_give_the_e4m3fn_models_logits(cpu_flashinfer, monkeypatch):
+    """Where the GPU's fp8 dots take FNUZ only (a gfx942), every fp8 linear and the MLA's fused
+    q_a / kv_a are rewritten as FNUZ at load (scales doubled: the same values) and run in that
+    format. Forced on the CPU, whose linears dequantize as the loader does, the logits are the
+    e4m3fn model's bit for bit; a second load hook converts nothing; the reference (kernels:
+    reference) keeps the checkpoint's bytes."""
+    from test_glm52_moe import BLOCK, _fabricate_checkpoint
+
+    from mstar.model.components import fp8_linear
+
+    torch.manual_seed(4)
+    state, _ = _fabricate_checkpoint(_cfg(block=BLOCK))
+    fnuz = torch.float8_e4m3fnuz
+    logits = []
+    for fmt in (torch.float8_e4m3fn, fnuz):
+        monkeypatch.setattr(fp8_linear, "current_platform",
+                            types.SimpleNamespace(fp8_dtype=lambda device=None, fmt=fmt: fmt))
+        cfg = _cfg(block=BLOCK, kernels="auto")
+        model, _ = _load(cfg, state)
+        process_weights_after_loading(model, torch.device("cpu"))
+        linears = [m for m in model.modules() if isinstance(m, Fp8Linear) and m.weight.numel()]
+        assert linears and all(m.fp8_dtype == fmt for m in linears)
+        assert all(layer.self_attn.fused_qkv_a_fp8_dtype == fmt for layer in model.model.layers)
+        scales = [m.weight_scale_inv.clone() for m in linears]
+        for m in linears:
+            m.process_weights_after_loading(torch.device("cpu"))
+        assert all(torch.equal(m.weight_scale_inv, s) for m, s in zip(linears, scales, strict=True))
+        ids = torch.randint(0, cfg.vocab_size, (9,), generator=torch.Generator().manual_seed(5))
+        logits.append(_forward_cpu(model.eval(), cfg, ids))
+    assert torch.isfinite(logits[0]).all()
+    assert torch.equal(logits[0], logits[1])
+
+    ref, _ = _load(_cfg(block=BLOCK), state)
+    process_weights_after_loading(ref, torch.device("cpu"))
+    assert all(m.fp8_dtype == torch.float8_e4m3fn for m in ref.modules() if isinstance(m, Fp8Linear))
+    assert ref.model.layers[0].self_attn.fused_qkv_a_fp8_dtype == torch.float8_e4m3fn

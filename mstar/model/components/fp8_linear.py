@@ -3,7 +3,8 @@
 Each holds this rank's shard of an e4m3 weight, in a uint8 container so ``module.to(bf16)``
 leaves it alone, and its fp32 ``weight_scale_inv`` blocks. The scales shard with the weight,
 so every per-rank size must be a whole number of blocks. ``reference`` dequantizes the
-weight per call (``kernels: reference``); otherwise ``mstar.utils.dense_fp8`` runs them.
+weight per call (``kernels: reference``); otherwise ``mstar.utils.dense_fp8`` runs them. A gfx942,
+whose fp8 dots take e4m3fnuz only, gets the bytes rewritten as FNUZ at load (``native_fp8_``).
 """
 from __future__ import annotations
 
@@ -14,7 +15,8 @@ from torch import nn
 
 from mstar.distributed.communication import CommGroup
 from mstar.distributed.utils import divide
-from mstar.utils.fp8_block import FP8_DTYPE, dequantize_fp8_block_weight
+from mstar.platforms import current_platform
+from mstar.utils.fp8_block import FP8_DTYPE, dequantize_fp8_block_weight, e4m3fn_to_e4m3fnuz_
 
 REPLICATED, COLUMN, ROW = None, 0, 1
 
@@ -39,10 +41,22 @@ def _ceil_div(a: int, b: int) -> int:
     return -(-a // b)
 
 
-def reference(x, weight, scale, block_size, glu=False):
+def native_fp8_(weight: torch.Tensor, scale: torch.Tensor, fp8_dtype: torch.dtype,
+                device) -> torch.dtype:
+    """Rewrite e4m3fn ``weight`` bytes as FNUZ in place, scales doubled (the same values), when
+    ``device`` multiplies FNUZ only (a gfx942). Returns the bytes' format after; other GPUs,
+    the CPU and already converted bytes are left as they are."""
+    if (fp8_dtype != FP8_DTYPE or weight.numel() == 0
+            or current_platform.fp8_dtype(device) != torch.float8_e4m3fnuz):
+        return fp8_dtype
+    e4m3fn_to_e4m3fnuz_(weight, scale)
+    return torch.float8_e4m3fnuz
+
+
+def reference(x, weight, scale, block_size, glu=False, fp8_dtype=FP8_DTYPE):
     """The numerics anchor: the weight dequantized as the loader would, then a plain linear
     in x.dtype."""
-    w = dequantize_fp8_block_weight(weight, scale, block_size=block_size).to(x.dtype)
+    w = dequantize_fp8_block_weight(weight.view(fp8_dtype), scale, block_size=block_size).to(x.dtype)
     y = torch.nn.functional.linear(x, w)
     if glu:
         g, u = y.chunk(2, dim=-1)
@@ -50,14 +64,16 @@ def reference(x, weight, scale, block_size, glu=False):
     return y
 
 
-def fp8_block_linear(x, weight, scale, block_size, glu=False, use_reference=False):
+def fp8_block_linear(x, weight, scale, block_size, glu=False, use_reference=False,
+                     fp8_dtype=FP8_DTYPE):
     """``x @ (weight * scale).T`` (its SwiGLU with ``glu``): the dense_fp8 kernels on CUDA,
-    ``reference`` with ``use_reference`` or on host tensors (tests, no triton needed)."""
+    ``reference`` with ``use_reference`` or on host tensors (tests, no triton needed).
+    ``fp8_dtype``: the e4m3 format of the weight bytes (``native_fp8_``'s)."""
     if use_reference or not x.is_cuda:
-        return reference(x, weight, scale, block_size, glu)
+        return reference(x, weight, scale, block_size, glu, fp8_dtype)
     from mstar.utils import dense_fp8
 
-    return dense_fp8.linear(x, weight, scale, block_size, glu)
+    return dense_fp8.linear(x, weight, scale, block_size, glu, fp8_dtype)
 
 
 class Fp8Linear(nn.Module):
@@ -105,6 +121,8 @@ class Fp8Linear(nn.Module):
             torch.empty(_ceil_div(self.out_features, bo), _ceil_div(self.in_features, bi),
                         dtype=torch.float32),
             requires_grad=False)
+        # the e4m3 format of the weight bytes: the checkpoint's, or the GPU's after loading
+        self.fp8_dtype = FP8_DTYPE
         self._attach_weight_loaders()
 
     def _attach_weight_loaders(self) -> None:
@@ -120,6 +138,9 @@ class Fp8Linear(nn.Module):
     def _load(self, row_unit: int, col_unit: int, param: nn.Parameter,
               loaded: torch.Tensor, shard_id: int | None = None) -> None:
         """Copy this rank's slice of a full checkpoint tensor (fp8 weight or its scales)."""
+        if self.fp8_dtype != FP8_DTYPE:
+            raise RuntimeError("an fp8 linear converted to its GPU's format at load can't take "
+                               "checkpoint (e4m3fn) tensors again")
         if param is self.weight:
             if loaded.dtype not in (FP8_DTYPE, torch.uint8):
                 raise TypeError(
@@ -144,7 +165,7 @@ class Fp8Linear(nn.Module):
 
     def forward(self, x: torch.Tensor, glu: bool = False) -> torch.Tensor:
         y = fp8_block_linear(x, self.weight, self.weight_scale_inv, self.block_size, glu,
-                             use_reference=self.reference)
+                             use_reference=self.reference, fp8_dtype=self.fp8_dtype)
         if self.reduce_results and self.tp_size > 1:
             y = self.comm_group.all_reduce(y)
         return y
@@ -154,6 +175,9 @@ class Fp8Linear(nn.Module):
             from mstar.utils import dense_fp8  # registers the op before any compile
 
             dense_fp8.reserve(device)
+        if not self.reference:
+            self.fp8_dtype = native_fp8_(self.weight.data, self.weight_scale_inv.data,
+                                         self.fp8_dtype, device)
 
     def release(self) -> None:
         """Drop the storage (the absorbed MLA fuses its sources); keep the Parameters."""

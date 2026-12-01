@@ -3836,11 +3836,12 @@ on a shared component gets them without code of its own: the component looks its
 per process and keeps the default config where no table has it, and the server logs the sweep
 command for that shape (``kernel table: no moe_gemm bfloat16 E=128,N=1536,K=2048,top_k=8 ...``).
 A block-fp8 dense linear (``fp8_linear``, ``mstar/utils/dense_fp8.py``) takes its kernel per token
-count the same way: the w8a16 Triton kernel, FlashInfer's or cuBLAS's block-scale GEMM, where the
-GPU's row names one that runs there. A cacheless self-attention (``ragged_attention``) takes its
-kernel per head geometry and longest query segment: torch's cuDNN SDPA or one of FlashInfer's
-ragged backends. A table can also be named for an architecture (``sm_103.json``) rather than one
-GPU model, for rows that hold on every GPU of it; the sweep's ``--arch`` writes that file.
+count the same way: the w8a16 or W8A8 Triton kernel, FlashInfer's or cuBLAS's block-scale GEMM,
+where the GPU's row names one that runs there. A cacheless self-attention (``ragged_attention``)
+takes its kernel per head geometry and longest query segment: torch's cuDNN SDPA or one of
+FlashInfer's ragged backends. A table can also be named for an architecture (``sm_103.json``)
+rather than one GPU model, for rows that hold on every GPU of it; the sweep's ``--arch`` writes
+that file.
 
 ``python -m benchmark.kernels.sweep`` times the candidates at those shapes on one GPU, checks
 each against a reference output, and writes the winners with where they were measured.

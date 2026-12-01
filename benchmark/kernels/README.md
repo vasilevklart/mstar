@@ -105,5 +105,6 @@ gets faster on a GPU without a change to model code.
   numeric last row and a `"*"` row naming `flashinfer`, the resource's default; a sweep writes
   its last bucket's winner as `"*"`, so bound such an entry by hand.
 - `fp8_linear`: the block-fp8 dense linear's kernel by token count (`mstar.utils.dense_fp8`:
-  `w8a16`, `flashinfer` or `cublas`; `--shape N=...,K=...,glu=0|1`, N per half with glu). Tables
-  only for now: its sweep is not ported.
+  `w8a16`, `triton_w8a8`, `flashinfer` or `cublas`; `--shape N=...,K=...,glu=0|1`, N per half
+  with glu), keyed by the weights' e4m3 format (`float8_e4m3fnuz` on a gfx942, which loads them
+  so; `gfx942.json`). Tables only for now: its sweep is not ported.

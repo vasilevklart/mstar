@@ -39,9 +39,11 @@ from mstar.model.components.fp8_linear import (
     dense_fp8_block,
     fp8_block_linear,
     fp8_reference,
+    native_fp8_,
 )
 from mstar.model.components.norm import RMSNorm
 from mstar.utils import mla_prep
+from mstar.utils.fp8_block import FP8_DTYPE
 from mstar.utils.mla_latent_norm import mla_latent_norm, mla_latent_norm_available
 
 
@@ -137,6 +139,7 @@ class MLAAttention(nn.Module):
             self.register_buffer("w_vc", None, persistent=False)  # (H_local, Dv,    L)
             self.register_buffer("fused_qkv_a_proj_weight", None, persistent=False)  # (q_lora+L+Drope, hidden)
             self.register_buffer("fused_qkv_a_proj_scale_inv", None, persistent=False)  # dense_fp8
+            self.fused_qkv_a_fp8_dtype = FP8_DTYPE  # its bytes' e4m3 format (native_fp8_)
             self.lora_unservable = dict.fromkeys(
                 self._ABSORBED_SOURCE_PROJS, "folded into the absorbed MLA weights at load (mla_absorb)")
         # engine-built, bound once at load (bind_resources)
@@ -261,7 +264,8 @@ class MLAAttention(nn.Module):
         else:
             fused = fp8_block_linear(hidden_states, self.fused_qkv_a_proj_weight,
                                      self.fused_qkv_a_proj_scale_inv, self.fp8_block,
-                                     use_reference=self.fp8_reference)
+                                     use_reference=self.fp8_reference,
+                                     fp8_dtype=self.fused_qkv_a_fp8_dtype)
         if (self.mla_fused_prep and (self._attends_written or not self._selects(**sparse))
                 and fused.is_cuda and fused.dtype == torch.bfloat16):
             attn_latent = self._fused_prep_and_attend(fused, hidden_states, position_ids, **sparse)
@@ -298,7 +302,8 @@ class MLAAttention(nn.Module):
         else:
             fused = fp8_block_linear(hidden_states, self.fused_qkv_a_proj_weight,
                                      self.fused_qkv_a_proj_scale_inv, self.fp8_block,
-                                     use_reference=self.fp8_reference)
+                                     use_reference=self.fp8_reference,
+                                     fp8_dtype=self.fused_qkv_a_fp8_dtype)
         if self.qk_rope_head_dim == 0:
             q_c, latent = self._latent_rows(fused)
             q_nope = self.q_b_proj(q_c).view(n, h, self.qk_head_dim)
@@ -471,7 +476,8 @@ class MLAAttention(nn.Module):
         then release the source weights the absorbed forward never reads."""
         if not self.mla_absorb:
             return
-        del device  # protocol arg; kv_b_proj.weight already carries the right device
+        # the weights are on the device already; it names the fp8 format the fused q_a / kv_a run in
+        device = self.kv_b_proj.weight.device if device is None else torch.device(device)
         if self.absorbed_sources_released:
             return  # fused and freed already: nothing left to fold from
         # detached: derived inference buffers, which need no autograd graph (and bmm's out=
@@ -494,6 +500,10 @@ class MLAAttention(nn.Module):
             self.fused_qkv_a_proj_scale_inv = torch.cat(
                 [self.q_a_proj.weight_scale_inv, self.kv_a_proj_with_mqa.weight_scale_inv],
                 dim=0).contiguous()
+            fmt = self.q_a_proj.fp8_dtype
+            assert fmt == self.kv_a_proj_with_mqa.fp8_dtype, "q_a and kv_a bytes in two formats"
+            self.fused_qkv_a_fp8_dtype = fmt if self.fp8_reference else native_fp8_(
+                self.fused_qkv_a_proj_weight, self.fused_qkv_a_proj_scale_inv, fmt, device)
         self._release_absorbed_sources()
 
     @property
