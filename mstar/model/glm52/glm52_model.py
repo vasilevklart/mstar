@@ -224,7 +224,7 @@ class Glm52Model(ByteLevelTextOutput, Model):
                 resource_key=ATTN_RESOURCE, nodes=nodes,
                 config=AttentionConfig(
                     kv_cache=KV_RESOURCE,
-                    # the platform's MLA kernels: FlashInfer's on NVIDIA, AITER's on AMD
+                    # the platform's MLA kernel: FlashInfer's on NVIDIA, Triton's on AMD
                     backend=AttnBackend.AUTO,
                     sm_scale=self.config.softmax_scale,
                 ),
