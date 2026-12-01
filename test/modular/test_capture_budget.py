@@ -36,7 +36,7 @@ from mstar.engine.accelerator_graph_runner import (
     plan_captures,
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, SubmoduleStep
-from mstar.platforms.compile import CompileRefused
+from mstar.platforms.compile import CompileRefusedError
 from mstar.testing_utils.engine import make_engine, make_mgmt
 
 _GIB = 2**30
@@ -834,7 +834,7 @@ class _StubPlannedRunner:
         if spec.bucket in self.failing:
             raise RuntimeError("out of memory")
         if spec.bucket in self.refusing_always or (spec.bucket in self.refusing and not forwards):
-            raise CompileRefused("a compiled forward met a shape its trace has not compiled")
+            raise CompileRefusedError("a compiled forward met a shape its trace has not compiled")
         return spec.bucket
 
     @contextmanager
@@ -931,8 +931,8 @@ def test_a_refusal_raised_over_is_still_a_refusal():
     """A capture that ends with forked work still out raises its own error, over the refusal."""
     try:
         try:
-            raise CompileRefused("a compiled forward met a shape its trace has not compiled")
-        except CompileRefused:
+            raise CompileRefusedError("a compiled forward met a shape its trace has not compiled")
+        except CompileRefusedError:
             raise RuntimeError("operation not permitted when stream is capturing")  # noqa: B904
     except RuntimeError as e:
         assert accelerator_graph_runner._refused(e)

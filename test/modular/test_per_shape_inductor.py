@@ -145,7 +145,7 @@ def test_a_new_shape_where_recompiles_are_refused_raises(stack):
         compiled(*_inputs(BUCKETS[0]))
         with torch.compiler.set_stance("fail_on_recompile"):
             compiled(*_inputs(BUCKETS[0]))
-            with pytest.raises(platform_compile.CompileRefused, match="its trace has not compiled"):
+            with pytest.raises(platform_compile.CompileRefusedError, match="its trace has not compiled"):
                 compiled(*_inputs(BUCKETS[1]))
 
 
@@ -164,7 +164,7 @@ def test_a_shape_a_later_trace_took_compiles_on_one_eager_call(stack):
         # the widest first, as capture sizing orders them
         for width in (32, 8, 16):
             compiled(columns[:, :width], weight)
-        with torch.compiler.set_stance("fail_on_recompile"), pytest.raises(platform_compile.CompileRefused):
+        with torch.compiler.set_stance("fail_on_recompile"), pytest.raises(platform_compile.CompileRefusedError):
             compiled(columns[:, :32], weight)
         compiled(columns[:, :32], weight)
         with torch.compiler.set_stance("fail_on_recompile"):
@@ -187,7 +187,7 @@ def test_a_refused_capture_captures_after_one_eager_call(stack):
         def widest():
             return compiled(columns[:, :32], weight)
 
-        with pytest.raises(platform_compile.CompileRefused):
+        with pytest.raises(platform_compile.CompileRefusedError):
             capture_into_graph(widest, pool, device, None)
         widest()
         graph, out = capture_into_graph(widest, pool, device, None)

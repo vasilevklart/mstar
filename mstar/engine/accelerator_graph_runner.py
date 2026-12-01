@@ -45,7 +45,7 @@ from mstar.model.submodule_base import (
 )
 from mstar.platforms import current_platform
 from mstar.platforms.compile import (
-    CompileRefused,
+    CompileRefusedError,
     compile_per_shape,
     deterministic_inductor_options,
     with_inductor_overrides,
@@ -448,7 +448,7 @@ _CAPTURED, _REFUSED, _FAILED = 0, 1, 2
 def _refused(error: BaseException) -> bool:
     """Whether ``error`` is a compiled forward's refusal to compile inside a capture, or was raised over one: a
     capture that ends with forked work still out raises its own error in its place."""
-    return isinstance(error, CompileRefused) or isinstance(error.__context__, CompileRefused)
+    return isinstance(error, CompileRefusedError) or isinstance(error.__context__, CompileRefusedError)
 
 
 def _tensor_bytes(value: Any) -> int:
