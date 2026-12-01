@@ -1428,8 +1428,10 @@ class AcceleratorGraphRunner:
             self._graph_backend.set_device()
             self._graph_backend.synchronize()
             peak = returned = 0
-            what = f"AcceleratorGraphRunner[{self._submodule_name}] {spec}"
-            for _ in _measured_forwards(forwards, self._agree_compiled if measured else None, what):
+            agree, what = None, ""
+            if measured:
+                agree, what = self._agree_compiled, f"AcceleratorGraphRunner[{self._submodule_name}] {spec}"
+            for _ in _measured_forwards(forwards, agree, what):
                 # the last forward's peak, not the first's: that one may compile and autotune
                 live = torch.accelerator.memory_allocated(self._device)
                 torch.accelerator.reset_peak_memory_stats(self._device)
@@ -2419,8 +2421,11 @@ class PiecewiseAcceleratorGraphRunner:
             self._plan(step, shape)
             self._graph_backend.synchronize()
             warm_outputs, peak = None, 0
-            what = f"PiecewiseAcceleratorGraphRunner[{self._label}] bs={shape.bs} total_tokens={shape.total_tokens}"
-            for _ in _measured_forwards(forwards, self._agree_compiled if measured else None, what):
+            agree, what = None, ""
+            if measured:
+                agree = self._agree_compiled
+                what = f"PiecewiseAcceleratorGraphRunner[{self._label}] bs={shape.bs} total_tokens={shape.total_tokens}"
+            for _ in _measured_forwards(forwards, agree, what):
                 # as in `AcceleratorGraphRunner._warmed`
                 live = torch.accelerator.memory_allocated(self._device)
                 torch.accelerator.reset_peak_memory_stats(self._device)
