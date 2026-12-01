@@ -11,6 +11,7 @@ def _mtp_model() -> Glm5NextModel:
 
 @pytest.mark.parametrize("kwargs", [
     {"temperature": 0.7}, {"repetition_penalty": 1.1}, {"repetition_penalty": 0.9},
+    {"no_repeat_ngram_size": 3},  # the verify and drafts bypass the sampler's ban
 ])
 def test_process_prompt_refuses_sampling_under_mtp(kwargs):
     with pytest.raises(ValueError, match="greedy only"):

@@ -202,6 +202,18 @@ def test_the_prompt_joins_in_order_and_a_rebuild_adds_nothing():
     assert not res._ngram_rids and "a" not in res._ngram._rid_to_slot
 
 
+def test_a_sampler_of_several_draws_a_step_refuses_the_ban():
+    """Each draw would join the sequence as a token of its own."""
+    from mstar.engine.state import Sampler, SampleSettings
+    from mstar.engine.state.adapters import sampling_configs
+
+    sampler = Sampler("s", nodes={"cp"}, vocab_size=8, draws=2, ngram_history=16)
+    with pytest.raises(ValueError, match="draws is 2"):
+        sampling_configs({"s": SampleSettings(no_repeat_ngram_size=3)}, [sampler])
+    one = Sampler("s", nodes={"cp"}, vocab_size=8, ngram_history=16)
+    assert sampling_configs({"s": SampleSettings(no_repeat_ngram_size=3)}, [one])["s"].no_repeat_ngram_size == 3
+
+
 def test_defaults_that_ban_give_the_sampler_room_for_them(tmp_path):
     from mstar.model.components.request_kwargs import NGRAM_HISTORY, ngram_history, sampler_capabilities
     from mstar.model.utils import load_generation_defaults
@@ -275,6 +287,18 @@ def test_a_long_ngram_over_the_ocr_window():
     assert want == {loop[len(seq) % 12]}
     for r in range(2):
         assert set(torch.nonzero(logits[r] == float("-inf")).flatten().tolist()) == want
+
+
+@needs_cuda
+def test_a_prompt_id_past_the_logits_bans_nothing():
+    """A placeholder id the head doesn't score (an image pad past a sliced vocabulary)."""
+    dev, vocab = torch.device("cuda"), 1000
+    seq = [7, 5000, 7, 5000, 7]
+    rows = _rows([seq], [2], [0], 64, dev)
+    logits = torch.zeros(1, vocab, device=dev)
+    ban = ban_ngrams(logits, rows)
+    assert not torch.isinf(logits).any() and int(ban.ends[0]) == 4
+    assert (ban.ids[0, :4] == -1).all()
 
 
 # ── GPU: the resource, eager and captured, on a looping toy model ───────

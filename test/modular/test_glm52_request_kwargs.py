@@ -198,7 +198,7 @@ def test_a_request_without_max_tokens_runs_to_the_window():
     assert _intake(m, {}) == 8192
 
 
-@pytest.mark.parametrize("kwargs", [{"temperature": 0.7}, {"repetition_penalty": 1.1}])
+@pytest.mark.parametrize("kwargs", [{"temperature": 0.7}, {"repetition_penalty": 1.1}, {"no_repeat_ngram_size": 3}])
 def test_mtp_refuses_sampling_it_cannot_serve_in_process_prompt(kwargs):
     with pytest.raises(ValueError, match="greedy only"):
         _model(mtp_num_draft_tokens=2).process_prompt("Hi", ["text"], ["text"], **kwargs)

@@ -594,7 +594,8 @@ def sampling_configs(
     configs: Mapping[str, ResourceReqConfig | SampleSettings], declarations: Sequence[Array | Sampler | SeqShard],
 ) -> dict[str, ResourceReqConfig]:
     """``configs`` with each `SampleSettings` as today's `SamplingReqConfig`. A name no sampler declares fails the
-    request, and so do log-probs on a sampler with ``draws`` above 1, which take one token per step."""
+    request, and so do log-probs and the n-gram ban on a sampler with ``draws`` above 1, which take one token per
+    step."""
     samplers = {declared.name: declared for declared in declarations if isinstance(declared, Sampler)}
     converted = dict(configs)
     for name, settings in configs.items():
@@ -606,6 +607,9 @@ def sampling_configs(
         if settings.return_logprobs and sampler.draws > 1:
             raise ValueError(f"Sampler {name!r}: return_logprobs, and draws is {sampler.draws}; log-probs take one "
                              "token per step")
+        if settings.no_repeat_ngram_size and sampler.draws > 1:
+            raise ValueError(f"Sampler {name!r}: no_repeat_ngram_size, and draws is {sampler.draws}; the n-gram ban "
+                             "takes one token per step")
         converted[name] = SamplingReqConfig(**asdict(settings))
     return converted
 

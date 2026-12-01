@@ -339,10 +339,11 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         if self.config.mtp_num_draft_tokens > 0:
             # MTP verifies by argmax; refused here, it is the client's 400 rather than a
             # worker's 500
-            if sampling.temperature != 0 or sampling.repetition_penalty != 1:
+            if sampling.temperature != 0 or sampling.repetition_penalty != 1 or sampling.no_repeat_ngram_size:
                 raise ValueError(
                     f"MTP drafting is greedy only (temperature={sampling.temperature}, "
-                    f"repetition_penalty={sampling.repetition_penalty}); serve with mtp_num_draft_tokens: 0"
+                    f"repetition_penalty={sampling.repetition_penalty}, "
+                    f"no_repeat_ngram_size={sampling.no_repeat_ngram_size}); serve with mtp_num_draft_tokens: 0"
                 )
 
         if self._tokenizer_mode == "byte":

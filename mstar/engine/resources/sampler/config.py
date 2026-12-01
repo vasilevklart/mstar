@@ -258,7 +258,7 @@ class SamplerStep(ResourceStep):
     # False turns top-k/top-p off for this step (e.g. a TTS's first code).
     # Captured graphs bake it: declare it the same way on every step of a walk.
     apply_filters: bool = True
-    # rid -> prefill tokens for the repetition penalty
+    # rid -> prefill tokens for the repetition penalty and the n-gram ban
     prefill_tracked_tokens: dict[str, torch.Tensor] = field(default_factory=dict)
     # Rows whose sampled token is kept; None keeps every row. A dropped row
     # still draws, but its RNG offset and seen-token mask are not committed.

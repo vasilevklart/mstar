@@ -43,13 +43,14 @@ class NGramBan(NamedTuple):
 def _ngram_ban_kernel(
     logits_ptr, stride_b, stride_v,
     hist_ptr, hist_stride, count_ptr, size_ptr, window_ptr, exempt_ptr,
-    ids_ptr, saved_ptr, ends_ptr,
+    ids_ptr, saved_ptr, ends_ptr, V,
     H: tl.constexpr, NUM_EXEMPT: tl.constexpr, BLOCK: tl.constexpr,
 ):
     """One row. Its span is its last min(count, H, window or H) tokens; each
     n-gram ending at j inside it whose first n - 1 tokens are the row's last
     n - 1 bans token j. Ids and logits are saved before any is overwritten,
-    so a token banned twice is saved as it was."""
+    so a token banned twice is saved as it was. A prompt id past the logits'
+    width (a placeholder the head doesn't score) bans nothing."""
     row = tl.program_id(0)
     n = tl.load(size_ptr + row)
     total = tl.load(count_ptr + row)
@@ -73,6 +74,7 @@ def _ngram_ban_kernel(
             prev = tl.load(hist + (j - 1 - d) % H, mask=alive, other=-1)
             alive = alive & (prev == tl.load(hist + (total - 1 - d) % H))
         tok = tl.load(hist + j % H, mask=alive, other=-1)
+        alive = alive & (tok < V)
         for e in tl.static_range(NUM_EXEMPT):
             alive = alive & (tok != tl.load(exempt_ptr + e))
         tl.store(ids + k, tl.where(alive, tok, -1), mask=k < ends)
@@ -126,7 +128,7 @@ def ban_ngrams(logits: torch.Tensor, rows: NGramRows) -> NGramBan:
             logits, logits.stride(0), logits.stride(1),
             rows.tokens, rows.tokens.stride(0), rows.count, rows.size, rows.window,
             exempt if exempt is not None else rows.count,  # a placeholder pointer
-            ids, saved, ends,
+            ids, saved, ends, logits.shape[1],
             H=history, NUM_EXEMPT=0 if exempt is None else exempt.numel(), BLOCK=_BLOCK, num_warps=4,
         )
     return NGramBan(ids, saved, ends)

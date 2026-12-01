@@ -312,11 +312,13 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         # not `or`: an explicit repetition_penalty of 0 must not read as unset
         temperature = 0.0 if cfg.temperature is None else cfg.temperature
         penalty = 1.0 if cfg.repetition_penalty is None else cfg.repetition_penalty
-        if temperature > 0.0 or penalty != 1.0:
+        # the drafts and the verify bypass the sampler, and its n-gram ban with it
+        if temperature > 0.0 or penalty != 1.0 or cfg.no_repeat_ngram_size:
             raise RuntimeError(
                 f"request {fwd_info.request_id}: MTP drafting is greedy only "
                 f"(temperature={cfg.temperature}, "
-                f"repetition_penalty={cfg.repetition_penalty}); serve it with "
+                f"repetition_penalty={cfg.repetition_penalty}, "
+                f"no_repeat_ngram_size={cfg.no_repeat_ngram_size}); serve it with "
                 "mtp_num_draft_tokens: 0"
             )
 

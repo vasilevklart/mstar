@@ -240,6 +240,7 @@ class WhisperModel(Model):
             Sampler(
                 SAMPLER, nodes={DECODER_NODE}, vocab_size=c.vocab_size,
                 penalty=capabilities["enable_repetition_penalty"], min_p=capabilities["enable_min_p"],
+                ngram_history=capabilities["no_repeat_ngram_history"],
             ),
         ]
 

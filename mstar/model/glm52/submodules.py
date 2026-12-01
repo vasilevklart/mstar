@@ -329,13 +329,15 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
             rid = fwd_info.rid_handle
             sampling = fwd_info.resource_configs[SAMPLER_RESOURCE]
             # greedy only: the drafts and the verify bypass the sampler, so a temperature
-            # would be ignored, and a repetition penalty would move even the prefill's argmax
-            if sampling.temperature != 0 or sampling.repetition_penalty != 1:
+            # or an n-gram ban would be ignored, and a repetition penalty would move even
+            # the prefill's argmax
+            if sampling.temperature != 0 or sampling.repetition_penalty != 1 or sampling.no_repeat_ngram_size:
                 raise RuntimeError(
                     f"request {fwd_info.request_id}: MTP speculative decoding is greedy-only "
                     f"but the request asks for temperature={sampling.temperature}, "
-                    f"repetition_penalty={sampling.repetition_penalty}. Send "
-                    "temperature=0 without a penalty, or serve a k=0 config."
+                    f"repetition_penalty={sampling.repetition_penalty}, "
+                    f"no_repeat_ngram_size={sampling.no_repeat_ngram_size}. Send "
+                    "temperature=0 without a penalty or a ban, or serve a k=0 config."
                 )
             # capped by the prefill's context-limit clamp once that has run
             self._mtp_max_tokens[rid] = min(

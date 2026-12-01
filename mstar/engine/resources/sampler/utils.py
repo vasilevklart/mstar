@@ -1108,9 +1108,12 @@ class GenerationHistory:
 class TokenHistory(GenerationHistory):
     """Each banning request's sequence for the n-gram ban (`ngram.py`), its
     prompt included and in order: ``count`` is its length so far, and position
-    p of it sits at ``p % window`` of its ring. The prompt joins on the host's
-    side (``extend``), each drawn token in the draw (``unban_ngrams``); the slots
-    and the graph path's round trip are `GenerationHistory`'s."""
+    p of it sits at ``p % window`` of its ring (``window`` is the ring's length,
+    the node's ``no_repeat_ngram_history``, not a request's window). The prompt
+    joins on the host's side (``extend``), each drawn token in the draw
+    (``unban_ngrams``); the slots and the graph path's round trip are
+    `GenerationHistory`'s. A request that doesn't ban takes no slot: its rows
+    read and write the scratch row, which only rows that ban nothing read."""
 
     TOKEN_DTYPE = torch.int32
 

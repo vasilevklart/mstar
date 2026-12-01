@@ -398,8 +398,8 @@ class SamplerResource(Resource):
         cache serves whole runs no plan, so its tokens are kept until the next
         walk that does.
 
-        The generation history needs nothing here: it counts generated tokens
-        only, and a cached prefix is prompt.
+        The n-gram ban's sequences take them too, ahead of the step's own
+        (`_track_prompts`); the generation history counts generated tokens only.
         """
         del node_name, graph_walk
         # a walk that prefills from embeddings has no ids to keep
