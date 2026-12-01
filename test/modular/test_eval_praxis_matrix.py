@@ -171,9 +171,10 @@ def test_positronic_probe_checks_warm_reset_and_phase_latency(tmp_path):
             obs = frame["observation"]
             seen.append(obs)
             count = 21 if len(seen) in (1, 4) else 24
-            command = {"robot_command": {"type": "cartesian_pos", "pose": np.arange(12, dtype=np.float32)},
-                       "target_grip": 0.5}
-            await ws.send_bytes(pack({"result": [command] * count}))
+            # a pose per row and a grip per phase, so a row saved out of place shows
+            commands = [{"robot_command": {"type": "cartesian_pos", "pose": np.arange(12, dtype=np.float32) + i},
+                         "target_grip": len(seen) / 10} for i in range(count)]
+            await ws.send_bytes(pack({"result": commands}))
         return ws
 
     async def run():
@@ -194,4 +195,8 @@ def test_positronic_probe_checks_warm_reset_and_phase_latency(tmp_path):
     metrics = _suite("praxis_positronic").score([Item(id="000")], [row], 2.0, tmp_path / "saved")
     assert all(metrics[f"{phase}_p50_s"] > 0 for phase in ("cold", "warm1", "warm2", "reset"))
     assert metrics["call_per_s"] == 2.0
-    assert checks.saved(tmp_path / "saved", tmp_path / "saved")["action_max_abs_diff"] == 0
+    # the saved actions, as the comparison reads them: each row its pose, then its phase's grip
+    saved = checks.load(tmp_path / "saved" / "000.f32").reshape(90, 13)
+    rows = np.concatenate([np.arange(n) for n in (21, 24, 24, 21)])
+    assert (saved[:, :12] == np.arange(12, dtype=np.float32) + rows[:, None]).all()
+    assert (saved[:, 12] == np.repeat(np.float32([0.1, 0.2, 0.3, 0.4]), [21, 24, 24, 21])).all()
