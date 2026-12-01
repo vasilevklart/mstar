@@ -127,6 +127,10 @@ class PagedDSAManager(Resource):
     """`PagedDSASpec`: a grouped TopK's keys and pooled keys on the pages of the latent pool ``config.kv_cache``, or,
     with no key layers, a latent Window's reach over that pool."""
 
+    # a captured step selects (and a window cuts) always, so the latent reads it serves attend through it, and the
+    # MLA resource's plan has no captured reader
+    selects_when_captured = True
+
     @classmethod
     def build(cls, spec: PagedDSASpec, info: EngineResourceInfo):
         kv = info.dependency(spec.config.kv_cache).config
