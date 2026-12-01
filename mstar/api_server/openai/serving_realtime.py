@@ -600,12 +600,15 @@ def content_event(kind: str, response_id: str, item_id: str, **fields) -> dict:
 
 
 # How much a transcription socket's messages may come to while a step decodes
-# before it is read no more (mstar-server's `HELD_BYTES`)
+# before it is read no more (mstar-server's `HELD_BYTES`), each counted with
+# `HELD_OVERHEAD` for what holding it costs, so empty ones count too
 HELD_BYTES = 1 << 20
+HELD_OVERHEAD = 64
 
 
 def _message_bytes(message: dict) -> int:
-    return len(message.get("text") or message.get("bytes") or b"")
+    text = message.get("text")
+    return HELD_OVERHEAD + (len(text.encode()) if text is not None else len(message.get("bytes") or b""))
 
 
 async def _events(receive, send):

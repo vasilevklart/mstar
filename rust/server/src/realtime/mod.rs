@@ -577,15 +577,18 @@ struct Realtime {
 }
 
 /// How much a transcription socket's frames may come to while a step decodes
-/// before it is read no more (the Python route's `HELD_BYTES`).
+/// before it is read no more (the Python route's `HELD_BYTES`), each counted
+/// with `HELD_OVERHEAD` for what holding it costs, so empty ones count too.
 const HELD_BYTES: usize = 1 << 20;
+const HELD_OVERHEAD: usize = 64;
 
 fn frame_bytes(frame: &Frame) -> usize {
-    match frame {
-        Some(Ok(Message::Text(t))) => t.len(),
-        Some(Ok(Message::Binary(b))) => b.len(),
-        _ => 0,
-    }
+    HELD_OVERHEAD
+        + match frame {
+            Some(Ok(Message::Text(t))) => t.len(),
+            Some(Ok(Message::Binary(b) | Message::Ping(b) | Message::Pong(b))) => b.len(),
+            _ => 0,
+        }
 }
 
 /// Read `socket` while a step decodes, keeping each frame in `early` for after
