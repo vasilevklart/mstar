@@ -1,7 +1,8 @@
-"""Loading a Gemma 4 checkpoint's text stack into this one.
+"""Loading a Gemma 4 checkpoint's text stack and vision tower into this one.
 
-The text stack sits under ``model.language_model`` (the vision and audio towers
-beside it aren't loaded); the LM head is tied to the embedding, so the
+The text stack sits under ``model.language_model``, the vision tower under
+``model.vision_tower`` and its projection under ``model.embed_vision`` (the
+audio tower isn't loaded); the LM head is tied to the embedding, so the
 checkpoint has none. The separate q/k/v and gate/up load into their fused
 parameters (the global layers have no ``v_proj``). 26B-A4B stores each layer's
 experts fused, ``experts.gate_up_proj`` ``(E, 2I, H)`` and ``experts.down_proj``
@@ -10,6 +11,7 @@ each expert's slice for this rank.
 """
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
@@ -21,6 +23,7 @@ from mstar.model.loader.base import StackedParamRule, load_weights_into
 from mstar.model.loader.iterators import iter_safetensors_shards
 
 _TEXT_PREFIX = "model.language_model."
+_VISION = ("model.vision_tower.", "model.embed_vision.")
 
 
 def _stacked(num_experts: int | None) -> list[StackedParamRule]:
@@ -80,6 +83,26 @@ def text_name_remapper(k_eq_v_layers: frozenset[int]) -> Callable[[str], str | N
     return remap
 
 
+_VISION_STACKED = [
+    StackedParamRule(".self_attn.qkv", f".self_attn.{shard}_proj", shard) for shard in ("q", "k", "v")
+] + [StackedParamRule(".mlp.gate_up", f".mlp.{shard}_proj", shard) for shard in ("gate", "up")]
+
+
+def vision_name_remapper(name: str) -> str | None:
+    """The tower's names in `Gemma4VisionTower`: the patch embedder's and the encoder's prefixes
+    and the clippable linears' ``.linear`` dropped, ``embed_vision``'s projection at the top."""
+    for prefix in _VISION:
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+            break
+    else:
+        return None
+    for drop in ("patch_embedder.", "encoder."):
+        if name.startswith(drop):
+            name = name[len(drop):]
+    return name.replace(".linear.", ".")
+
+
 def load_text_weights(
     model: nn.Module, path: str | Path, config: Gemma4TextConfig, device: torch.device | str = "cpu",
 ) -> set[str]:
@@ -122,3 +145,18 @@ def _checked(
                     f"{heads} heads of {head_dim}: ({heads * head_dim}, {config.hidden_size})"
                 )
         yield name, tensor
+
+
+def load_vision_weights(model: nn.Module, path: str | Path, device: torch.device | str = "cpu") -> set[str]:
+    """Fill every parameter of ``model`` (a `Gemma4VisionTower`), or raise."""
+    weights = itertools.chain.from_iterable(
+        iter_safetensors_shards(Path(path), device=device, prefix=prefix) for prefix in _VISION
+    )
+    return load_vision_tensors(model, weights)
+
+
+def load_vision_tensors(model: nn.Module, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+    """`load_vision_weights` from ``(checkpoint name, tensor)`` pairs."""
+    return load_weights_into(
+        model, weights, stacked_params=_VISION_STACKED, name_remapper=vision_name_remapper, strict=True,
+    )
