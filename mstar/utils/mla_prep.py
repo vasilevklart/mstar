@@ -35,6 +35,12 @@ def _pdl(device: torch.device) -> bool:
     return _PDL[device]
 
 
+def _launch(pdl: bool) -> dict:
+    """The launch keyword for ``pdl``: ``launch_pdl`` is an option of NVIDIA's Triton backend
+    only, and a HIP build's JIT refuses it whatever its value (``_pdl`` is False there)."""
+    return {} if torch.version.hip is not None else {"launch_pdl": pdl}
+
+
 @triton.jit
 def _sum_squares(row, W: tl.constexpr):
     """fp32 sum of ``row[:W] ** 2`` in FlashInfer rmsnorm's order."""
@@ -127,7 +133,7 @@ def q_norm(fused: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tenso
         _q_norm_kernel[(T,)](
             fused, fused.stride(0), weight.to(fused.dtype), out, eps,
             Q=Q, QP=triton.next_power_of_2(Q), PDL=pdl, num_warps=4 if T <= 64 else 1,
-            launch_pdl=pdl)
+            **_launch(pdl))
     return out
 
 
@@ -164,5 +170,5 @@ def kv_write_q_rope(
             q, q.stride(0), q.stride(1), q_pe,
             Q=fused.shape[1] - L - R, L=L, LP=triton.next_power_of_2(L), R=R,
             NOPE=q.shape[2] - R, H=H, HP=triton.next_power_of_2(H), PDL=pdl, num_warps=1,
-            launch_pdl=pdl)
+            **_launch(pdl))
     return q_pe
