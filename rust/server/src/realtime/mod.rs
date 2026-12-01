@@ -371,7 +371,7 @@ fn tokenizer() -> Option<&'static tokenizers::Tokenizer> {
         match tokenizers::Tokenizer::from_file(path) {
             Ok(t) => Some(t),
             Err(e) => {
-                eprintln!("WARNING: realtime: cannot load the model's tokenizer from {path}: {e}; partials hold nothing back");
+                eprintln!("WARNING: realtime: cannot load the model's tokenizer from {path}: {e}; every step decodes from scratch, so deltas wait for the commit");
                 None
             }
         }
@@ -894,12 +894,21 @@ impl Realtime {
         let chunks = (chunk_len as f64 / self.s.chunk_samples() as f64).round_ties_even() as i64;
         self.s.chunk_id += chunks.max(1);
         let text = self.current_text();
-        let hold = if final_ || tok.is_none() {
+        let hold = if final_ {
             0
+        } else if self.s.chunk_id < self.s.unfixed_chunks || tok.is_none() {
+            // the next step decodes from scratch and may revise any of it, and a
+            // delta can't be taken back
+            text.chars().count()
         } else {
+            // the unstable tail, all of it while the stable part is no prefix of
+            // the text (it ends in a head the text doesn't show)
             let stable = stable_prefix(&self.s.raw_hypothesis, tok, self.s.unfixed_tokens);
             let stable_text = self.adapter.parse_transcript(&stable, &self.s.request).text;
-            text.chars().count().saturating_sub(stable_text.chars().count())
+            match text.strip_prefix(stable_text.as_str()) {
+                Some(rest) => rest.chars().count(),
+                None => text.chars().count(),
+            }
         };
         self.emit(&text, hold).await;
         let partial = event(
@@ -945,16 +954,14 @@ impl Realtime {
     }
 
     /// Send the part of `text` past what was sent, minus its last `hold`
-    /// characters; a revision that reaches into sent text is not resent.
+    /// characters. Deltas are append-only, so while a revision disagrees with
+    /// sent text nothing goes out (the partial event carries it): a client
+    /// never holds text no hypothesis had.
     async fn emit(&mut self, text: &str, hold: usize) {
-        let sent: Vec<char> = self.s.emitted.chars().collect();
-        let now: Vec<char> = text.chars().collect();
-        let stable = sent.iter().zip(&now).take_while(|(a, b)| a == b).count();
-        if stable < sent.len() {
-            self.s.emitted = now[..stable].iter().collect();
-        }
-        let done = self.s.emitted.chars().count();
-        let delta = &now[done..];
+        let Some(rest) = text.strip_prefix(self.s.emitted.as_str()) else {
+            return;
+        };
+        let delta: Vec<char> = rest.chars().collect();
         let firm: String = delta[..delta.len().saturating_sub(hold)].iter().collect();
         if !firm.is_empty() {
             self.s.emitted.push_str(&firm);

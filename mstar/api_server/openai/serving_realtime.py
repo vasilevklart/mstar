@@ -526,14 +526,6 @@ def stable_prefix(raw_text: str, tokenizer, unfixed_tokens: int) -> str:
         k += 1
 
 
-def _common_prefix_len(a: str, b: str) -> int:
-    n = min(len(a), len(b))
-    i = 0
-    while i < n and a[i] == b[i]:
-        i += 1
-    return i
-
-
 async def _run_step(api, adapter, session: RealtimeSession, prefix: str) -> str:
     """Transcribe the audio heard so far, continuing from ``prefix``; return
     the model's raw output (prefix included)."""
@@ -872,14 +864,20 @@ class RealtimeTranscription:
         # (rounded: at 24 kHz a chunk can be short by the resampler's lookahead)
         s.chunk_id += max(1, round(chunk.size / s.chunk_samples))
         text = self.current_text()
-        if final or tokenizer is None:
+        if final:
             hold = 0
+        elif s.chunk_id < s.unfixed_chunks or tokenizer is None:
+            # the next step decodes from scratch and may revise any of it, and a
+            # delta can't be taken back
+            hold = len(text)
         else:
-            # hold back the unstable tail: what the next step may still rewrite
+            # hold back the unstable tail: what the next step may still rewrite,
+            # all of it while the stable part is no prefix of the text (it ends
+            # in a head the text doesn't show, as a language detection's)
             stable_text = self.adapter.parse_transcript(
                 stable_prefix(s.raw_hypothesis, tokenizer, s.unfixed_tokens), s.request,
             ).text
-            hold = max(0, len(text) - len(stable_text))
+            hold = len(text) - len(stable_text) if text.startswith(stable_text) else len(text)
         await self.emit(text, hold)
         await self.send(server_event(
             "mstar.transcription.partial", item_id=s.item_id, text=text, chunk_id=s.chunk_id,
@@ -920,12 +918,12 @@ class RealtimeTranscription:
 
     async def emit(self, text: str, hold: int) -> None:
         """Send the part of ``text`` past what was already sent, minus the
-        last ``hold`` characters. A revision that reaches into sent text is
-        not resent — deltas are append-only — the partial event carries it."""
+        last ``hold`` characters. Deltas are append-only, so while a revision
+        disagrees with sent text nothing goes out (the partial event carries
+        it): a client never holds text no hypothesis had."""
         s = self.session
-        stable = _common_prefix_len(s.emitted, text)
-        if stable < len(s.emitted):
-            s.emitted = text[:stable]
+        if not text.startswith(s.emitted):
+            return
         delta = text[len(s.emitted):]
         firm = delta[: max(0, len(delta) - hold)]
         if firm:

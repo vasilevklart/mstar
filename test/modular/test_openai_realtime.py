@@ -249,9 +249,9 @@ def test_session_streams_partials_deltas_and_completion(client_and_stub):
 
 
 def test_revision_of_sent_text_is_not_resent():
-    """Deltas are append-only: when a new hypothesis disagrees with text
-    already sent, only the part past the common prefix goes out, and the
-    partial event carries the corrected whole."""
+    """Deltas are append-only: while a new hypothesis disagrees with text
+    already sent, nothing goes out (the partial event carries the corrected
+    whole), so a client never holds text no hypothesis had."""
     from mstar.api_server.openai.protocol import TranscriptionRequest
 
     sent: list[dict] = []
@@ -267,11 +267,11 @@ def test_revision_of_sent_text_is_not_resent():
     import asyncio
 
     asyncio.run(rt.emit("one two tree four five", hold=0))
-    assert [e["delta"] for e in sent] == ["ree four five"]
-    assert rt.session.emitted == "one two tree four five"
-    sent.clear()
-    asyncio.run(rt.emit("one two tree four five six seven", hold=len(" seven")))
-    assert [e["delta"] for e in sent] == [" six"]
+    assert sent == []
+    assert rt.session.emitted == "one two three"
+    # a hypothesis that agrees with the sent text again goes on from it
+    asyncio.run(rt.emit("one two three four five six", hold=len(" six")))
+    assert [e["delta"] for e in sent] == [" four five"]
 
 
 def test_bad_events_report_errors_but_keep_the_session(client_and_stub):

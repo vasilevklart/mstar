@@ -103,7 +103,8 @@ class _ASR:
     """The engine for both frontends: a step's text grows with the audio it heard
     and continues from its assistant prefix; language "xx" is a 400, as is a
     prompt "paths" (its error naming the upload and other paths), and a prompt
-    "boom" a 500."""
+    "boom" a 500. With a prompt "revise" its first word, "cat" in half a second
+    of audio, becomes "car" once it hears more, as a model's early guess does."""
 
     def __init__(self, upload_dir: Path):
         self.model_name = "qwen3_asr"
@@ -135,7 +136,10 @@ class _ASR:
             chunks = [_Chunk("error", b"CUDA error: device-side assert", {"status": 500})]
         else:
             head = "" if mk.get("language") else "language English<asr_text>"
-            full = head + " ".join(f"wörd{i}" for i in range(int(len(data) / rate * 2)))
+            words = [f"wörd{i}" for i in range(int(len(data) / rate * 2))]
+            if words and mk.get("initial_prompt") == "revise":
+                words[0] = "cat" if len(words) == 1 else "car"
+            full = head + " ".join(words)
             prefix = mk.get("assistant_prefix") or ""
             out = full[len(prefix):] if full.startswith(prefix) else full
             chunks = [_Chunk("text", out.encode()[i:i + 7]) for i in range(0, len(out.encode()), 7)]
@@ -279,6 +283,31 @@ def test_client_committed_items_stream_as_the_python_route(stack, monkeypatch):
     assert sum(e["type"] == "conversation.item.input_audio_transcription.completed" for e in py[0]) == 2
     # the second item's steps continue from the stable prefix of the hypothesis so far
     assert any(step["mk"].get("assistant_prefix") for step in py[1])
+
+
+@pytest.mark.parametrize("settings", [
+    # the first steps decode from scratch
+    ({"chunk_seconds": 0.5, "unfixed_tokens": 0}, {"language": "en"}),
+    # the first step's stable prefix ends inside the language head the text doesn't show
+    ({"chunk_seconds": 0.5, "unfixed_chunks": 0}, {}),
+], ids=["from-scratch", "inside-the-head"])
+def test_the_deltas_of_a_revised_hypothesis_read_as_its_transcript(stack, monkeypatch, settings):
+    """The second step revises the first's "cat" to "car" for good, so what a
+    step the next one may revise heard is held back, and the deltas a client
+    joins read as the transcript."""
+    knobs, transcription = settings
+    audio = _speech_16k()[: 16000 * 2]
+    events = [_session(mstar=knobs, input_audio_transcription={**transcription, "prompt": "revise"}),
+              *_appends(audio, 16000, 0.5), {"type": "input_audio_buffer.commit"}]
+    py, rust = _both(stack, monkeypatch, events)
+    _assert_same(py, rust)
+    kinds = [e["type"] for e in py[0]]
+    deltas = [e["delta"] for e in py[0] if e["type"] == "conversation.item.input_audio_transcription.delta"]
+    (done,) = [e for e in py[0] if e["type"] == "conversation.item.input_audio_transcription.completed"]
+    assert "".join(deltas) == done["transcript"] == "car wörd1 wörd2 wörd3"
+    # they stream with the steps, not only at the commit
+    first_delta = kinds.index("conversation.item.input_audio_transcription.delta")
+    assert first_delta < kinds.index("input_audio_buffer.committed")
 
 
 def test_24khz_input_is_resampled_alike(stack, monkeypatch):
