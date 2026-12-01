@@ -12,7 +12,7 @@ Linux with NVIDIA GPUs is the supported serving platform. AMD ROCm support is in
 | --- | --- | --- |
 | NVIDIA H100/H200 and Blackwell B200/GB200/B300 | The repository includes runs, configs, or tuned kernels for these GPUs. The model guide gives workload-specific evidence. | [Linux wheel](/installation#install-from-pypi) |
 | NVIDIA Ampere, Ada and RTX Blackwell | Support varies by model and kernel. The project records a Wan2.2 VAE memory check on an RTX 5090. | [CUDA toolkit](/installation#cuda-toolkit) |
-| AMD Instinct | ROCm support is in progress. End-to-end serving on AMD is unverified here. The AMD FlashInfer fork used by autoregressive models targets `gfx942` and `gfx950`. | [ROCm from source](/installation#rocm-flashinfer) |
+| AMD Instinct MI300X and MI325X | ROCm support is in progress. Single-GPU serving has run on an MI300X for the models [listed below](#amd-models); tensor parallelism and MI355X have not. | [ROCm from source](/installation#rocm-flashinfer) |
 | Intel XPU | BAGEL has configurations for three and seven Intel GPUs. | [XPU container](/installation#docker) |
 
 CPU-only machines can run the CPU tests. Serving requires an accelerator.
@@ -25,7 +25,57 @@ If a Blackwell `sm_100` or `sm_103` launch logs a warning about Triton’s assem
 
 ## AMD Instinct {#amd}
 
-ROCm support is in progress on main. Use a ROCm build of PyTorch and install the AMD attention libraries from the [source installation guide](/installation#rocm-flashinfer). M\* uses AITER for eligible paged, cross, and ragged attention. Windowed attention and some page sizes require AMD’s FlashInfer fork. Configs that use NVIDIA MPS to share a GPU between workers need a different placement on AMD. These ROCm changes landed on main after the 0.3.0 release.
+AMD ROCm support is in progress. It targets AMD Instinct MI300X and MI325X (`gfx942`) on ROCm 7.2, one GPU per server. Install from source as [Install on AMD ROCm](/installation#rocm-flashinfer) shows. Model code and configs are the same as on NVIDIA; the resources pick their kernels when they are built. These ROCm changes landed on main after the 0.3.0 release, and part of them is still in review.
+
+### Kernels on AMD GPUs {#amd-kernels}
+
+A resource whose `backend` is `auto`, the default, runs these on ROCm:
+
+| Resource | AMD kernel | On main |
+| --- | --- | --- |
+| RMSNorm, fused add and RMSNorm, RoPE, sampling | AMD’s FlashInfer fork | yes |
+| Paged and cross-attention | AITER’s unified attention; AMD’s FlashInfer for the cases [below](#amd-flashinfer-cases) | yes |
+| Ragged attention (encoder towers, DiT self-attention) | AITER’s `flash_attn_varlen_func` | yes |
+| Dense attention (`backend: dense`) | AITER’s `flash_attn_varlen_func` | yes |
+| Gated DeltaNet (Qwen3.5) | AITER’s chunked prefill, FlyDSL decode | in review (#686) |
+| MoE routed experts | M\*’s Triton kernels; the align op built with `hipcc`, and tuned tables for MI300X and MI325X | kernels yes (the align op falls back to PyTorch); the `hipcc` build and tables in review (#711) |
+| Decode-width linears (one or two rows) | AITER’s `wvSpltK` skinny kernel on `gfx942` | in review |
+| TP all-reduce with add and RMSNorm | AITER’s custom all-reduce, after a [rebuild](/installation#rocm-aiter-allreduce) | in review (#684), not run on AMD at TP2 or above |
+
+A backend named in the config is used as named, and one that cannot run on the platform stops the server at startup. Without AITER or AMD’s FlashInfer, the worker stops at startup and names the package to install.
+
+<span id="amd-flashinfer-cases">Paged attention needs AMD’s FlashInfer</span> at a power-of-two page size of 64 or less, for a sliding window, an `sm_scale`, a `context_parallel` cache, or a node whose steps split over SP ranks. The default page size is 128.
+
+Until #686 lands, main has no gated DeltaNet kernel on ROCm, so Qwen3.5 does not start there: the worker fails while it sizes its captures.
+
+### Models run on AMD {#amd-models}
+
+These ran on one MI300X (ROCm 7.2.0) in December 2026, on main plus the pull requests in review that each row names, with their default configs unless a row says otherwise:
+
+| Model key | Ran with | What ran |
+| --- | --- | --- |
+| `qwen3_5_0.8b`, `qwen3_5_9b` | #686 (on #684) | Text and image input, one request at a time and 16 and 64 at once. Prefix caching is off: AITER’s gated DeltaNet kernels keep no state checkpoints. Steps do not split over SP ranks. |
+| `kokoro` | #690 (on #689), and main | Speech from text on a smaller config (`compile_decoder: false`, three frame buckets, batch 1). The shipped config’s cold start searches MIOpen’s convolutions exhaustively and had not finished after 20 minutes on an MI325X; see [Reuse compiled kernels](/cold-start#compile-cache). |
+| `whisper_large_v3_turbo` | #690 (on #689), and main | Transcription of WAV uploads (Kokoro’s clips, transcribed word for word). The first start took about 15 minutes. |
+| `flux2_klein` | #690 (on #689), and main | Images from text, 1024 x 1024. The first start, compiling with empty caches, took about 18 minutes. |
+
+Earlier heads of the same changes also served Whisper large-v3, Qwen3-TTS, Orpheus, Qwen3-Omni on `configs/qwen3omni_colocated.yaml`, Z-Image-Turbo and Wan2.2 on an MI325X or MI300X in November 2026; those have not been rerun on current main. Other model keys have not run on an AMD GPU.
+
+### Not covered yet {#amd-gaps}
+
+- Tensor parallelism: no TP2 or larger config has run on an AMD GPU with the current branches.
+- MI355X (`gfx950`).
+- Video input, and audio uploads in containers other than WAV, FLAC, OGG and MP3. Those decode through torchcodec, which has no ROCm build.
+- AITER’s fused MoE kernels and speculative decoding.
+- Configs with `mps: true`, which share one GPU between workers through NVIDIA MPS.
+- The shared-memory arena: workers send tensors through files instead.
+
+### Picking GPUs and numerics {#amd-numerics}
+
+- HIP reads `HIP_VISIBLE_DEVICES` before `CUDA_VISIBLE_DEVICES`. With #689, `mstar serve --gpus 0,1` sets both on ROCm, and without `--gpus` the server refuses to start when the two name different GPUs.
+- hipBLASLt can give one row a slightly different result at another batch size, so outputs that match bit for bit between a batched and a single-row run on NVIDIA may not on ROCm. Greedy output can differ between two server processes at near-tied tokens.
+- M\* sets torch’s fp32 matmul precision to `high`, which on `gfx942` runs fp32 matmuls at reduced precision.
+- MIOpen’s split-K implicit-GEMM convolution solvers are not deterministic. With #690, the conductor turns them off on ROCm unless you set their [variables](/environment_variables#compilation).
 
 ## Intel XPU {#intel-xpu}
 

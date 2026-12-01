@@ -46,6 +46,8 @@ Keep these directories on writable persistent storage. The conductor logs the re
 | Triton kernels | `<Inductor cache>/triton` | `TRITON_CACHE_DIR` |
 | FlashInfer JIT builds | `~/.cache/flashinfer` | `FLASHINFER_WORKSPACE_BASE` (default: home) |
 | Weights | `$XDG_CACHE_HOME/huggingface` | `HF_HOME` |
+| MIOpen convolution database and kernels (ROCm) | `~/.config/miopen`, `~/.cache/miopen` | `MIOPEN_USER_DB_PATH`, `MIOPEN_CUSTOM_CACHE_DIR` |
+| AITER and FlyDSL modules (ROCm) | the AITER package, else `~/.aiter` | `AITER_JIT_DIR`, `AITER_ROOT_DIR`, `FLYDSL_RUNTIME_CACHE_DIR` ([ROCm install](/installation#rocm-flashinfer)) |
 
 `XDG_CACHE_HOME` defaults to `~/.cache`. In a container with a persistent `/cache` mount, set the paths before starting the server:
 
@@ -57,6 +59,8 @@ mstar serve qwen3_5_0.8b
 ```
 
 Use a separate compile cache for each GPU model and software stack. After a driver or `ptxas` change, choose a fresh cache or change `TORCH_COMPILE_CACHE_KEY_TAG`. On a shared filesystem, copy a matching warm cache to node-local storage at job start. Changing `HF_HOME` alone moves the weights, not the compiled kernels.
+
+On ROCm, an empty MIOpen database makes the first convolution of each size search for its kernel, so models with convolutions (vocoders, VAEs) spend much of a first start there. A model that turns on `cudnn.benchmark` while it sizes its captures, as Kokoro does, gets MIOpen’s exhaustive search, which also tunes each kernel: on an MI325X with empty caches, Kokoro’s shipped config was still sizing its captures after 20 minutes. `MIOPEN_FIND_MODE=FAST` does not skip a search the model asks for. A start from a saved MIOpen database skips the search for what it holds, so keep one copy per GPU model and per torch, HIP and Triton version, as for the Inductor cache. MIOpen’s lock files are node-local: on a home shared between nodes, give each job node-local copies and write the saved copy back from one job at a time.
 
 ## Diagnose a failed start {#startup-errors}
 

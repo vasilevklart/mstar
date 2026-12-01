@@ -110,6 +110,8 @@ Per-model knobs, read when the model or its submodule is built.
 | `TRITON_PTXAS_BLACKWELL_PATH` | torch's ptxas, when needed | Triton's variable: the ptxas it runs for sm_100 and newer. ptxas before 13.1.115 (Triton 3.7.1 bundles 13.1.80) miscompiles some integer floor divisions on sm_103. Unset, on a compute capability 10.x GPU where only torch's ptxas is new enough, the conductor points its workers at `torch/bin/ptxas` and sets `TORCH_COMPILE_CACHE_KEY_TAG`, so the compile cache does not reuse the old ptxas's kernels. An existing cache tag is preserved and suffixed with `-ptxas-blackwell-<version>`. |
 | `TORCHINDUCTOR_CACHE_DIR` | `$XDG_CACHE_HOME/mstar/torchinductor` (`~/.cache/mstar/torchinductor`) | Persistent compiled-graph and autotuning cache. Set a writable path before launch. [Compile cache](/cold-start#compile-cache) |
 | `TRITON_CACHE_DIR` | `$TORCHINDUCTOR_CACHE_DIR/triton` | Persistent Triton kernel cache. An explicit value overrides the default derived from the Inductor cache. |
+| `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC` | `0` on ROCm, with #690 | MIOpen's variable. On ROCm the conductor sets `0` unless you set it, which turns off MIOpen's split-K implicit-GEMM convolution solver: it is not deterministic, so same-seed outputs would not repeat. Other platforms leave it unset. |
+| `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_BWD_GTC_XDLOPS_NHWC` | `0` on ROCm, with #690 | The same for the backward-data solver that a `ConvTranspose1d` runs (vocoder upsamplers). |
 
 ## Worker scheduling {#worker-scheduling}
 
