@@ -1215,6 +1215,7 @@ The spec types are:
        Mamba-2 runs M*'s own Triton kernels under every backend. AITER's chunked prefill
        builds its schedule on the host, so a prefill capture bucket larger than
        ``max_captured_prefill_tokens`` (512 by default) runs eagerly; smaller ones capture
+       it on a chunk schedule the bucket bounds (K = V = 128 on gfx942/gfx950), or else
        a sequential kernel whose cost grows with the longest row.
    * - ``LoraSpec`` (built from ``lora_roots``)
      - Per-request LoRA adapters on the node's LoRA-capable linears: a pool of device
