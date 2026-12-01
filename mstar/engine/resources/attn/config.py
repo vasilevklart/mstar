@@ -33,6 +33,21 @@ class AttnBackend(Enum):
     FLASHINFER_MLA = "flashinfer_mla"
     # ROCm: AITER's Triton unified attention over the paged cache
     AITER = "aiter"
+    # Multi-head Latent Attention over a ``KVLayout.MLA`` cache in M*'s Triton kernel, for GPUs
+    # without FlashInfer's MLA kernels (AMD); the same absorbed queries as FLASHINFER_MLA
+    TRITON_MLA = "triton_mla"
+
+
+def mla_backend(device) -> AttnBackend:
+    """The MLA backend ``AUTO`` resolves to over a ``KVLayout.MLA`` cache on ``device``: Triton's
+    on an AMD GPU, FlashInfer's elsewhere (on the CPU, its torch fallback)."""
+    import torch
+
+    from mstar.platforms import current_platform
+
+    if torch.device(device).type == "cuda" and current_platform.is_rocm():
+        return AttnBackend.TRITON_MLA
+    return AttnBackend.FLASHINFER_MLA
 
 
 @dataclass

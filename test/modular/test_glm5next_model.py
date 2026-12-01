@@ -453,7 +453,8 @@ def test_glm5next_model_constructs_from_config():
     assert kv.max_seq_len == model.config.index_topk == 2048
     assert kv.tokens_per_page == 128  # the FlashInfer MLA kernel's page size
     attn = specs[ATTN].config
-    assert attn.backend == AttnBackend.FLASHINFER_MLA
+    # the platform's MLA kernel (mla_backend): FlashInfer's on NVIDIA, Triton's on AMD
+    assert attn.backend == AttnBackend.AUTO
     assert attn.sm_scale == pytest.approx(256 ** -0.5)
 
     pool = specs[KDA_STATE].config

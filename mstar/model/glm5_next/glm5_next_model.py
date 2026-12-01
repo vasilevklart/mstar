@@ -219,7 +219,8 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                 nodes={"LLM"},
                 config=AttentionConfig(
                     kv_cache=KV_CACHE,
-                    backend=AttnBackend.FLASHINFER_MLA,
+                    # the platform's MLA kernel: FlashInfer's on NVIDIA, Triton's on AMD
+                    backend=AttnBackend.AUTO,
                     sm_scale=self.config.qk_head_dim ** -0.5,
                 ),
             ),
