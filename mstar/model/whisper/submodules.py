@@ -137,15 +137,7 @@ class WhisperEncoderSubmodule(NodeSubmodule):
             n_fft=config.n_fft,
             hop_length=config.hop_length,
             chunk_length=config.chunk_length,
-        ).to(device=encoder.conv1.weight.device, dtype=torch.float32)  # float32 even under a bf16 default dtype
-
-    def _mel(self, audio: torch.Tensor) -> torch.Tensor:
-        """The spectrogram in float32 whatever dtype the engine cast this
-        module to (it casts submodules to the compute dtype after they are
-        built; a bf16 STFT would not match the reference features)."""
-        if self.log_mel.window.dtype != torch.float32:
-            self.log_mel.float()
-        return self.log_mel(audio)
+        ).to(device=encoder.conv1.weight.device)  # float32 whatever this module is cast to
 
     def _param_dtype(self) -> torch.dtype:
         return self.encoder.conv1.weight.dtype
@@ -190,7 +182,7 @@ class WhisperEncoderSubmodule(NodeSubmodule):
         # one STFT for the whole batch. The runner copies the result into the
         # captured forward's static input
         audio = torch.stack([inp.tensor_inputs["audio"] for inp in inputs], dim=0)
-        return {"audio_features": self._mel(audio).to(self._param_dtype())}
+        return {"audio_features": self.log_mel(audio).to(self._param_dtype())}
 
     def forward(
         self,

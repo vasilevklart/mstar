@@ -64,6 +64,46 @@ def test_log_mel_variable_length_matches_hf_unpadded():
     assert torch.allclose(ours, expected, atol=2e-4)
 
 
+def test_log_mel_stays_float32_in_a_bf16_node():
+    """The engine casts a node's modules to its compute dtype and runs its
+    preprocess under autocast. Rounded to bf16, the window, the filter bank and
+    the projection no longer give the reference features."""
+    node = torch.nn.Module()
+    node.log_mel = LogMelSpectrogram(num_mel_bins=80)
+    node.to(dtype=torch.bfloat16)
+    fresh = LogMelSpectrogram(num_mel_bins=80)
+    assert torch.equal(node.log_mel.window, fresh.window) and node.log_mel.window.dtype == torch.float32
+    assert torch.equal(node.log_mel.mel_filters, fresh.mel_filters) and node.log_mel.mel_filters.dtype == torch.float32
+    torch.manual_seed(0)
+    wave = torch.randn(16_000) * 0.1
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        ours = node.log_mel(wave)
+    torch.testing.assert_close(ours, fresh(wave), rtol=0, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("num_mel_bins", [80, 128])
+def test_log_mel_in_a_bf16_cuda_node_matches_hf(num_mel_bins):
+    """As Whisper's encoder node runs it: cast to bf16, under bf16 autocast,
+    with the process's TF32 matmul setting."""
+    transformers = pytest.importorskip("transformers")
+    fe = transformers.WhisperFeatureExtractor(feature_size=num_mel_bins)
+    node = torch.nn.Module()
+    node.log_mel = LogMelSpectrogram(num_mel_bins=num_mel_bins).to("cuda")
+    node.to(dtype=torch.bfloat16)
+    torch.manual_seed(0)
+    wave = torch.randn(int(16_000 * 3.37)) * 0.1
+    hf = torch.from_numpy(fe(wave.numpy(), sampling_rate=16_000, return_tensors="np")["input_features"][0])
+    precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("high")
+    try:
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            ours = node.log_mel(node.log_mel.pad_or_trim(wave.cuda())).cpu()
+    finally:
+        torch.set_float32_matmul_precision(precision)
+    assert torch.allclose(ours, hf, atol=2e-4), (ours - hf).abs().max()
+
+
 def test_pad_or_trim_and_batching():
     mel = LogMelSpectrogram()
     assert mel.pad_or_trim(torch.ones(16_000 * 40)).shape[-1] == 480_000

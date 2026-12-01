@@ -7,9 +7,9 @@ range clamp under the clip's maximum, then ``(x + 4) / 4``. This module
 reproduces HF's ``WhisperFeatureExtractor`` torch path to ~1e-5 so a
 natively served encoder sees the features its HF oracle was tested with,
 without ``transformers`` in the serving path. It runs wherever the waveform
-is, on the CPU of the API-server data worker or on the GPU inside an
-encoder's forward (every op is fixed-shape for a fixed clip length, so it
-captures into a CUDA graph).
+is, on the CPU of the API-server data worker or on the GPU ahead of an
+encoder's forward (Whisper's ``preprocess``, Qwen3-ASR's ``prepare_inputs``),
+in float32 whatever the node's dtype and autocast.
 
 NVIDIA's FastConformer models (Canary, Parakeet, Nemotron ASR) take NeMo's
 recipe instead, ``NemoLogMel``: preemphasis, natural log, and per-bin
@@ -115,10 +115,26 @@ class LogMelSpectrogram(nn.Module):
         self.chunk_length = chunk_length
         self.n_samples = chunk_length * sampling_rate
         self.nb_max_frames = self.n_samples // hop_length
-        filters = slaney_mel_filter_bank(1 + n_fft // 2, num_mel_bins, sampling_rate)
+        self._register_constants(torch.device("cpu"))
+
+    def _register_constants(self, device: torch.device) -> None:
+        filters = slaney_mel_filter_bank(1 + self.n_fft // 2, self.num_mel_bins, self.sampling_rate)
         # float32, as HF casts its float64 bank before the matmul
-        self.register_buffer("mel_filters", torch.from_numpy(filters).to(torch.float32), persistent=False)
-        self.register_buffer("window", torch.hann_window(n_fft, periodic=True), persistent=False)
+        self.register_buffer(
+            "mel_filters", torch.from_numpy(filters).to(device=device, dtype=torch.float32), persistent=False,
+        )
+        self.register_buffer(
+            "window", torch.hann_window(self.n_fft, periodic=True, dtype=torch.float32, device=device),
+            persistent=False,
+        )
+
+    def _apply(self, fn, recurse=True):
+        result = super()._apply(fn, recurse=recurse)
+        if self.window.dtype != torch.float32:
+            # The engine casts a node's modules to its compute dtype. Rounded to bf16 and widened
+            # back, the window and the filter bank would no longer give the reference features.
+            self._register_constants(self.window.device)
+        return result
 
     def pad_or_trim(self, waveform: torch.Tensor, length: int | None = None) -> torch.Tensor:
         """Zero-pad or truncate the last dim to ``length`` samples (the 30 s
@@ -143,7 +159,13 @@ class LogMelSpectrogram(nn.Module):
             waveform, self.n_fft, self.hop_length, window=self.window, return_complex=True,
         )
         magnitudes = stft[..., :-1].abs() ** 2
-        mel_spec = self.mel_filters @ magnitudes
+        # full fp32 as the reference projects, not the process's TF32 default, and also
+        # under a node's autocast (Whisper's preprocess runs in it)
+        with (
+            torch.autocast(magnitudes.device.type, enabled=False),
+            fp32_precision_scope(Fp32Precision(matmul="highest", cudnn_allow_tf32=None)),
+        ):
+            mel_spec = self.mel_filters @ magnitudes
         log_spec = torch.clamp(mel_spec, min=1e-10).log10()
         max_val = log_spec.amax(dim=(-2, -1), keepdim=True)
         log_spec = torch.maximum(log_spec, max_val - 8.0)
