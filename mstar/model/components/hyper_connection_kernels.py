@@ -26,8 +26,6 @@ except ImportError:  # pragma: no cover -- no Triton: the models' torch code ser
 # channels per program of the mix, and per step of the collapse
 _CH = 128
 _BD = 1024
-# from this many rows the mix runs by blocks of _BR rows (`_mix_rows_kernel`)
-_ROWS_FROM, _BR = 64, 16
 
 
 def available(streams: torch.Tensor) -> bool:
@@ -65,41 +63,6 @@ if triton is not None:
             ssq += v * v
         acc = tl.where(k == MIX, tl.sum(ssq, 0), acc)
         tl.store(part_ptr + (t * NSPLIT + split) * MIXP + k, acc)
-
-    @triton.jit
-    def _mix_rows_kernel(
-        x_ptr, y_ptr, post_ptr, out_ptr, fn_ptr, part_ptr, T,
-        D: tl.constexpr, M: tl.constexpr, MIX: tl.constexpr, MIXP: tl.constexpr, KP: tl.constexpr,
-        CH: tl.constexpr, NSPLIT: tl.constexpr, WRITE: tl.constexpr, BR: tl.constexpr,
-    ):
-        """`_mix_kernel` for BR rows a program, so each slice of ``fn`` is read once for all of them (a prefill's
-        rows would otherwise read it once each); the mix as an fp32 dot, KP its mix width padded to the dot's 16."""
-        rows = tl.program_id(0) * BR + tl.arange(0, BR)
-        rows64 = rows.to(tl.int64)
-        live_r = rows < T
-        split = tl.program_id(1)
-        i = split * CH + tl.arange(0, CH)
-        live = i < D
-        k = tl.arange(0, KP)
-        both = live_r[:, None] & live[None, :]
-        acc = tl.zeros([BR, KP], tl.float32)
-        ssq = tl.zeros([BR], tl.float32)
-        for s in tl.static_range(M):
-            at = (rows64[:, None] * M + s) * D + i[None, :]
-            v = tl.load(x_ptr + at, mask=both, other=0.0).to(tl.float32)
-            if WRITE:
-                y = tl.load(y_ptr + rows64[:, None] * D + i[None, :], mask=both, other=0.0).to(tl.float32)
-                g = tl.load(post_ptr + rows64 * M + s, mask=live_r, other=0.0)
-                v = (v + g[:, None] * y).to(out_ptr.dtype.element_ty)
-                tl.store(out_ptr + at, v, mask=both)
-                v = v.to(tl.float32)
-            w = tl.load(fn_ptr + k[:, None] * (M * D) + s * D + i[None, :], mask=(k < MIX)[:, None] & live[None, :],
-                        other=0.0)
-            acc += tl.dot(v, tl.trans(w), input_precision="ieee")
-            ssq += tl.sum(v * v, 1)
-        acc = tl.where(k[None, :] == MIX, ssq[:, None], acc)
-        tl.store(part_ptr + (rows64[:, None] * NSPLIT + split) * MIXP + k[None, :], acc,
-                 mask=live_r[:, None] & (k < MIXP)[None, :])
 
     @triton.jit
     def _read_kernel(
@@ -172,15 +135,13 @@ def hc_read(
     mixp = triton.next_power_of_2(mix + 1)  # and the sum of squares
     nsplit = triton.cdiv(D, _CH)
     part = torch.empty(T, nsplit, mixp, dtype=torch.float32, device=streams.device)
-    w_post, y = (write[0].contiguous(), write[1].contiguous()) if write is not None else (streams, streams)
-    if T >= _ROWS_FROM:
-        # a prefill's rows by blocks, each slice of ``fn`` read once a block
-        _mix_rows_kernel[(triton.cdiv(T, _BR), nsplit)](
-            streams, y, w_post, out_streams, fn, part, T, D=D, M=M, MIX=mix, MIXP=mixp, KP=max(16, mixp), CH=_CH,
-            NSPLIT=nsplit, WRITE=write is not None, BR=_BR, num_warps=4)
+    if write is not None:
+        w_post, y = write
+        _mix_kernel[(T, nsplit)](streams, y.contiguous(), w_post.contiguous(), out_streams, fn, part, D=D, M=M,
+                                 MIX=mix, MIXP=mixp, CH=_CH, NSPLIT=nsplit, WRITE=True, num_warps=4)
     else:
-        _mix_kernel[(T, nsplit)](streams, y, w_post, out_streams, fn, part, D=D, M=M, MIX=mix, MIXP=mixp, CH=_CH,
-                                 NSPLIT=nsplit, WRITE=write is not None, num_warps=4)
+        _mix_kernel[(T, nsplit)](streams, streams, streams, streams, fn, part, D=D, M=M, MIX=mix, MIXP=mixp,
+                                 CH=_CH, NSPLIT=nsplit, WRITE=False, num_warps=4)
     _read_kernel[(T,)](out_streams, part, scale, base, norm_weight, post if post is not None else part, x,
                        float(rms_eps), float(hc_eps), float(norm_eps), float(magnitude or 0.0),
                        D=D, M=M, MIX=mix, MIXP=mixp, NSPLIT=nsplit, NSPLITP=triton.next_power_of_2(nsplit),
