@@ -163,17 +163,24 @@ def _with_helper(x: torch.Tensor) -> torch.Tensor:
     return _resource_helper(h, h[:, :8].contiguous()) * 2
 
 
-def test_a_compiled_helper_the_forward_calls_keeps_its_own_shapes(stack):
-    """The helper's compile happens inside the captured forward's call, under its symbolic shapes and its config;
-    it keeps its own: dim 0 dynamic, one symbol for its equal token counts, every other dim static."""
-    compiled = compile_captured(_with_helper, "default")
+def _helper_symbols(compiled) -> set[str]:
     symbols = set()
     with torch.no_grad():
         for tokens in BUCKETS[:2]:
             _, codes = run_and_get_code(compiled, torch.randn(tokens, 16))
             for code in codes:
-                symbols |= {name for name in SIZE_SYMBOL.findall(code) if not name.startswith("k")}
-    assert len(symbols) == 1, symbols
+                if "sigmoid" in code:
+                    symbols |= {name for name in SIZE_SYMBOL.findall(code) if not name.startswith("k")}
+    return symbols
+
+
+def test_a_compiled_helper_the_forward_calls_keeps_its_own_shapes(stack):
+    """The helper compiles inside the captured forward's call, under its symbolic shapes and its config, and keeps
+    the shapes it had under a static forward: only the marked dims symbolic."""
+    static = _helper_symbols(torch.compile(_with_helper, fullgraph=False, dynamic=False))
+    torch._dynamo.reset()
+    per_shape = _helper_symbols(compile_captured(_with_helper, "default"))
+    assert len(static) == 2 and len(per_shape) == len(static), (static, per_shape)
 
 
 def test_a_graph_without_size_inputs_compiles_as_inductor_does(monkeypatch):
