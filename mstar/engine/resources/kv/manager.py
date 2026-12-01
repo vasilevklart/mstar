@@ -3416,10 +3416,13 @@ class KVManager(AttentionResource):
 
     def _settle_window_allotment(self, segment: Segment, stream: CacheStream) -> None:
         """On the commit that writes the last of a stream's prompt (`_ends_prompt`), drop its window
-        groups' share of the allotment to what they hold, or what its growth cycles through if that
-        is more. The allotment covers the prompt, and the pages a window released while the prompt
-        filled stayed in it for the prompt's later steps; past the prompt a window's pages only
-        cycle, so the rest is room again. Under the lock."""
+        groups' share of the allotment to what they hold. The allotment covers the prompt, and the
+        pages a window released while the prompt filled stayed in it for the prompt's later steps;
+        past the prompt a window's pages only cycle, so the rest is room again. A guaranteed
+        request's allotment covers its growth too, so its window keeps what the growth cycles
+        through where that is more: a page past what it holds, until the commit that frees one. A
+        preemptible request asks for that page as it runs short, as for any growth. Under the
+        lock."""
         rid = segment.request_id
         layout = self._held_layout(rid, segment.label)
         overrides = self._overrides[rid]
@@ -3429,14 +3432,15 @@ class KVManager(AttentionResource):
         prompt_caps = dict.fromkeys(caps, 0)
         # the loops this worker runs, at their caps, as `_footprint` counts them
         local = {loop: cap if loop in self.local_loops else 0 for loop, cap in caps.items()}
+        guaranteed = rid in self._guaranteed
         allotment = self._allotments[rid]
         excess = 0
         for g, group in self._retained:
             part = stream.group(g)
             kept = max(len(part.page_indices), -(-(part.stored_len + layout.scratch) // group.page_size))
-            # a page past what it holds, as its growth crosses a page before the commit that frees one
-            cycles = layout.pages_past_spans(local, group.page_size, group.retention)
-            excess += max(0, layout.pages(prompt_caps, group.page_size, group.retention) - max(kept, cycles))
+            if guaranteed:
+                kept = max(kept, layout.pages_past_spans(local, group.page_size, group.retention))
+            excess += max(0, layout.pages(prompt_caps, group.page_size, group.retention) - kept)
         allotment.pages = max(0, allotment.pages - excess)
         self._recount(rid)
 
