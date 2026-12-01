@@ -1032,7 +1032,12 @@ The spec types are:
        64-wide rope part, or none from FlashInfer 0.6.18; any other shape runs a torch
        fallback, which cannot be captured in a CUDA graph. The layer is ``MLAAttention``
        (``mstar/model/components/mla.py``); its config picks rotated decoupled dims (GLM-5.2)
-       or none (GLM-5.3).
+       or none (GLM-5.3). Over an MLA cache ``AUTO`` is the platform's MLA kernels:
+       ``FLASHINFER_MLA`` on NVIDIA, ``AITER_MLA`` on AMD GPUs (AITER's Triton MLA kernels;
+       AMD support is in progress). ``AITER_MLA`` reads a rope part of at least 16 columns,
+       so a model without one keeps a 64-wide zero slot there (``mla_rope_slot``), and it
+       serves neither ``context_only`` steps, a context-parallel pool nor steps split over
+       SP ranks.
        ``sliding_window=N`` lets each query attend to the last ``N`` positions, its own
        included, and the cache keeps only about the last ``N`` tokens of this
        attention's layers per request, returning the rest to the pool, so long requests
@@ -1278,7 +1283,7 @@ The rows below name specs where a declaration doesn't reach them yet.
        ``Bidirectional()`` read whose ``queries`` names the first; see `Cross-attention
        (encoder-decoder models)`_.
    * - An LLM with DeepSeek sparse attention (GLM-5.2)
-     - The specs above over an MLA cache (``KVLayout.MLA``, ``AttnBackend.FLASHINFER_MLA``),
+     - The specs above over an MLA cache (``KVLayout.MLA``, ``AttnBackend.AUTO``),
        plus a ``DSASpec`` over the same cache.
    * - A node that carries per-request state between steps of a loop (an RNN-T
        decoder, recurrent attention)

@@ -293,8 +293,12 @@ class Glm5NextModelConfig:
     @property
     def mla_cache_kpe(self) -> int:
         """Rope-slot width of the MLA latent cache. NoPE needs none; MTP keeps
-        a 64-wide slot to mask rejected draft rows."""
-        return 64 if self.mtp_num_draft_tokens > 0 else 0
+        a 64-wide slot to mask rejected draft rows, and the platform's MLA kernel
+        may need one (``mla_rope_slot``)."""
+        # imported here: this config must import without the engine (see kda_config)
+        from mstar.engine.resources.attn.config import mla_rope_slot
+
+        return mla_rope_slot(64 if self.mtp_num_draft_tokens > 0 else 0)
 
     @property
     def kv_rows(self) -> int:
