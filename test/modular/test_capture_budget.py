@@ -31,6 +31,8 @@ from mstar.engine.accelerator_graph_runner import (
     CaptureCost,
     ExecutableMemory,
     GraphMemory,
+    PiecewiseAcceleratorGraphRunner,
+    WarmedRegion,
     WarmedSpec,
     plan_captures,
 )
@@ -279,7 +281,7 @@ def test_every_slot_is_warmed_before_any_capture(measured):
 
 
 def test_a_spec_is_warmed_up_to_size_it_and_not_again_to_capture_it(measured, monkeypatch):
-    """Sizing runs every spec's forward twice. Capture ran each twice more
+    """Sizing runs every spec's forward. Capture ran each twice more
     before its real capture, as it had to when nothing ran before it: 5 s of
     the 10 s sizing added to Bagel's 66 s boot."""
     runner = _StubMeasuredRunner(torch.device("cuda", 0), {_DECODE: CaptureCost(_GIB, 2 * _GIB, 0, 2)})
@@ -294,7 +296,91 @@ def test_a_spec_is_warmed_up_to_size_it_and_not_again_to_capture_it(measured, mo
     for spec in runner.prepare_for_capture():
         AcceleratorGraphRunner._capture_one(runner, spec, forwards=0)
 
-    assert runner.forwards == [2, 2, 0, 0], "a spec sizing warmed up is captured without another forward"
+    assert runner.forwards == [1, 1, 0, 0], "a spec sizing warmed up is captured without another forward"
+
+
+def test_a_bucket_is_measured_on_its_last_slot(measured):
+    """Sizing ran each slot's forward twice and read the peak off the second,
+    as the first may compile, autotune or search cuDNN's algorithms: four
+    forwards a bucket on a runner with two slots. The second slot runs the same
+    shapes after the first compiled them, so each runs once and the peak is
+    read off the last."""
+    steps = {_DECODE: CaptureCost(_GIB, 2 * _GIB, 0, 2)}
+    runner = _StubMeasuredRunner(torch.device("cuda", 0), steps)
+    warmed = runner._warmed
+
+    @contextmanager
+    def first_slot_compiles(spec, forwards):
+        with warmed(spec, forwards) as spec_warmed:
+            # what the first slot's compile and autotuning allocated
+            yield spec_warmed._replace(peak=spec_warmed.peak + 4 * _GIB) if spec.slot == 0 else spec_warmed
+
+    runner._warmed = first_slot_compiles
+
+    costs = _sized(runner.size_captures())
+
+    assert runner.forwards == [1, 1], "each slot of a bucket runs its forward once"
+    assert costs == steps, "the peak is the last slot's, without what the first slot's compile took"
+
+
+def test_a_bucket_of_one_slot_runs_every_warm_up_forward_on_it(measured):
+    """With one slot, the clean forward is that slot's last."""
+    runner = _StubMeasuredRunner(torch.device("cuda", 0), {_DECODE: CaptureCost(_GIB, 2 * _GIB, 0, 1)})
+    runner._num_slots = 1
+    runner.prepare_for_capture = lambda: [CGSlotSpec(bucket=_DECODE, slot=0, config=SimpleNamespace())]
+
+    costs = _sized(runner.size_captures())
+
+    assert runner.forwards == [AcceleratorGraphRunner.NUM_WARMUP]
+    assert costs == {_DECODE: CaptureCost(_GIB, 2 * _GIB, 0, 1)}
+
+
+class _StubPiecewiseRunner:
+    """`PiecewiseAcceleratorGraphRunner.size_captures` over stub warm-ups of one region shape, whose slot ``i``
+    peaks at ``i + 1`` GiB."""
+
+    size_captures = PiecewiseAcceleratorGraphRunner.size_captures
+    _bucket = PiecewiseAcceleratorGraphRunner._bucket
+    NUM_WARMUP = PiecewiseAcceleratorGraphRunner.NUM_WARMUP
+
+    def __init__(self, num_slots: int):
+        self._num_slots = num_slots
+        self._label = self._node_name = "encoder"
+        self._lean = frozenset()
+        self._device = torch.device("cuda", 0)
+        self._autocast_dtype = None
+        self._capture_costs = {}
+        self._output_likes = {}
+        self._lent = set()
+        self._executable = ExecutableMemory()
+        self._graph_backend = SimpleNamespace(set_device=lambda: None)
+        trivial = CommGroup.trivial()
+        self._comm_group = JointGroups(tp_group=trivial, sp_group=trivial, instance=trivial)
+        self._dummy_rows = SimpleNamespace(release_all=lambda: None)
+        self.forwards: list[int] = []
+
+    def prepare_for_capture(self):
+        return [SimpleNamespace(bs=4, total_tokens=64)]
+
+    @contextmanager
+    def _warmed(self, shape, slot, forwards):
+        self.forwards.append(forwards)
+        yield WarmedRegion(run=dict, static_inputs={}, dummy_rids=[], warm_outputs={}, peak=(slot + 1) * _GIB)
+
+
+@pytest.mark.parametrize("num_slots", [1, 2])
+def test_a_region_shape_is_measured_on_its_last_slot(measured, monkeypatch, num_slots):
+    """A piecewise region sizes its shapes as a whole forward's runner does."""
+    monkeypatch.setattr(
+        accelerator_graph_runner, "capture_with_static_outputs",
+        lambda run, outputs, **_: (None, CaptureCost(_GIB, 2 * _GIB, 0, 1)),
+    )
+    runner = _StubPiecewiseRunner(num_slots)
+
+    (cost,) = runner.size_captures().values()
+
+    assert runner.forwards == ([PiecewiseAcceleratorGraphRunner.NUM_WARMUP] if num_slots == 1 else [1, 1])
+    assert cost.peak == num_slots * _GIB, "the peak is the last slot's"
 
 
 def test_a_sizing_step_that_fails_fails_the_boot(measured):

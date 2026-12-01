@@ -506,6 +506,16 @@ def _graph_nodes(graph) -> int:
     return count.value
 
 
+def _sizing_forwards(num_warmup: int, num_slots: int) -> int:
+    """The forwards sizing runs on each slot of a bucket, whose peak it reads off the last slot's last forward.
+
+    A bucket's first forward may compile, autotune, or search cuDNN's algorithms, which its peak must leave out. Its
+    slots run the same shapes over buffers of their own, so with two or more, each runs it once and the last slot's
+    is the clean one. One slot runs all ``num_warmup``.
+    """
+    return num_warmup if num_slots == 1 else min(num_warmup, 1)
+
+
 def _size_in_walk(
     captured: list[CaptureCost], cost: CaptureCost, kept_in_pool: bool,
     capture: Callable[..., tuple[Any, Any]], what: str, executable: ExecutableMemory,
@@ -1005,6 +1015,8 @@ class AcceleratorGraphRunner:
         slot's first plan builds state of its own (FlashInfer's graph wrappers
         and their workspace, 750 MiB for the Talker's second slot), which has
         to be spent before free memory is read.
+
+        A bucket is measured on its last slot (`_sizing_forwards`).
         """
         # walk -> the buckets of it captured so far
         captured: dict[tuple, list[CaptureCost]] = {}
@@ -1014,8 +1026,8 @@ class AcceleratorGraphRunner:
             self._comm_group.instance.barrier()
             free = torch.cuda.mem_get_info(self._device)[0]
             try:
-                with self._warmed(spec, self.NUM_WARMUP) as warmed:
-                    if spec.slot == 0:
+                with self._warmed(spec, _sizing_forwards(self.NUM_WARMUP, self._num_slots)) as warmed:
+                    if spec.slot == self._num_slots - 1:
                         # a lean twin runs other kernels, so it is sized as a walk of its own
                         walk = (spec.bucket.graph_walk, spec.bucket.cg_key_info, spec.bucket.lean)
                         self._capture_costs[spec.bucket], lent = _size_in_walk(
@@ -2136,12 +2148,12 @@ class PiecewiseAcceleratorGraphRunner:
                 self._comm_group.instance.barrier()
                 free = torch.cuda.mem_get_info(self._device)[0]
                 try:
-                    with self._warmed(shape, slot, self.NUM_WARMUP) as warmed:
+                    with self._warmed(shape, slot, _sizing_forwards(self.NUM_WARMUP, self._num_slots)) as warmed:
                         self._output_likes[self._bucket(shape)] = {
                             name: (value.shape, value.dtype, value.device)
                             for name, value in warmed.warm_outputs.items()
                         }
-                        if slot == 0:
+                        if slot == self._num_slots - 1:
                             # a region's outputs and inputs live outside the pool, a set per graph
                             kept = _tensor_bytes(warmed.warm_outputs) + _tensor_bytes(warmed.static_inputs)
                             self._capture_costs[self._bucket(shape)], lent = _size_in_walk(
