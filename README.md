@@ -205,7 +205,7 @@ Issues and pull requests are welcome. Found a bug, or want a model or feature su
 follow the [Adding a New Model](https://m-star.org/mstar/adding_models.html) guide.
 PRs to `main` go through review and CI (`ruff`).
 
-<!-- Uncomment once the Discord server exists, with its invite link:
+<!-- Uncomment once the Discord server exists, replacing the link with its never-expiring invite:
 Questions and discussion: [Discord](https://discord.gg/INVITE).
 -->
 
@@ -213,14 +213,12 @@ Questions and discussion: [Discord](https://discord.gg/INVITE).
 
 If you use M\* in your research, please cite the NeurIPS 2026 paper:
 
-<!-- Author order is the arXiv v2 paper's. The NeurIPS 2026 poster page lists the last two
-authors as "Stephanie Wang, Baris Kasikci": confirm the camera-ready order before launch. -->
 ```bibtex
 @inproceedings{mstar2026,
   title         = {{M*}: A Modular, Extensible, Serving System for Multimodal Models},
   author        = {Jha, Atindra and Sagan, Naomi and Kamahori, Keisuke and Sivgin, Irmak and
                    Sanda, Rohan and Gao, Steven and Horowitz, Mark and Zettlemoyer, Luke and
-                   Hsu, Olivia and Leskovec, Jure and Kasikci, Baris and Wang, Stephanie},
+                   Hsu, Olivia and Leskovec, Jure and Wang, Stephanie and Kasikci, Baris},
   booktitle     = {Advances in Neural Information Processing Systems},
   year          = {2026},
   eprint        = {2606.12688},
