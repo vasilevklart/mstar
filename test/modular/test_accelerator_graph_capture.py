@@ -70,6 +70,8 @@ class _FakeRunner:
     _register_slot = AcceleratorGraphRunner._register_slot
     _buckets_captured_everywhere = AcceleratorGraphRunner._buckets_captured_everywhere
     _report_dropped = AcceleratorGraphRunner._report_dropped
+    # a peer captures each spec, so a capture's outcome is this rank's (the retry is test_capture_budget.py's)
+    _agree_outcome = staticmethod(lambda outcome: outcome)
 
     def __init__(
         self, specs, fail: set[tuple[str, int]] = frozenset(), num_slots=2,
