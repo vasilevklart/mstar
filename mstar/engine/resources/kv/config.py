@@ -1005,9 +1005,14 @@ class KVGroup:
     page_size: int
     # applied at each commit: what the group's attention can no longer read goes back to the pool
     retention: RetentionPolicy | None = None
-    # With a retention: each request's prompt, its layout's spans in whole pages, stays beside the
-    # window, for an attention that reads it too (`AttentionConfig.prompt_sink`)
+    # With a retention: each request's prompt, the first positions its layout's spans fill, in
+    # whole pages, stays beside the window, for an attention that reads it too
+    # (`AttentionConfig.prompt_sink`)
     keeps_prompt: bool = False
+
+    def __post_init__(self):
+        if self.keeps_prompt and self.retention is None:
+            raise ValueError("a group keeps a prompt beside a window, and this one keeps no window")
 
     def retention_for(self, layout: "StreamLayout | None") -> RetentionPolicy | None:
         """The retention a stream laid out as ``layout`` keeps under: the group's, protecting the

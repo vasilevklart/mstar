@@ -1016,7 +1016,8 @@ class PromptWindowGPU(unittest.TestCase):
     (Unlimited-OCR's prompt pass) reads it. No backend runs that pass yet, so the window's
     attention is built directly."""
 
-    PROMPTS, DECODES, WINDOW, PAGE, LAYERS = (300, 520), 160, 100, 64, 2
+    # long enough past each prompt's pages that both rows release
+    PROMPTS, DECODES, WINDOW, PAGE, LAYERS = (300, 520), 300, 100, 64, 2
 
     @classmethod
     def setUpClass(cls):

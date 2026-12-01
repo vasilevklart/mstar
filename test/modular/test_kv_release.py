@@ -396,27 +396,30 @@ WINDOW = 10
 SLIDING = (1, 2)
 
 
-def _specs(cfg: PagedKVConfig, sliding=SLIDING, window: int = WINDOW) -> dict:
-    """``cfg``, an attention over it that keeps ``window`` of the ``sliding`` layers, and one
-    that runs the rest."""
+def _specs(cfg: PagedKVConfig, sliding=SLIDING, window: int = WINDOW, prompt_sink: bool = False) -> dict:
+    """``cfg``, an attention over it that keeps ``window`` of the ``sliding`` layers (and with
+    ``prompt_sink`` each request's prompt), and one that runs the rest."""
     return {
         "kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg),
-        "local": AttentionSpec(resource_key="local", nodes={"LLM"},
-                               config=AttentionConfig("kv", sliding_window=window, layers=sliding)),
+        "local": AttentionSpec(resource_key="local", nodes={"LLM"}, config=AttentionConfig(
+            "kv", sliding_window=window, layers=sliding, prompt_sink=prompt_sink,
+        )),
         "full": AttentionSpec(resource_key="full", nodes={"LLM"}, config=AttentionConfig("kv")),
     }
 
 
-def _windowed(cfg: PagedKVConfig, sliding=SLIDING, window: int = WINDOW) -> PagedKVConfig:
-    resolve_spec_dependencies(list(_specs(cfg, sliding, window).values()))
+def _windowed(cfg: PagedKVConfig, sliding=SLIDING, window: int = WINDOW, prompt_sink: bool = False) -> PagedKVConfig:
+    resolve_spec_dependencies(list(_specs(cfg, sliding, window, prompt_sink).values()))
     return cfg
 
 
-def _window_manager(max_num_pages: int = 32, joint_comm_group=None, config: dict | None = None, **kw) -> KVManager:
+def _window_manager(
+    max_num_pages: int = 32, joint_comm_group=None, config: dict | None = None, prompt_sink: bool = False, **kw,
+) -> KVManager:
     cfg = _windowed(PagedKVConfig(
         num_layers=3, num_kv_heads=1, head_dim=4, max_seq_len=4096,
         max_num_pages=max_num_pages, page_size=PS, **(config or {}),
-    ))
+    ), prompt_sink=prompt_sink)
     return KVManager(
         cfg=cfg, name="kv", joint_comm_group=joint_comm_group,
         transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
@@ -718,12 +721,15 @@ def test_a_window_over_every_layer_refuses_what_it_cant_keep() -> None:
 
 
 @pytest.mark.parametrize("every_layer", [True, False])
-def test_a_guaranteed_window_keeps_room_for_its_cycle(every_layer) -> None:
+@pytest.mark.parametrize("prompt_sink", [False, True])
+def test_a_guaranteed_window_keeps_room_for_its_cycle(every_layer, prompt_sink) -> None:
     """Past its prompt a window's allotment drops to what it holds, but not below what its growth
     cycles through: a page more than it holds right after a release, until the next commit frees
     one. Dropped to what it held, a guaranteed request then took that page from the room, which
-    another request could have taken, at the first decode step that crossed a page."""
-    m = _window_only_manager(max_num_pages=40) if every_layer else _window_manager(max_num_pages=40)
+    another request could have taken, at the first decode step that crossed a page. The same with
+    the prompt kept beside the window."""
+    manager = _window_only_manager if every_layer else _window_manager
+    m = manager(max_num_pages=40, prompt_sink=prompt_sink)
     m.local_loops = frozenset({"loop"})
     # no moves, so `a` lends nothing of what it hasn't written
     m.moves = False
@@ -779,6 +785,32 @@ def test_a_window_that_keeps_the_prompt_frees_the_pages_between(prompt) -> None:
     # its footprint counts the prompt and the window, not the reply
     footprint = layout.pages({"loop": 80}, PS, group.retention_for(layout))
     assert peak <= footprint == st.footprint < layout.pages({"loop": 80}, PS)
+
+
+@pytest.mark.parametrize("prompt", [1, 21, 32, 45])
+def test_a_window_beside_full_layers_keeps_the_prompt(prompt) -> None:
+    """The same in a window group beside full layers, its pages PS/2 tokens, the prompt written in
+    chunks: the full layer keeps every token, the window the prompt and its newest tokens."""
+    m = _window_manager(max_num_pages=64, prompt_sink=True)
+    group, page = m.config.groups[1], PS // 2
+    assert group.keeps_prompt and group.retention.context_budget == 12
+    kept = -(-prompt // page) * page
+    layout = StreamLayout(spans=(PrefixSpan(prompt, prompt, "walk"),), growth=(("loop", 1),))
+    m.ingest_request("r", KVReqConfig(kv_layout={"main": layout}, loop_caps={"loop": 150}))
+    st, total = _stream(m, "r"), 0
+    while total < prompt:
+        span = min(7, prompt - total)
+        _grow_writing(m, "r", total, span)
+        total += span
+        assert st.groups[1].released == 0
+    for total in range(prompt, prompt + 150):
+        _grow_writing(m, "r", total, 1)
+    window = st.groups[1]
+    held = _held_positions(m, window, 2, page)
+    assert window.released > 0 and held[:kept] == list(range(kept))
+    assert held[kept:] == list(range(kept + window.released, prompt + 150)) and len(held) - kept >= WINDOW
+    assert _held_positions(m, st, 0, PS) == list(range(prompt + 150))
+    m.assert_pages_conserved()
 
 
 def test_a_window_that_keeps_the_prompt_keeps_every_token_without_a_layout() -> None:

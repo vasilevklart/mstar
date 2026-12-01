@@ -1048,9 +1048,10 @@ The spec types are:
        attention may then read the cache without the window, and ``context_parallel`` is
        refused. ``prompt_sink=True`` beside the window says each query also reads its
        request's prompt (Unlimited-OCR's R-SWA): the cache then keeps each request's prompt,
-       its layout's spans in whole pages, beside the window and frees the pages between, and
-       a request's footprint counts the prompt and the window, not the reply. Every window
-       over the cache must agree on it, and no backend runs the prompt's pass yet, so such an
+       the first positions its layout's spans fill, in whole pages, beside the window and
+       frees the pages between, and a request's footprint counts the prompt and the window,
+       not the reply. A request without a layout keeps every token. Every window over the
+       cache must agree on it, and no backend runs the prompt's pass yet, so such an
        attention is refused at build. The cache works this out from its attentions
        before anything is built (``derive_kv_groups``); a window at least the cache's
        ``max_seq_len`` keeps every token, so it needs no ``layers`` and costs nothing.
@@ -1074,8 +1075,8 @@ The spec types are:
        full ones stay whole on every partner (Context parallelism, below). It doesn't fork or
        serve a node on another instance (replicas included) yet either, and a cache with full
        and sliding layers doesn't hand out ``write_slots``; each of these is refused. A cache
-       whose every layer keeps the window can't drop a request, so a node with a rebuild policy
-       over one is refused at load.
+       whose every layer keeps the window, or whose window keeps the prompt, can't drop a
+       request, so a node with a rebuild policy over one is refused at load.
    * - ``DSASpec(config=DSAConfig(kv_cache=..., topk=...))``
      - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache. A step
        declares ``DSAStep()``, and the resource takes each request's rows from the KV plan.
