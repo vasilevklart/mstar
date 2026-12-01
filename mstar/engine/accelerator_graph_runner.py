@@ -2,6 +2,8 @@ import ctypes
 import logging
 import os
 import threading
+import time
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field, is_dataclass, replace
 from functools import cache, partial
@@ -140,6 +142,52 @@ def autocast_scope(dtype: torch.dtype | None, device_type: str, node_name: str |
         device_type, enabled=dtype is not None, dtype=dtype or torch.bfloat16
     ):
         yield
+
+
+class SizingProgress:
+    """Logs how far a runner's sizing warm-up has got. On a first start the
+    warm-up compiles a compiled runner's buckets and builds kernels, up to a
+    minute a bucket, and nothing else may log for minutes (169 s at a stretch
+    on a cold BAGEL start).
+
+    Rank 0 of the instance logs: the process's first runner says what is going
+    on, then each runner logs a line when a bucket's last slot is warmed up at
+    least ``EVERY_S`` after its previous line, and its total when that took
+    ``EVERY_S`` or more."""
+
+    EVERY_S = 30.0
+    _announced = False
+
+    def __init__(self, what: str, slots: Collection[object], log: bool):
+        """``slots`` names each slot's bucket: a bucket once per slot."""
+        self._what, self._log, self._left, self._done = what, log, Counter(slots), 0
+        self._start = self._logged = time.monotonic()
+        if log and not SizingProgress._announced:
+            SizingProgress._announced = True
+            logger.info("Warming up the capture buckets, %d on %s first; on a first start compiling them "
+                        "can take minutes", len(self._left), what)
+
+    def warmed(self, bucket: object) -> None:
+        """One slot of ``bucket`` was warmed up."""
+        self._left[bucket] -= 1
+        if self._left[bucket]:
+            return
+        self._done += 1
+        now = time.monotonic()
+        if self._log and self._done < len(self._left) and now - self._logged >= self.EVERY_S:
+            self._logged = now
+            logger.info("%s: %d of %d capture buckets warmed up in %.0f s (last: %s)",
+                        self._what, self._done, len(self._left), now - self._start, bucket)
+
+    def finish(self) -> None:
+        elapsed = time.monotonic() - self._start
+        if self._log and elapsed >= self.EVERY_S:
+            logger.info("%s: %d capture buckets warmed up in %.0f s", self._what, self._done, elapsed)
+
+
+def _shape_name(shape) -> str:
+    """A region's capture shape as its log lines name it, which tells it apart within the region."""
+    return f"bs={shape.bs} total_tokens={shape.total_tokens}"
 
 
 #: Handles for padding rows. Real handles are >= 0 (they index the worker's rid
@@ -1008,7 +1056,11 @@ class AcceleratorGraphRunner:
         """
         # walk -> the buckets of it captured so far
         captured: dict[tuple, list[CaptureCost]] = {}
-        for spec in self.prepare_for_capture():
+        specs = self.prepare_for_capture()
+        progress = SizingProgress(
+            self._submodule_name, [spec.bucket for spec in specs], log=self._comm_group.rank == 0,
+        ) if specs else None
+        for spec in specs:
             # the warm-up may hold collectives; every rank sizes these specs, in
             # config order, as it does the captures
             self._comm_group.instance.barrier()
@@ -1037,6 +1089,9 @@ class AcceleratorGraphRunner:
                     f"AcceleratorGraphRunner[{self._submodule_name}]: could not run {spec} eagerly to size "
                     f"its capture, with {free / 2**20:.0f} MiB free before it: {e}"
                 ) from e
+            progress.warmed(spec.bucket)
+        if progress is not None:
+            progress.finish()
         return self._capture_costs
 
     def size_lent_captures(self, wanted: bool) -> dict[BucketKey, CaptureCost]:
@@ -2131,6 +2186,10 @@ class PiecewiseAcceleratorGraphRunner:
         )
         # the region is one walk
         captured: list[CaptureCost] = []
+        progress = SizingProgress(
+            self._label, [_shape_name(shape) for shape in shapes for _ in range(self._num_slots)],
+            log=self._comm_group.rank == 0,
+        ) if shapes else None
         for shape in shapes:
             for slot in range(self._num_slots):
                 self._comm_group.instance.barrier()
@@ -2162,6 +2221,9 @@ class PiecewiseAcceleratorGraphRunner:
                         f"total_tokens={shape.total_tokens} slot={slot} eagerly to size its capture, "
                         f"with {free / 2**20:.0f} MiB free before it: {e}"
                     ) from e
+                progress.warmed(_shape_name(shape))
+        if progress is not None:
+            progress.finish()
         # hand the pages back: held through the captures, they would shift every
         # admit after them on a node that shares the resource
         self._dummy_rows.release_all()

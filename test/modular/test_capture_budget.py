@@ -764,6 +764,7 @@ class _PeerGroup:
     """One of two ranks, whose peer's flags are ``peer``."""
 
     world_size = 2
+    rank = 0
 
     def __init__(self, peer: list[bool]):
         self._peer = peer
