@@ -176,6 +176,23 @@ def test_the_fused_kernels_carry_no_nvidia_ptx_on_a_hip_build():
     assert "torch.version.hip is not None" in source
 
 
+def test_a_hip_build_pipelines_the_scan_one_stage_deep():
+    """Three stages of the scan's chunk loads take 120-128 KiB of shared memory, past a gfx942
+    CU's 64 KiB of LDS; a HIP build's default is one (a fresh process, as the default is read
+    at import)."""
+    import subprocess
+    import sys
+
+    code = ("import torch; torch.version.hip = '7.2.0'; "
+            "from mstar.engine.resources.linear_attn.kda_triton import CONFIG, PrefillConfig; "
+            "assert CONFIG.scan_stages == PrefillConfig().scan_stages == 1, CONFIG")
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=300)
+    from mstar.engine.resources.linear_attn import kda_triton
+
+    if torch.version.hip is None:
+        assert kda_triton.CONFIG.scan_stages == 3
+
+
 def test_what_the_fused_kernels_cant_run_is_refused_at_load(monkeypatch):
     """Where the fused kernels would run, an activation dtype or a forget-gate bound they don't
     take is a ValueError at build or bind, not a fall back to the torch reference (which also

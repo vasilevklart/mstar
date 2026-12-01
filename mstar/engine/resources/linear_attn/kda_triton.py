@@ -149,7 +149,10 @@ class PrefillConfig:
     # programs on the serial path, and 64 above it
     scan_bv: int = 0
     scan_warps: int = 4
-    scan_stages: int = 3
+    # The scan pipelines its chunk loads 3 deep: 120 KiB of shared memory at BV 32, 128 KiB
+    # at 64. A gfx942 CU has 64 KiB of LDS, where 2 stages fit BV 32 only and 1 fits both
+    # (16 / 32 KiB, compiled for gfx942).
+    scan_stages: int = 1 if torch.version.hip is not None else 3
     # tl.dot precision: "bf16" rounds the operands; "tf32" / "tf32x3" / "ieee" keep fp32.
     # bf16 everywhere is as accurate as tf32 here, and tf32 in the scan is much slower.
     solve_prec: str = "bf16"
