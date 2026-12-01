@@ -21,6 +21,7 @@ from mstar.model.components.moe import (
     dispatch_experts_fused,
 )
 from mstar.model.glm52.config import KERNELS, Glm52ModelConfig
+from mstar.platforms import current_platform
 from mstar.utils.fp8_block import dequantize_fp8_block_weight
 
 logger = logging.getLogger(__name__)
@@ -31,9 +32,11 @@ _FUSED_FP8_BLOCK = (128, 128)
 
 
 def fused_fp8_available(device: torch.device, block_size: tuple[int, int]) -> bool:
-    """Whether fused_experts_fp8 can serve these experts: CUDA, an importable
-    kernel, and the scale block it compiles for."""
-    if device.type != "cuda" or tuple(block_size) != _FUSED_FP8_BLOCK:
+    """Whether fused_experts_fp8 can serve these experts: a GPU with Triton fp8 dots
+    (NVIDIA from sm89, AMD's gfx942 and gfx950), an importable kernel, and the scale block
+    it compiles for."""
+    if (device.type != "cuda" or tuple(block_size) != _FUSED_FP8_BLOCK
+            or not current_platform.has_fp8_dot(device)):
         return False
     try:
         from mstar.utils.fused_moe import fused_experts_fp8  # noqa: F401
@@ -366,6 +369,14 @@ class Glm52SparseMoeBlock(nn.Module):
         dev = torch.device(device) if device is not None else torch.device("cpu")
         self._use_fused = (self.fp8_experts and self.kernels == "auto"
                            and fused_fp8_available(dev, self.block_size))
+        if self._use_fused:
+            from mstar.utils.fused_moe import decode as moe_decode
+
+            # the decode chain and the router kernel run on NVIDIA only; elsewhere every
+            # batch takes the grouped kernels, routed by torch
+            chain = moe_decode.runs_on(dev)
+            self._decode_kernel = self._decode_kernel and chain
+            self._router_kernel = self._router_kernel and chain
         self.gate.finalize_weights(topk_kernel=self._use_fused and self._router_kernel)
         if not self.fp8_experts:
             return

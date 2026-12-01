@@ -78,6 +78,7 @@ class Glm5NextSparseMoeBlock(nn.Module):
             )
         # set by process_weights_after_loading; without it (CPU tests) the reference path runs
         self._use_fused = False
+        self._decode_kernels = False
 
         self.gate = NoAuxTcRouter(
             hidden_size=config.hidden_size,
@@ -274,6 +275,7 @@ class Glm5NextSparseMoeBlock(nn.Module):
         shared = self.shared_expert.down_proj.weight
         return (
             self._use_fused
+            and self._decode_kernels
             and flat.shape[0] <= _DECODE_MAX_TOKENS
             and shared.shape[1] == self.experts.down_proj_fp8.shape[2]
             and shared.dtype == flat.dtype == torch.bfloat16
@@ -321,8 +323,8 @@ class Glm5NextSparseMoeBlock(nn.Module):
             return
         dev = torch.device(device) if device is not None else torch.device("cpu")
         kernel = self.quant_kernel
-        # fp8 tensor-core dots need sm89 (Ada / Hopper) or newer
-        fused_ok = dev.type == "cuda" and current_platform.has_cuda_capability(8, 9, device=dev)
+        # the grouped kernels' fp8 dots: NVIDIA from sm89, AMD's gfx942 and gfx950
+        fused_ok = dev.type == "cuda" and current_platform.has_fp8_dot(device=dev)
         if fused_ok:
             try:
                 from mstar.utils.fused_moe import fused_experts_fp8  # noqa: F401
@@ -331,8 +333,17 @@ class Glm5NextSparseMoeBlock(nn.Module):
         if kernel == "triton" and not fused_ok:
             raise RuntimeError(
                 "moe_quant_kernel='triton' requested but the fused fp8 kernel "
-                "is unavailable (it needs CUDA sm89+). Use 'reference' for the "
-                "clamped reference dispatch."
+                "is unavailable (it needs NVIDIA sm89+ or an AMD gfx942 / gfx950). Use "
+                "'reference' for the clamped reference dispatch."
             )
         self._use_fused = kernel == "triton" or (kernel == "auto" and fused_ok)
-        self.gate.finalize_weights(topk_kernel=self._use_fused)
+        # The decode chain and its router run on NVIDIA only (`moe_decode.runs_on`); elsewhere
+        # every batch takes the grouped kernels, routed by torch.
+        self._decode_kernels = self._use_fused and self._decode_chain_runs_on(dev)
+        self.gate.finalize_weights(topk_kernel=self._decode_kernels)
+
+    @staticmethod
+    def _decode_chain_runs_on(dev: torch.device) -> bool:
+        from mstar.utils.fused_moe import decode as moe_decode
+
+        return moe_decode.runs_on(dev)

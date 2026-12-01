@@ -861,24 +861,36 @@ def test_moe_quant_kernel_resolution_and_clamp_guard(monkeypatch):
     cfg_triton = Glm5NextModelConfig.reduced_fp8()
     cfg_triton.moe_quant_kernel = "triton"
     blk_triton = Glm5NextSparseMoeBlock(cfg_triton)
-    with pytest.raises(RuntimeError, match="needs CUDA"):
+    with pytest.raises(RuntimeError, match="sm89"):
         blk_triton.process_weights_after_loading("cpu")
 
-    # no NVIDIA fp8 dots by the platform's word, though the device reports a CUDA-style 9.4
-    # (an MI300X) and the fused kernels import
+    # no fp8 dots by the platform's word, though the device reports a CUDA-style 9.4 and the
+    # fused kernels import
     from mstar.model.glm5_next.components import moe as moe_mod
 
     fake = types.ModuleType("mstar.utils.fused_moe")
     fake.fused_experts_fp8 = lambda *args, **kwargs: None
+    fake.decode = types.SimpleNamespace(runs_on=lambda device: False)
     monkeypatch.setitem(sys.modules, "mstar.utils.fused_moe", fake)
+    monkeypatch.setitem(sys.modules, "mstar.utils.fused_moe.decode", fake.decode)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 4))
+    dots = types.SimpleNamespace(value=False)
     monkeypatch.setattr(moe_mod, "current_platform", types.SimpleNamespace(
-        has_cuda_capability=lambda major, minor=0, device=None: False))
+        has_fp8_dot=lambda device=None: dots.value))
     blk_no_dots = Glm5NextSparseMoeBlock(cfg_auto)
     blk_no_dots.process_weights_after_loading("cuda")
     assert blk_no_dots._use_fused is False
     with pytest.raises(RuntimeError, match="sm89"):
         Glm5NextSparseMoeBlock(cfg_triton).process_weights_after_loading("cuda")
+
+    # An AMD gfx942: fp8 dots, but the decode chain and its router run on NVIDIA only, so
+    # every batch takes the grouped kernels, routed by torch.
+    dots.value = True
+    blk_amd = Glm5NextSparseMoeBlock(cfg_auto)
+    blk_amd.process_weights_after_loading("cuda")
+    assert blk_amd._use_fused is True and blk_amd._decode_kernels is False
+    assert blk_amd.gate._route_op is None and blk_amd.gate._topk_op is None
+    assert not blk_amd._use_decode(torch.zeros(1, cfg_auto.hidden_size, dtype=torch.bfloat16))
 
     cfg_bf16 = Glm5NextModelConfig.reduced()  # no quantization_config
     cfg_bf16.moe_quant_kernel = "auto"
