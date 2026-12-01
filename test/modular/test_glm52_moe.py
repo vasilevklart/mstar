@@ -277,6 +277,39 @@ def test_default_dispatch_is_fused_where_the_kernel_runs(monkeypatch):
     assert block._use_fused is False
 
 
+def test_fnuz_experts_take_the_prefill_kernels_at_every_size(monkeypatch):
+    """Where the GPU multiplies FNUZ fp8 (a gfx942), loading converts the experts once and
+    every batch takes the prefill kernels: the runner reads e4m3fn bytes only."""
+    import mstar.model.glm52.components.moe as moe_mod
+
+    fnuz = torch.float8_e4m3fnuz
+    monkeypatch.setattr(moe_mod, "fused_fp8_available", lambda dev, block: True)
+    monkeypatch.setattr(moe_mod, "current_platform", types.SimpleNamespace(fp8_dtype=lambda device=None: fnuz))
+    torch.manual_seed(7)
+    block = _bf16_block(Glm52ModelConfig.reduced_fp8(block=BLOCK))
+    exp = block.experts
+    exp.gate_up_proj_fp8.data.random_(0, 256)
+    exp.gate_up_proj_fp8.data[0, 0, 0] = 0x80
+    exp.down_proj_fp8.data.fill_(0x38)  # 1.0 in e4m3fn, 0.5 in FNUZ
+    exp.down_proj_scale_inv.data.fill_(0.5)
+    gate_up = exp.gate_up_proj_fp8.data.clone()
+    block.process_weights_after_loading("cpu")
+    block.process_weights_after_loading("cpu")  # converts once
+    assert block._use_fused and block.fp8_dtype == fnuz
+    assert torch.equal(exp.gate_up_proj_fp8.data, gate_up.masked_fill(gate_up == 0x80, 0))
+    assert bool((exp.down_proj_scale_inv == 1.0).all())
+
+    seen = []
+    monkeypatch.setattr(block, "_dispatch_prefill", lambda flat, w, ids: seen.append(flat.shape[0]) or
+                        torch.zeros_like(flat))
+    fake = types.ModuleType("mstar.utils.fused_moe")
+    fake.fused_experts_fp8 = lambda *a, **k: pytest.fail("the runner read FNUZ bytes")
+    monkeypatch.setitem(sys.modules, "mstar.utils.fused_moe", fake)
+    for tokens in (1, 64, 65):
+        block(torch.randn(tokens, block.hidden_size).bfloat16())
+    assert seen == [1, 64, 65]
+
+
 def test_fused_kernel_needs_its_scale_block():
     cpu, cuda = torch.device("cpu"), torch.device("cuda")
     from mstar.model.glm52.components.moe import fused_fp8_available

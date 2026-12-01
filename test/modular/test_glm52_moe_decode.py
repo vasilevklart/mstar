@@ -336,6 +336,9 @@ def test_prefill_kernel_keeps_the_runner_bits(rank_block, tokens):
     """moe_prefill keeps fused_experts_fp8's tile rows and K order: the block's output is
     the same with and without it, so every fused block takes it."""
     block = rank_block
+    if block.fp8_dtype != torch.float8_e4m3fn:
+        pytest.skip("FNUZ experts (a gfx942) take the prefill kernels at every size: the runner "
+                    "reads e4m3fn only; test/rocm/test_glm_fp8_moe.py checks them")
     torch.manual_seed(tokens)
     x = torch.randn(tokens, block.hidden_size, device="cuda", dtype=torch.bfloat16)
     assert block._prefill_kernel

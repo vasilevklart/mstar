@@ -14,11 +14,12 @@ from mstar.model.components.moe import (
     _down_proj_weight_loader,
     _gate_up_fp8_weight_loader,
     _gate_up_weight_loader,
+    to_native_fp8_,
 )
 from mstar.model.glm5_next import fused_decode
 from mstar.model.glm5_next.config import Glm5NextModelConfig
 from mstar.platforms import current_platform
-from mstar.utils.fp8_block import dequantize_fp8_block_weight
+from mstar.utils.fp8_block import FP8_DTYPE, dequantize_fp8_block_weight
 
 MOE_QUANT_KERNELS = ("reference", "triton", "auto")
 
@@ -79,6 +80,8 @@ class Glm5NextSparseMoeBlock(nn.Module):
         # set by process_weights_after_loading; without it (CPU tests) the reference path runs
         self._use_fused = False
         self._decode_kernels = False
+        # the e4m3 format of the expert bytes: the checkpoint's, or the GPU's after loading
+        self.fp8_dtype = FP8_DTYPE
 
         self.gate = NoAuxTcRouter(
             hidden_size=config.hidden_size,
@@ -205,12 +208,12 @@ class Glm5NextSparseMoeBlock(nn.Module):
                 self.experts.down_proj[expert_idx],
             )
         gate_up = dequantize_fp8_block_weight(
-            self.experts.gate_up_proj_fp8[expert_idx],
+            self.experts.gate_up_proj_fp8[expert_idx].view(self.fp8_dtype),
             self.experts.gate_up_proj_scale_inv[expert_idx],
             block_size=self.block_size, out_dtype=out_dtype,
         )
         down = dequantize_fp8_block_weight(
-            self.experts.down_proj_fp8[expert_idx],
+            self.experts.down_proj_fp8[expert_idx].view(self.fp8_dtype),
             self.experts.down_proj_scale_inv[expert_idx],
             block_size=self.block_size, out_dtype=out_dtype,
         )
@@ -267,6 +270,7 @@ class Glm5NextSparseMoeBlock(nn.Module):
             block_size=self.block_size,
             swiglu_limit=self.swiglu_limit,
             shared=shared,
+            fp8_dtype=self.fp8_dtype,
         )
 
     def _use_decode(self, flat: torch.Tensor) -> bool:
@@ -341,6 +345,8 @@ class Glm5NextSparseMoeBlock(nn.Module):
         # every batch takes the grouped kernels, routed by torch.
         self._decode_kernels = self._use_fused and self._decode_chain_runs_on(dev)
         self.gate.finalize_weights(topk_kernel=self._decode_kernels)
+        if self._use_fused:
+            self.fp8_dtype = to_native_fp8_(self.experts, self.fp8_dtype, current_platform.fp8_dtype(dev))
 
     @staticmethod
     def _decode_chain_runs_on(dev: torch.device) -> bool:

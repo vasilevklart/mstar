@@ -55,9 +55,16 @@ class Platform:
         """cuBLASLt's MXFP8 and NVFP4 GEMMs (``torch._scaled_mm``) run on this GPU."""
         return False
 
+    def fp8_dtype(self, device=None) -> torch.dtype | None:
+        """The e4m3 format this GPU's matrix units multiply natively, or None where they take
+        no fp8. AMD's gfx942 (MI300X, MI325X) takes the FNUZ variant (largest finite 240),
+        gfx950 and NVIDIA the OCP one (448)."""
+        return None
+
     def has_fp8_dot(self, device=None) -> bool:
-        """Triton's ``tl.dot`` over e4m3 (OCP) operands runs on this GPU."""
-        return False
+        """Triton's ``tl.dot`` multiplies e4m3 operands natively on this GPU, in the format
+        :meth:`fp8_dtype` names."""
+        return self.fp8_dtype(device) is not None
 
     def inductor_overrides(self, num_tokens: int | None = None) -> dict[str, object]:
         """``torch._inductor.config`` values to patch in while the engine
@@ -152,9 +159,9 @@ class CudaPlatform(Platform):
     def has_block_scaled_gemm(self, device=None) -> bool:
         return self.has_cuda_capability(10, 0, device)
 
-    def has_fp8_dot(self, device=None) -> bool:
+    def fp8_dtype(self, device=None) -> torch.dtype | None:
         # fp8 tensor-core dots from Ada / Hopper
-        return self.has_cuda_capability(8, 9, device)
+        return torch.float8_e4m3fn if self.has_cuda_capability(8, 9, device) else None
 
     def pci_address(self, device_index: int) -> str | None:
         return _torch_pci_address(device_index)
@@ -177,12 +184,13 @@ class RocmPlatform(Platform):
         # "gfx942:sramecc+:xnack-": what follows the colon are target features
         return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
 
-    def has_fp8_dot(self, device=None) -> bool:
-        # CDNA3 (MI300X, MI325X), whose fp8 MFMA takes the fnuz formats, so Triton emulates
-        # OCP e4m3 dots there, and CDNA4 (MI350X, MI355X), which takes OCP e4m3
+    # CDNA3 (MI300X, MI325X) multiplies the FNUZ formats, CDNA4 (MI350X, MI355X) the OCP ones
+    FP8_DTYPES = {"gfx942": torch.float8_e4m3fnuz, "gfx950": torch.float8_e4m3fn}
+
+    def fp8_dtype(self, device=None) -> torch.dtype | None:
         if device is not None and torch.device(device).type != "cuda":
-            return False
-        return self.arch(device) in ("gfx942", "gfx950")
+            return None
+        return self.FP8_DTYPES.get(self.arch(device))
 
     def inductor_overrides(self, num_tokens: int | None = None) -> dict[str, object]:
         # none until one is measured to help on AMD GPUs

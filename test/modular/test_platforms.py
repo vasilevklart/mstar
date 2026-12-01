@@ -96,20 +96,24 @@ def test_cuda_arch_and_capability(monkeypatch, capability, arch, hopper):
 def test_cuda_fp8_dots_from_ada(monkeypatch, capability, dots):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
     assert CudaPlatform().has_fp8_dot() is dots
+    assert CudaPlatform().fp8_dtype() == (torch.float8_e4m3fn if dots else None)
     assert not CudaPlatform().has_fp8_dot(torch.device("cpu"))
 
 
 @pytest.mark.parametrize(
-    ("gcn", "dots"),
-    [("gfx942:sramecc+:xnack-", True), ("gfx950", True), ("gfx90a:sramecc+:xnack-", False), ("gfx1100", False)],
+    ("gcn", "fp8"),
+    [("gfx942:sramecc+:xnack-", torch.float8_e4m3fnuz), ("gfx950", torch.float8_e4m3fn),
+     ("gfx90a:sramecc+:xnack-", None), ("gfx1100", None)],
 )
-def test_rocm_fp8_dots_on_cdna3_and_cdna4(monkeypatch, gcn, dots):
-    """An MI300X's (9, 4) says nothing here: its arch does."""
+def test_rocm_fp8_dots_on_cdna3_and_cdna4(monkeypatch, gcn, fp8):
+    """An MI300X's (9, 4) says nothing here: its arch does, and names the FNUZ format."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 4))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: SimpleNamespace(gcnArchName=gcn))
-    assert RocmPlatform().has_fp8_dot() is dots
+    assert RocmPlatform().fp8_dtype() == fp8
+    assert RocmPlatform().has_fp8_dot() is (fp8 is not None)
+    assert RocmPlatform().fp8_dtype(torch.device("cpu")) is None
     assert not RocmPlatform().has_fp8_dot(torch.device("cpu"))
-    assert not CpuPlatform().has_fp8_dot()
+    assert CpuPlatform().fp8_dtype() is None and not CpuPlatform().has_fp8_dot()
 
 
 def test_cuda_cpu_device_has_no_capability(monkeypatch):

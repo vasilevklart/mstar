@@ -62,7 +62,7 @@ from mstar.distributed.communication import CommGroup
 from mstar.distributed.utils import divide
 from mstar.engine.resources.lora.config import LoraTarget
 from mstar.model.components.lora.capable import LoraBound, LoraCapable
-from mstar.utils.fp8_block import FP8_DTYPE
+from mstar.utils.fp8_block import FP8_DTYPE, e4m3fn_to_e4m3fnuz_
 
 if TYPE_CHECKING:
     from mstar.engine.resources.lora.pool import ExpertRows, LoraLayerDelta
@@ -726,6 +726,19 @@ def _down_proj_fp8_weight_loader(
             f"the full {full_cols} or the per-rank {cols}"
         )
     param.data[expert_idx, :, :] = loaded_weight
+
+
+def to_native_fp8_(experts: nn.Module, fp8_dtype: torch.dtype, native: torch.dtype | None) -> torch.dtype:
+    """Convert fp8-resident experts (``gate_up_proj_fp8`` / ``down_proj_fp8`` and their
+    ``*_scale_inv``) from the checkpoint's e4m3fn to ``native``, the format their GPU
+    multiplies (``current_platform.fp8_dtype``), once: a gfx942 takes FNUZ only, and Triton
+    would otherwise upcast every e4m3fn dot to f16. ``fp8_dtype`` is their format now;
+    returns their format after."""
+    if fp8_dtype != FP8_DTYPE or native != torch.float8_e4m3fnuz:
+        return fp8_dtype
+    e4m3fn_to_e4m3fnuz_(experts.gate_up_proj_fp8, experts.gate_up_proj_scale_inv)
+    e4m3fn_to_e4m3fnuz_(experts.down_proj_fp8, experts.down_proj_scale_inv)
+    return torch.float8_e4m3fnuz
 
 
 class ParallelSparseMoeBlock(nn.Module):

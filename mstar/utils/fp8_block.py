@@ -88,6 +88,17 @@ class Fp8BlockQuantConfig:
         )
 
 
+def e4m3fn_to_e4m3fnuz_(weight: torch.Tensor, scale_inv: torch.Tensor) -> None:
+    """Re-express block-scale e4m3fn bytes (a ``uint8`` container) as e4m3fnuz, in place: the
+    same bits are half the value in FNUZ (exponent bias 8, not 7), so the scales double, which
+    is exact; 0x80, -0 in e4m3fn and NaN in FNUZ, becomes 0. A checkpoint's NaN bytes (0x7f,
+    0xff) would read as +-240."""
+    assert weight.dtype == torch.uint8, weight.dtype
+    for chunk in weight.view(weight.shape[0], -1).split(16):  # 16 experts' mask at a time
+        chunk.masked_fill_(chunk == 0x80, 0)
+    scale_inv.mul_(2)
+
+
 def dequantize_fp8_block_weight(
     weight_fp8: torch.Tensor,
     scale_inv: torch.Tensor,
