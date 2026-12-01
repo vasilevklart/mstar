@@ -84,8 +84,8 @@ class PinnedStager:
         self._seg = 0  # the segment the cursor is in
         self._off = 0  # the cursor, within that segment
         # per segment: the streams it was copied out on since it was entered
-        # (raw handles on the cudaMemcpyAsync path), then, once left, the
-        # events recorded on them
+        # ((raw handle, device) on the cudaMemcpyAsync path), then, once left,
+        # the events recorded on them
         self._streams: list[list] = [[] for _ in range(depth)]
         self._events: list[list[torch.Event]] = [[] for _ in range(depth)]
         self._lock = threading.Lock()
@@ -238,7 +238,7 @@ class PinnedStager:
                     dst.view(-1).copy_(self._arena[at:at + n], non_blocking=True)
                 at += n
             if direct:
-                stream = (stream, device.index)
+                stream = (stream, dsts[0].get_device())
             streams = self._streams[self._seg]
             if stream not in streams:
                 streams.append(stream)
