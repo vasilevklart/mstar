@@ -288,6 +288,33 @@ def test_an_image_chat_takes_the_data_urls_the_python_adapter_takes(cls, tmp_pat
 
 # ── both frontends answer a chat the same way ────────────────────────────────
 
+# A chat whose prompt names one of these gets that reply from both stubs: a
+# failure after its first delta, or a reply that ends inside a character.
+SCRIPTED_REPLIES = {
+    "late-error": [_Chunk("text", b"Hello "), _Chunk("error", b"Error in worker: boom", {"status": 503})],
+    "split-end": [_Chunk("text", b"Hello \xf0\x9f")],
+}
+
+
+def _scripted(text: str | None) -> list | None:
+    return next((reply for key, reply in SCRIPTED_REPLIES.items() if key in (text or "")), None)
+
+
+class _ScriptedStub(_StubAPIServer):
+    """The Rust frontend's stub, with ``SCRIPTED_REPLIES``."""
+
+    async def iter_result_chunks(self, request_id):
+        reply = _scripted(self.texts.get(request_id))
+        if reply is None:
+            async for c in super().iter_result_chunks(request_id):
+                yield c
+            return
+        for c in reply:
+            yield c
+        if reply[-1].modality != "error" and any(s["rid"] == request_id and s["report_usage"] for s in self.submitted):
+            yield _Chunk("usage", b"", _USAGE)
+
+
 class _PythonServer:
     """What the Python routes call on APIServer, replying as the stub does."""
 
@@ -298,16 +325,24 @@ class _PythonServer:
         self.model_name, self.upload_dir, self.model = model_name, upload_dir, None
         self.served_models = ServedModels.of(model_name, None)
         self.tail = []
+        self.reply = None
 
     def submit_request(self, **kwargs):
         if kwargs.get("report_usage"):
             self.tail = [_Chunk("usage", b"", _USAGE)]
+        self.reply = _scripted(kwargs.get("text"))
         return kwargs["request_id"]
 
     async def collect_results(self, request_id, raw_request=None):
         return [_Chunk("text", b"Hello "), _Chunk("text", b"world"), *self.tail]
 
     async def iter_result_chunk_batches(self, request_id):
+        if self.reply is not None:
+            for c in self.reply:
+                yield [c]
+            if self.reply[-1].modality != "error":
+                yield self.tail
+            return
         yield [_Chunk("text", b"Hello ")]
         yield [_Chunk("text", b"world"), *self.tail]
 
@@ -337,6 +372,11 @@ PARITY_CASES = {
     "chat-stream": ({"messages": [{"role": "user", "content": "안녕"}], "stream": True}, True),
     "chat-stream-usage": ({"messages": [{"role": "user", "content": "hi"}], "stream": True,
                            "stream_options": {"include_usage": True}}, True),
+    # an error event in place of the finish and usage chunks, then [DONE]
+    "chat-stream-late-error": ({"messages": [{"role": "user", "content": "late-error"}], "stream": True,
+                                "stream_options": {"include_usage": True}}, True),
+    # the replacement character rides on the finish delta
+    "chat-stream-split-end": ({"messages": [{"role": "user", "content": "split-end"}], "stream": True}, True),
     "tool-call": ({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "required"}, False),
     "json-mode": ({"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_object"}},
                   False),
@@ -359,9 +399,15 @@ def test_both_frontends_answer_a_chat_with_the_same_status_and_body(case, model,
     body, stream = PARITY_CASES[case]
     monkeypatch.setattr(entrypoint, "api_server", _PythonServer(model, tmp_path))
     py = TestClient(entrypoint.app).post("/v1/chat/completions", json=body)
-    with _model_stack(model, _StubAPIServer()) as (port, _upload):
+    with _model_stack(model, _ScriptedStub()) as (port, _upload):
         rust = _post(port, "/v1/chat/completions", body, timeout=30)
     assert _normalized(*rust, stream) == _normalized(py.status_code, py.content, stream)
+    events = _normalized(*rust, stream)[1]
+    if (case, model) == ("chat-stream-late-error", "qwen3_5_0.8b"):
+        assert events[-2]["error"]["code"] == 503 and events[-1] == "[DONE]"
+    if (case, model) == ("chat-stream-split-end", "qwen3_5_0.8b"):
+        (choice,) = events[-2]["choices"]
+        assert choice["delta"].get("content") == chr(0xFFFD) and choice["finish_reason"] is not None
     if (case, model) == ("remote-image", "qwen3_5_0.8b"):
         # the refusal says what to send instead, and how the operator turns fetching on
         assert py.status_code == 400

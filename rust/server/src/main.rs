@@ -797,8 +797,8 @@ fn chat_sse_payloads(
     include_usage: bool,
 ) -> impl futures::Stream<Item = String> {
     // Set if a terminal error is emitted mid-stream, so the tail below does NOT
-    // append a clean finish + `[DONE]` — a failed request must
-    // not look cleanly completed to the client.
+    // append a clean finish — a failed request must not look cleanly completed
+    // to the client. `[DONE]` still ends the stream, as in `serving_chat.py`.
     let errored = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let role_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // One decoder for the whole stream; the tail flushes what it held back.
@@ -823,9 +823,8 @@ fn chat_sse_payloads(
                 }
                 chunk_json(&id, created, &model, delta, None)
             }),
-            // Terminal mid-stream failure: an OpenAI error event, and suppress
-            // the normal stop/[DONE] tail (mstar's generator exception drops the
-            // connection; the explicit error event is strictly more informative).
+            // Terminal mid-stream failure: an OpenAI error event in place of
+            // the normal stop (and usage) tail.
             Out::Error { status, message, .. } => {
                 errored.store(true, std::sync::atomic::Ordering::SeqCst);
                 Some(sse_error_json(status, &message))
@@ -835,19 +834,15 @@ fn chat_sse_payloads(
     let tail = futures::stream::once(async move {
         let mut out = Vec::new();
         if !errored.load(std::sync::atomic::Ordering::SeqCst) {
-            let with_role = |mut delta: Value| {
-                if !role_sent.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    delta["role"] = json!("assistant");
-                }
-                delta
-            };
+            // what the decoder held back rides on the finish delta
             let rest = text.lock().unwrap().flush();
-            if !rest.is_empty() {
-                out.push(chunk_json(&request_id, created, &model, with_role(json!({"content": rest})), None));
+            let mut delta = if rest.is_empty() { json!({}) } else { json!({"content": rest}) };
+            if !role_sent.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                delta["role"] = json!("assistant");
             }
             let usage = usage.lock().unwrap().take();
             out.push(chunk_json(
-                &request_id, created, &model, with_role(json!({})), Some(finish_reason(usage.as_ref())),
+                &request_id, created, &model, delta, Some(finish_reason(usage.as_ref())),
             ));
             if include_usage {
                 out.push(json!({
@@ -859,8 +854,8 @@ fn chat_sse_payloads(
                     "usage": usage_json(usage.as_ref()),
                 }).to_string());
             }
-            out.push("[DONE]".to_string());
         }
+        out.push("[DONE]".to_string());
         futures::stream::iter(out)
     })
     .flatten();
@@ -2707,14 +2702,29 @@ mod tests {
     }
 
     #[test]
-    fn chat_stream_flushes_an_unfinished_character_before_stop() {
+    fn chat_stream_flushes_an_unfinished_character_on_the_stop_delta() {
         let mut chunks = split_text_chunks();
         chunks.last_mut().unwrap().data.pop(); // the stream ends inside the emoji
         let (content, events) = streamed_content(chunks.into_iter().map(Out::Chunk).collect());
         assert_eq!(content, "中文 \u{FFFD}");
-        let n = events.len();
-        assert_eq!(events[n - 2]["choices"][0]["delta"]["content"], "\u{FFFD}");
-        assert_eq!(events[n - 1]["choices"][0]["finish_reason"], "stop");
+        // as `serving_chat.py` sends it: the held-back text and the finish in one chunk
+        let last = &events.last().unwrap()["choices"][0];
+        assert_eq!((&last["delta"]["content"], &last["finish_reason"]), (&json!("\u{FFFD}"), &json!("stop")));
+    }
+
+    #[test]
+    fn chat_stream_ends_with_done_after_a_late_error_and_no_finish() {
+        for include_usage in [false, true] {
+            // the error drops what the decoder held back (half an emoji): no finish delta carries it
+            let items = vec![
+                Out::Chunk(ResultChunk { modality: "text".to_string(), data: b"Hello \xf0\x9f".to_vec(), metadata: Value::Null }),
+                Out::Error { status: 503, message: "Error in worker: boom".to_string(), refused: false },
+            ];
+            let payloads = streamed_payloads(items, include_usage);
+            assert_eq!(payloads.len(), 3, "{payloads:?}");
+            assert_eq!(serde_json::from_str::<Value>(&payloads[1]).unwrap()["error"]["code"], 503);
+            assert_eq!(payloads[2], "[DONE]");
+        }
     }
 
     // ---- stream_format (OpenAI's switch on /v1/audio/speech) --------------
