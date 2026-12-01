@@ -85,6 +85,14 @@ class GptOssRouter(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         logits = F.linear(hidden_states, self.weight, self.bias)
+        if logits.is_cuda:
+            from mstar.utils.fused_moe.decode import router_topk
+
+            # One Triton program a token: the softmax over every expert, its top k renormalized, which is the
+            # softmax of the top-k logits. torch.topk took two kernels a layer (its select, then a sort of the k)
+            # and a third for the softmax, 10 us at one token on an H200. Experts tied on the softmax (equal logits,
+            # or ones so far below the top that it underflows to zero) go to the lower expert id.
+            return router_topk(logits.contiguous(), None, self.top_k, 1.0, True, softmax=True)
         top, ids = torch.topk(logits, self.top_k, dim=-1)
         return torch.softmax(top.float(), dim=-1), ids
 

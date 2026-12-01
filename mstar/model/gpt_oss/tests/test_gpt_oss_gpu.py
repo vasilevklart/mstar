@@ -24,6 +24,31 @@ def test_sinks_kernel_matches_torch():
     torch.testing.assert_close(apply_sinks_(out.clone(), lse, sinks), want, rtol=0, atol=1e-2)
 
 
+@pytest.mark.parametrize("experts", [32, 128])
+def test_router_kernel_matches_torch(experts):
+    # the CUDA router (one Triton program a token) against the torch form on the same logits: a top k of each
+    # token's logits (where logits tie, either expert is one) and the softmax of those logits, in any order
+    from mstar.model.gpt_oss.config import GptOssConfig
+    from mstar.model.gpt_oss.language_model import GptOssRouter
+    from mstar.model.gpt_oss.tests.test_gpt_oss import _config
+
+    router = GptOssRouter(GptOssConfig.from_dict(_config(num_local_experts=experts, num_experts_per_tok=4))).cuda()
+    g = torch.Generator(device="cuda").manual_seed(0)
+    with torch.no_grad():
+        # logits of order one, as a trained router's: far below the top, the softmax underflows to equal zeros,
+        # and the kernel ranks by it
+        router.weight.normal_(0.0, 0.02, generator=g)
+        router.bias.normal_(generator=g)
+    x = torch.randn(300, router.weight.shape[1], device="cuda", generator=g)
+    logits = torch.nn.functional.linear(x, router.weight, router.bias)
+    top, _ = torch.topk(logits, 4, dim=-1)
+    got_w, got_ids = router(x)
+    assert all(len(set(row)) == 4 for row in got_ids.tolist())
+    torch.testing.assert_close(logits.gather(-1, got_ids).sort(dim=-1, descending=True).values, top, rtol=0, atol=0)
+    torch.testing.assert_close(got_w.sort(dim=-1).values, torch.softmax(top.float(), dim=-1).sort(dim=-1).values,
+                               rtol=1e-5, atol=1e-6)
+
+
 def _reference(experts_cpu, x, weights, ids):
     """The bf16 layout's torch math, on the experts before they're finalized for the GPU."""
     ref = experts_cpu
