@@ -336,6 +336,9 @@ vjepa2 = [
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
     "torchcodec",
+    # the checkpoint's video processor, which the model loads at start; AutoVideoProcessor
+    # maps V-JEPA 2's from 4.53
+    "transformers>=4.53",
 ]
 
 wan22 = [
