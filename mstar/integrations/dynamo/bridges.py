@@ -499,6 +499,7 @@ async def _stream_chunks(server: APIServer, rid: str, context):
     waiter = getattr(context, "async_killed_or_stopped", None) if context is not None else None
     stop = asyncio.ensure_future(waiter()) if waiter is not None else None
     chunks = aiter(server.iter_result_chunks(rid))
+    next_chunk = None
     try:
         while True:
             if _client_gone(context):
@@ -517,9 +518,6 @@ async def _stream_chunks(server: APIServer, rid: str, context):
                 {next_chunk, stop}, return_when=asyncio.FIRST_COMPLETED
             )
             if next_chunk not in done:
-                next_chunk.cancel()
-                with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
-                    await next_chunk
                 return
             try:
                 chunk = next_chunk.result()
@@ -531,6 +529,12 @@ async def _stream_chunks(server: APIServer, rid: str, context):
     finally:
         if stop is not None:
             stop.cancel()
+        # a pending read is cancelled on every way out, the reader's own
+        # cancellation included, so the chunk stream closes with it
+        if next_chunk is not None and not next_chunk.done():
+            next_chunk.cancel()
+            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                await next_chunk
 
 
 # ----------------------------------------------------------------------

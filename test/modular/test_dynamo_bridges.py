@@ -22,6 +22,7 @@ from mstar.integrations.dynamo.bridges import (
     _clean,
     _image_body,
     _speech_body,
+    _stream_chunks,
     _video_body,
     get_tensor_spec,
 )
@@ -575,6 +576,35 @@ def test_images_cancel_before_first_chunk(tmp_path):
     with pytest.raises(RuntimeError, match="cancelled"):
         asyncio.run(run())
     assert server.aborted
+
+
+def test_a_cancelled_reader_closes_its_pending_chunk_read():
+    """A reader cancelled while it waits for a chunk (its caller's task, not
+    the client's stop) cancels the read it started, which closes the
+    server's chunk stream, rather than leaving it pending."""
+
+    async def run():
+        started, closed = asyncio.Event(), asyncio.Event()
+
+        async def chunks(rid):
+            try:
+                started.set()
+                await asyncio.Event().wait()
+                yield rid
+            finally:
+                await asyncio.sleep(0)  # a cleanup that suspends: the reader must wait for it
+                closed.set()
+
+        context = SimpleNamespace(is_stopped=lambda: False, async_killed_or_stopped=asyncio.Event().wait)
+        reader = _stream_chunks(SimpleNamespace(iter_result_chunks=chunks), "r", context)
+        task = asyncio.create_task(anext(reader))
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return closed.is_set()
+
+    assert asyncio.run(run()), "the chunk read was still pending after the reader was cancelled"
 
 
 def test_images_n_follows_native_seed_contract(tmp_path):
