@@ -455,8 +455,10 @@ A name either key doesn't declare fails the request.
 
 The footprint adds the spans, the growth at each loop's iterations (up to the layout's
 ``max_growth``) and the scratch, and rounds up to whole pages per label. A span's own scratch counts only with the spans before
-it, so a window's denoise steps and its commit count once. Under a ``RetentionPolicy`` it
-takes the window's peak instead. ``KVReqConfig.validate`` refuses a request whose footprint
+it, so a window's denoise steps and its commit count once. Under a ``RetentionPolicy`` (a
+cache's window, or the layout's own) it takes the most any one step holds instead: what
+the stream kept when the step began, at most the window and a page, and the step, with
+nothing before the stream's first step. ``KVReqConfig.validate`` refuses a request whose footprint
 is bigger than its pool with a 400 at intake, and ``KVReqConfig.loop_room`` cuts the default
 length of a request that asks for none until it fits. With every loop at 0 iterations, the
 same sum is the prompt a request reserves when its pool admits it.
@@ -1040,12 +1042,16 @@ The spec types are:
        NHD cache and ``layers=(...)``, the KV layer indices this attention runs (the ones
        ``set_layer_idx`` takes). The cache's other layers keep every token, and the
        attentions over it that declare no window run them (Command A+); each attention
-       refuses a layer it doesn't run. The cache works this out from its attentions
+       refuses a layer it doesn't run. A window over every layer of a cache (Gemma 4's
+       sliding layers, in a cache of their own beside its global layers') keeps only the
+       window in all of them, in pages of ``page_size`` (128 tokens when unset); no
+       attention may then read the cache without the window, and ``context_parallel`` is
+       refused. The cache works this out from its attentions
        before anything is built (``derive_kv_groups``); a window at least the cache's
        ``max_seq_len`` keeps every token, so it needs no ``layers`` and costs nothing.
        Startup refuses a window over another kind of cache, a window without ``layers``,
        a layer declared twice, two different windows over one cache (one per cache for
-       now), a window over every layer of a cache, other layers that no attention
+       now), other layers that no attention
        without a window reads, cross attention over such a cache, and a backend other
        than FlashInfer; its kernel must be ``auto`` or ``fa2``, or ``fa3`` on SM90, and
        from SM100 ``auto`` runs ``fa2``. The window's pages hold ``page_size × full
