@@ -66,7 +66,7 @@ uv pip install --torch-backend=auto "mstar-ai[all]"   # install M* from PyPI
 mstar serve bagel          # one command — launch a server (default: http://localhost:8000)
 ```
 
-The PyPI package is `mstar-ai` (`mstar-project` and `mstar-serve` install the same thing); the import package
+M\* serves on Linux with an NVIDIA GPU (Intel XPU: see `docs/installation.rst`; AMD ROCm support is in progress). The PyPI package is `mstar-ai` (`mstar-project` and `mstar-serve` install the same thing); the import package
 and the CLI are `mstar`. Working from a checkout instead: `uv pip install --torch-backend=auto -e .[all]`,
 then build the [Rust extension and HTTP frontend](#rust-extension).
 Qwen3-TTS also needs `uv pip install --no-deps "qwen-tts==0.1.1"` (see `docs/installation.rst`).
@@ -98,18 +98,21 @@ for event in client.chat("Tell me a story", stream=True):   # streaming
 **OpenAI-compatible API**, for every model whose row in the table below lists a `/v1/` route:
 
 ```python
-from openai import OpenAI
+from openai import OpenAI   # uv pip install openai
 client = OpenAI(base_url="http://localhost:8000/v1", api_key="none")
 
 client.chat.completions.create(model="bagel", messages=[{"role": "user", "content": "hi"}])
-client.audio.speech.create(model="orpheus", input="hi", voice="tara")   # text-to-speech
 client.images.generate(model="bagel", prompt="a cat")                   # image generation
+client.audio.speech.create(model="orpheus", input="hi", voice="tara")   # text-to-speech, from `mstar serve orpheus`
 ```
+
+Orpheus's weights are gated on Hugging Face: accept the license on `canopylabs/orpheus-3b-0.1-ft` and
+`canopylabs/orpheus-3b-0.1-pretrained`, and log in (`hf auth login`) before `mstar serve orpheus`.
 
 Runnable scripts and `curl` examples live in [`examples/`](https://github.com/mstar-project/mstar/tree/main/examples). Power users can launch any
 deployment with an explicit config: `mstar-serve --config configs/<model>.yaml`.
 
-_Note_: The **first request(s) on a fresh environment can be slow** — often tens of seconds to a few minutes. mstar ``torch.compile``s the model on first use, and that compilation happens lazily on the first request that exercises each path.
+_Note_: The **first start on a fresh environment takes minutes** — about 8 to 10 on an H200 for Qwen3.5-0.8B and BAGEL. mstar ``torch.compile``s the model, and runs any warmup requests its config defines, before the server is ready, so send requests once `GET /health` returns 200. Some paths still compile on first use (a video model at a new resolution, for example). The compiled artifacts are cached on disk, so later starts are faster.
 
 ## Supported models
 
