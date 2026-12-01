@@ -629,18 +629,25 @@ def test_a_pool_whose_every_layer_slides_keeps_only_the_window() -> None:
 
 def test_a_window_releases_alike_on_the_arena_path_and_the_row_path(monkeypatch) -> None:
     """A step with nothing to index or check commits its rows in one arena call
-    (`PageArena.commit_rows`), and a window over every layer then releases on those rows as the
-    per-row path does; a padding row holds nothing and releases nothing."""
+    (`PageArena.commit_rows`), and a window over every layer then releases on those rows, and
+    settles each one's allotment once its prompt is written, as the per-row path does; a padding
+    row holds nothing and releases nothing."""
+    prompts = (50, 7, 30)
+
     def run(debug: bool) -> list:
         monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", debug)
         m = _window_only_manager(max_num_pages=64)
+        m.local_loops = frozenset({"loop"})
         rids = ("a", "b", "c")
-        for rid in rids:
-            m.ingest_request(rid)
+        for rid, prompt in zip(rids, prompts, strict=True):
+            layout = StreamLayout(spans=(PrefixSpan(prompt, prompt, "walk"),), growth=(("loop", 1),))
+            m.ingest_request(rid, KVReqConfig(kv_layout={"main": layout}, loop_caps={"loop": 40}))
+            m.ask(rid, "LLM", "walk")
+            assert m.reserve(rid, "LLM", "walk", None) is None
         seen = []
         for i in range(40):
-            # prompts of 50, 7 and 30 in chunks of up to 20, then one token a step
-            spans = [min(20, max(1, n - 20 * i)) for n in (50, 7, 30)]
+            # the prompts in chunks of up to 20, then one token a step
+            spans = [min(20, max(1, n - 20 * i)) for n in prompts]
             step = KVStep(segments=(*(Segment(r, "main", n) for r, n in zip(rids, spans, strict=True)),
                                     Segment("pad", "main", 3)))
             ctx = _ctx(*rids)
@@ -648,12 +655,15 @@ def test_a_window_releases_alike_on_the_arena_path_and_the_row_path(monkeypatch)
             assert m.admit(step, ctx).ok
             m.plan(step, ctx)
             m.commit(step, ctx)
-            seen.append([(st.stored_len, st.released, st.page_indices.tolist())
-                         for st in (_stream(m, r) for r in rids)])
+            seen.append([(st.stored_len, st.released, st.page_indices.tolist(), m._allotments[r].pages)
+                         for r, st in ((r, _stream(m, r)) for r in rids)])
         m.assert_pages_conserved()
         return seen
 
-    assert run(debug=False) == run(debug=True)
+    seen = run(debug=False)
+    assert seen == run(debug=True)
+    # the 50-token prompt's allotment settled to its window once written
+    assert seen[-1][0][3] < seen[0][0][3]
 
 
 def test_a_window_over_every_layer_survives_offload_and_reload() -> None:
@@ -681,6 +691,9 @@ def test_a_window_over_every_layer_refuses_what_it_cant_keep() -> None:
     with pytest.raises(ValueError, match="reads this pool"):
         _window_only_manager(needs_remote_transfer=True)
     m = _window_only_manager()
+    # a rebuild writes the whole history as a prompt, which the window's count of a drop leaves
+    # out, so a node with a rebuild policy is refused at load (`Engine._check_rebuild_policies`)
+    assert not m.supports_drop and _window_manager().supports_drop
     m.ingest_request("r")
     _grow(m, "r", "main", 4)
     free = m._arena.num_free

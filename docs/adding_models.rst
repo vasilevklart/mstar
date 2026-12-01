@@ -1065,10 +1065,12 @@ The spec types are:
        every layer at the declared ``page_size``, or at 128 tokens when it is unset, so
        the pool's bytes don't move with the derived page. Such a cache doesn't prefix
        cache yet, so its ``prefix_cache`` goes off (logged at info), and a serving config's
-       ``prefix_cache: true`` is refused. With ``context_parallel`` the window's layers stay
-       whole on every partner (Context parallelism, below). It doesn't fork, serve a node on another instance
-       (replicas included) or hand out
-       ``write_slots`` yet either; each of these is refused.
+       ``prefix_cache: true`` is refused. With ``context_parallel`` the window's layers beside
+       full ones stay whole on every partner (Context parallelism, below). It doesn't fork or
+       serve a node on another instance (replicas included) yet either, and a cache with full
+       and sliding layers doesn't hand out ``write_slots``; each of these is refused. A cache
+       whose every layer keeps the window can't drop a request, so a node with a rebuild policy
+       over one is refused at load.
    * - ``DSASpec(config=DSAConfig(kv_cache=..., topk=...))``
      - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache. A step
        declares ``DSAStep()``, and the resource takes each request's rows from the KV plan.

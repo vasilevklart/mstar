@@ -9,6 +9,7 @@ import torch
 from mstar.communication.tensors import LocalTransferEngine
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec
 from mstar.engine.resources.kv.config import (
+    KVReqConfig,
     KVSpec,
     KVStep,
     PagedKVConfig,
@@ -144,26 +145,39 @@ def test_a_window_holds_every_span_its_one_step_writes():
 
 def test_a_window_group_never_outgrows_its_footprint():
     """A pool whose layers all keep a window releases at every commit, so a step holds what it
-    writes on top of what the last commit kept, however a prompt's steps are chunked."""
+    writes on top of what the last commit kept, however a prompt's steps are chunked, with the
+    non-committing steps a span's or the layout's scratch allows."""
     rng = random.Random(0)
-    for case in range(300):
+    for case in range(400):
         window = rng.choice((3, 8, 13, 24, 40))
         kv = _manager(window)
         retention = kv.config.groups[0].retention
-        kv.ingest_request("r")
         lengths = [rng.randint(1, 60) for _ in range(rng.randint(1, 4))]
-        spans = tuple(PrefixSpan(n, n, "w", opens_step=not i or rng.random() < 0.5) for i, n in enumerate(lengths))
+        spans = tuple(
+            PrefixSpan(n, n, "w", scratch=rng.choice((0, 0, n + rng.randint(0, 9))),
+                       opens_step=not i or rng.random() < 0.5)
+            for i, n in enumerate(lengths)
+        )
         slots, cap = rng.choice((1, 2)), rng.randint(0, 30)
-        layout = StreamLayout(spans=spans, growth=(("loop", slots),))
+        layout = StreamLayout(spans=spans, growth=(("loop", slots),), scratch=rng.choice((0, 0, 5, 17)))
+        kv.ingest_request("r", KVReqConfig(kv_layout={"main": layout}, loop_caps={"loop": cap}))
         peak = 0
         for step in layout.steps():
-            left = sum(span.length for span in step)
+            # a non-committing step first writes up to the step's scratch, as a denoised window does
+            scratch, offset = 0, 0
+            for span in step:
+                scratch, offset = max(scratch, offset + span.scratch), offset + span.length
+            if scratch:
+                peak = max(peak, _grow(kv, "r", scratch, commit=False))
+            left = offset
             while left:
                 chunk = rng.randint(1, left)
                 peak = max(peak, _grow(kv, "r", chunk))
                 left -= chunk
         for _ in range(cap):
             peak = max(peak, _grow(kv, "r", slots))
+        if layout.scratch:
+            peak = max(peak, _grow(kv, "r", layout.scratch, commit=False))
         footprint = layout.pages({"loop": cap}, PS, retention)
         assert peak <= footprint, f"case {case}: {layout} at cap {cap} held {peak} pages, past {footprint}"
 

@@ -681,7 +681,11 @@ class KVManager(AttentionResource):
         # the first group's window, where every layer of the pool keeps one (`keep_window`), else None
         self._window0 = self._groups[0].retention
         # (index, group) of each group that keeps a window
-        self._retained = ((0, self._groups[0]),) * (self._window0 is not None) + self._windows
+        self._retained = tuple((g, group) for g, group in enumerate(self._groups) if group.retention is not None)
+        if self._window0 is not None:
+            # A drop counts what the request comes back with at its window, but its rebuild writes
+            # the whole history as a prompt first, so a node with a rebuild policy is refused at load.
+            self.supports_drop = False
         # layer -> the index of its group
         self._layer_group = [0] * cfg.num_layers
         for g, group in enumerate(self._groups):
@@ -2246,10 +2250,11 @@ class KVManager(AttentionResource):
             # below covers. A segment against the sink (`_sinks`) reserves
             # nothing (`_reserves`) and is not marked.
             marked: list[tuple[Segment, CacheStream]] = []
-            # In a pool of one group, the rows whose pages already cover their
-            # span are found in one call and marked after; the rest reserve
-            # below. A pool with a window covers its later groups too, and a
-            # chunked row reserves ahead, so those steps take every row here.
+            # In a pool of one group (a window-only one included), the rows whose
+            # pages already cover their span are found in one call and marked
+            # after; the rest reserve below. A pool with a window beside full
+            # layers covers its later groups too, and a chunked row reserves
+            # ahead, so those steps take every row here.
             ready: list[CacheStream] = []
             rows = step.segments
             repeats = ctx.repeats
@@ -3268,7 +3273,7 @@ class KVManager(AttentionResource):
                     if self._window0 is not None:
                         # the same, where the first group keeps the window
                         self._apply_retention(segment.request_id, stream, self._window0, touch=False)
-                    if self._retained and segment.request_id in self._allotments:
+                    if self._retained and self._ends_prompt(stream, span) and segment.request_id in self._allotments:
                         self._settle_window_allotment(segment, stream)
                     # The step's retention, if it declared one: drop what aged
                     # past the context budget now that this step's tokens
@@ -3395,27 +3400,30 @@ class KVManager(AttentionResource):
             stream = streams[rid][segment.label]
             if stream.stored_len >= limit:
                 self._apply_retention(rid, stream, policy, touch=False)
-            prompt = stream.prompt_end
-            if prompt is not None and rid in allotments:
-                written = stream.stored_len + stream.released
-                if written - segment.span < prompt <= written:
-                    self._settle_window_allotment(segment, stream)
+            if self._ends_prompt(stream, segment.span) and rid in allotments:
+                self._settle_window_allotment(segment, stream)
+
+    @staticmethod
+    def _ends_prompt(stream: CacheStream, span: int) -> bool:
+        """Whether the commit of ``span`` tokens wrote the last of the stream's prompt
+        (`CacheStream.prompt_end`). A growth loop that runs before the last span ends the prompt
+        early, as it does for the first group's allotment. Under the lock."""
+        prompt = stream.prompt_end
+        if prompt is None:
+            return False
+        written = stream.stored_len + stream.released
+        return written - span < prompt <= written
 
     def _settle_window_allotment(self, segment: Segment, stream: CacheStream) -> None:
-        """On the commit that writes the last of a stream's prompt, drop its window groups' share of
-        the allotment to what they hold, or what its growth cycles through if that is more. The
-        allotment covers the prompt, and the pages a window released while the prompt filled stayed
-        in it for the prompt's later steps; past the prompt a window's pages only cycle, so the rest
-        is room again. A growth loop that runs before the last span ends the prompt early here, as it
-        does for the first group's allotment. Under the lock."""
+        """On the commit that writes the last of a stream's prompt (`_ends_prompt`), drop its window
+        groups' share of the allotment to what they hold, or what its growth cycles through if that
+        is more. The allotment covers the prompt, and the pages a window released while the prompt
+        filled stayed in it for the prompt's later steps; past the prompt a window's pages only
+        cycle, so the rest is room again. Under the lock."""
         rid = segment.request_id
         layout = self._held_layout(rid, segment.label)
-        if layout is None:
-            return
-        prompt = sum(span.length for span in layout.spans)
-        written = stream.stored_len + stream.released
         overrides = self._overrides[rid]
-        if not written - segment.span < prompt <= written or segment.label not in overrides.opened_labels(self._nodes):
+        if layout is None or segment.label not in overrides.opened_labels(self._nodes):
             return
         caps = overrides.loop_caps or {}
         prompt_caps = dict.fromkeys(caps, 0)
@@ -3570,9 +3578,9 @@ class KVManager(AttentionResource):
         return None
 
     def _laid_out_tokens(self, rid: str) -> int:
-        # `check_drop` allows at most one laid-out label; a rebuild writes what a window released too
+        # `check_drop` allows at most one laid-out label
         laid_out = [label for label, layout in (self._overrides[rid].kv_layout or {}).items() if layout.spans]
-        return sum(self._streams[rid][label].stored_len + self._streams[rid][label].released for label in laid_out)
+        return sum(self._streams[rid][label].stored_len for label in laid_out)
 
     def drop(self, rid: str, tokens: int) -> int:
         """Take ``rid``'s KV off the device without a host copy, and return the
@@ -4177,7 +4185,9 @@ class KVManager(AttentionResource):
         step that committed in between (the next one is already running when
         the worker finishes a publication) does not leak into it. A commit
         only appends pages, so the snapshot's page count still names the
-        pages it saw. A reset or a fork in between replaces the list (the
+        pages it saw, except in a pool that keeps a window, which releases its
+        front pages at commit and serves no remote reader (refused at build).
+        A reset or a fork in between replaces the list (the
         stream's ``reset_generation`` moves); the snapshot describes pages
         that no longer exist then, and the stream is published as it stands."""
         del node_name, graph_walk

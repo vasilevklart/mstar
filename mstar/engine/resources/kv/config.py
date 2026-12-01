@@ -981,8 +981,8 @@ class RetentionPolicy:
         return -(-(self.holds(page_size) + step) // page_size)
 
     def holds(self, page_size: int) -> int:
-        """The most tokens, in pages of ``page_size``, a stream under this policy holds after a
-        commit. `KVManager._apply_retention` leaves less than a page over the budget, so the
+        """The most tokens a stream under this policy holds after a commit, its pages being
+        ``page_size`` tokens. `KVManager._apply_retention` leaves less than a page over the budget, so the
         window peaks at the protected prefix plus the budget, or at the prefix rounded up to a
         page if that is larger, plus a page of overrun."""
         prefix = self.protected_prefix
@@ -1047,8 +1047,9 @@ class StreamLayout:
         under ``retention`` (the layout's own where None), the most any one step holds: what the
         stream held when it began, at most what retention `holds` after a commit, and the step.
 
-        A growth loop may run before a span, so a step's start counts every grown slot, except
-        the first step's: the stream holds nothing before its first write."""
+        A growth loop may run before a later span, so such a step's start counts every grown
+        slot. The first step's doesn't: a stream's first write is its first span (the prompt a
+        request is laid out with), and it holds nothing before it."""
         if retention is None:
             retention = self.retention
         total = self.slots(caps)
@@ -1078,6 +1079,8 @@ class StreamLayout:
         return -(-self._past_spans(total, grown, retention.holds(page_size)) // page_size)
 
     def _past_spans(self, total: int, grown: int, holds: int) -> int:
+        """Tokens a step after the spans holds at most, a stream of ``total`` slots, ``grown`` of
+        them grown, keeping at most ``holds`` after a commit."""
         need = min(total, holds) + self.scratch
         for _, slots in self.growth if grown else ():
             need = max(need, min(total - slots, holds) + slots)
