@@ -48,8 +48,13 @@ if TYPE_CHECKING:
 class FlashInferManager(PlacedAttention):
     supports_split_steps = True
     supports_drop = True
-    # it runs an eager step's `AttentionStep.blocks` (`_plan_blocks`), which a `BlockWindow` read needs
-    reads_blocks = True
+
+    @property
+    def reads_blocks(self) -> bool:
+        """Whether it runs a step's `AttentionStep.blocks` (`_plan_blocks`), which a `BlockWindow` read needs: over a
+        pool no placement stripes, on a node whose steps don't split. Read when a handle binds the read, and checked
+        again at each step's plan."""
+        return self._placement is None and self._shard is None
 
     def __init__(
         self,
@@ -502,8 +507,10 @@ class FlashInferManager(PlacedAttention):
         their own over the row's keys up to the block's end, not causal, the window still bounding them. That pass
         gives a block query what a `BlockWindow` sees, the keys in (q - window, block end), and its output replaces
         the first pass's for those queries. Whole pages before a block's first query's window are left out of its
-        row, which shifts its queries and keys alike. The two passes run one after the other on the step's stream, so
-        they share the slot's workspace, which holds only a run's partial outputs."""
+        row, which shifts its queries and keys alike. The pass doesn't split its keys: fa2's scheduler sizes a
+        windowed tile's keys as a causal tile's, ``window_left`` plus the tile, so a split would drop the block's keys
+        past each tile (on the 26B's geometry, an image ending past ~1,150 tokens). The two passes run one after the
+        other on the step's stream, so they share the slot's workspace, which holds only a run's partial outputs."""
         indptrs = kv_out.cpu_indptrs
         qo = indptrs.qo_indptr.numpy().astype(np.int64)
         kv_indptr = indptrs.paged_kv_indptr.numpy().astype(np.int64)
@@ -546,7 +553,7 @@ class FlashInferManager(PlacedAttention):
             qo_indptr=i32(block_qo), paged_kv_indptr=i32(block_kv),
             paged_kv_indices=i32(np.concatenate(block_pages)), paged_kv_last_page_len=i32(block_last),
             kv_lens=i32(block_lens).as_subclass(HostLens), causal=False, dtype=self._dtype,
-            window_left=self._window_left,
+            window_left=self._window_left, disable_split_kv=True,
         )
         rows_index = to_device_nonblocking(torch.from_numpy(np.concatenate(queries)), self._device)
         return _BlockRows(rows_wrapper, wrapper, rows_index)

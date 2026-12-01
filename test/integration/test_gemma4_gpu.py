@@ -28,21 +28,21 @@ def _reference(q, k, v, window):
     return F.scaled_dot_product_attention(qf, kf, vf, attn_mask=mask, scale=1.0).transpose(0, 1)
 
 
-def _paged(kv_lens, head_dim):
+def _paged(kv_lens, head_dim, page=PAGE, kv_heads=NKV):
     """A paged cache holding each request's random K/V in its own run of pages."""
-    pages = [-(-n // PAGE) for n in kv_lens]
-    cache = torch.zeros(sum(pages), 2, PAGE, NKV, head_dim, dtype=torch.bfloat16, device=DEVICE)
+    pages = [-(-n // page) for n in kv_lens]
+    cache = torch.zeros(sum(pages), 2, page, kv_heads, head_dim, dtype=torch.bfloat16, device=DEVICE)
     ks, vs, indptr, last, first = [], [], [0], [], 0
     for n, p in zip(kv_lens, pages, strict=True):
-        k, v = (torch.randn(n, NKV, head_dim, dtype=torch.bfloat16, device=DEVICE) for _ in range(2))
+        k, v = (torch.randn(n, kv_heads, head_dim, dtype=torch.bfloat16, device=DEVICE) for _ in range(2))
         for i, x in enumerate((k, v)):
-            padded = torch.zeros(p * PAGE, NKV, head_dim, dtype=torch.bfloat16, device=DEVICE)
+            padded = torch.zeros(p * page, kv_heads, head_dim, dtype=torch.bfloat16, device=DEVICE)
             padded[:n] = x
-            cache[first:first + p, i] = padded.view(p, PAGE, NKV, head_dim)
+            cache[first:first + p, i] = padded.view(p, page, kv_heads, head_dim)
         ks.append(k)
         vs.append(v)
         indptr.append(indptr[-1] + p)
-        last.append(n - (p - 1) * PAGE)
+        last.append(n - (p - 1) * page)
         first += p
     i32 = lambda x: torch.tensor(x, dtype=torch.int32, device=DEVICE)  # noqa: E731
     return cache, ks, vs, i32(indptr), torch.arange(first, dtype=torch.int32, device=DEVICE), i32(last)
@@ -113,12 +113,9 @@ def _blocks_reference(q, k, v, before, blocks, window):
     return F.scaled_dot_product_attention(qf, kf, vf, attn_mask=mask, scale=1.0).transpose(0, 1)
 
 
-@pytest.mark.parametrize("backend", ["auto", "fa2"])
-def test_image_blocks_on_the_sliding_layers_match_transformers_mask(backend):
-    """The attention manager plans a step's blocks (`AttentionStep.blocks`) as a second pass and runs
-    both: a fresh prompt with two images, one longer than the window; a row over kept keys whose block
-    starts past a window of whole pages, which the block pass leaves out; and a row without images."""
-    pytest.importorskip("flashinfer")
+def _attend_with_blocks(backend, rows, window, page, q_heads, kv_heads, head_dim=256):
+    """The attention manager over a one-layer windowed pool, planning a step of ``rows`` (keys kept before
+    the step, its queries, its blocks) with their blocks, run; each row's output beside transformers'."""
     from mstar.engine.resources.attn.base import AttentionManager
     from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
     from mstar.engine.resources.base import EngineResourceInfo
@@ -128,14 +125,11 @@ def test_image_blocks_on_the_sliding_layers_match_transformers_mask(backend):
     from mstar.engine.resources.step import Segment, StepContext
 
     torch.manual_seed(0)
-    window, head_dim = 64, 256
-    # (keys kept before the step, the step's queries, its blocks)
-    rows = [(0, 300, ((5, 105), (150, 180))), (200, 120, ((10, 90),)), (0, 50, ())]
     kv_lens = [before + n for before, n, _ in rows]
-    cache, ks, vs, kv_indptr, indices, last = _paged(kv_lens, head_dim)
+    cache, ks, vs, kv_indptr, indices, _ = _paged(kv_lens, head_dim, page, kv_heads)
     kv = KVSpec(resource_key="kv", nodes={"LLM"}, config=PagedKVConfig(
-        num_layers=1, num_qo_heads=NQ, num_kv_heads=NKV, head_dim=head_dim, max_seq_len=4096, page_size=PAGE,
-        max_num_pages=cache.shape[0],
+        num_layers=1, num_qo_heads=q_heads, num_kv_heads=kv_heads, head_dim=head_dim, max_seq_len=32768,
+        page_size=page, max_num_pages=cache.shape[0],
     ))
     spec = AttentionSpec(resource_key="attn", nodes={"LLM"}, config=AttentionConfig(
         "kv", flashinfer_backend=backend, sliding_window=window, layers=(0,), sm_scale=1.0,
@@ -153,19 +147,44 @@ def test_image_blocks_on_the_sliding_layers_match_transformers_mask(backend):
     step = AttentionStep(segments=tuple(Segment(v.request_id, "main", v.to_compute) for v in views), blocks=blocks)
     manager.plan(step, StepContext(
         tuple(v.request_id for v in views), "prefill_vision", 0, False,
-        plan_results={"kv": {"main": KVPlanOutput(build_paged_indptrs(views, PAGE), views)}},
+        plan_results={"kv": {"main": KVPlanOutput(build_paged_indptrs(views, page), views)}},
     ))
-    qs = [torch.randn(n, NQ, head_dim, dtype=torch.bfloat16, device=DEVICE) for _, n, _ in rows]
+    qs = [torch.randn(n, q_heads, head_dim, dtype=torch.bfloat16, device=DEVICE) for _, n, _ in rows]
     q = torch.cat(qs)
     out = manager.run(q, "main", cache)
-    start = 0
+    start, pairs = 0, []
     for (before, n, row_blocks), qr, k, v in zip(rows, qs, ks, vs, strict=True):
-        want = _blocks_reference(qr, k, v, before, row_blocks, window)
-        torch.testing.assert_close(out[start:start + n].float(), want, rtol=0, atol=ATOL)
+        pairs.append((out[start:start + n].float(), _blocks_reference(qr, k, v, before, row_blocks, window)))
         start += n
+    return manager, q, pairs
+
+
+@pytest.mark.parametrize("backend", ["auto", "fa2"])
+def test_image_blocks_on_the_sliding_layers_match_transformers_mask(backend):
+    """The attention manager plans a step's blocks (`AttentionStep.blocks`) as a second pass and runs
+    both: a fresh prompt with two images, one longer than the window; a row over kept keys whose block
+    starts past a window of whole pages, which the block pass leaves out; and a row without images."""
+    pytest.importorskip("flashinfer")
+    rows = [(0, 300, ((5, 105), (150, 180))), (200, 120, ((10, 90),)), (0, 50, ())]
+    manager, q, pairs = _attend_with_blocks(backend, rows, window=64, page=PAGE, q_heads=NQ, kv_heads=NKV)
+    for got, want in pairs:
+        torch.testing.assert_close(got, want, rtol=0, atol=ATOL)
     # each row's last query is the rows' plan's
     hidden = torch.arange(q.shape[0], device=DEVICE, dtype=torch.float32)[:, None]
     assert manager.select_last_hidden(hidden).flatten().tolist() == [299, 419, 469]
+
+
+@pytest.mark.parametrize("backend", ["auto", "fa2"])
+def test_an_image_past_the_window_on_gemmas_shape(backend):
+    """The 26B's sliding geometry (16 query heads over 8 KV heads of 256, a 1024 window, 128-token pages)
+    with a 280-token image after 1,100 tokens of text. A block's row holds more keys than fa2's scheduler
+    sizes a windowed tile for (the window and the tile), so a split of its keys would drop the image's later
+    tokens; the block pass plans unsplit."""
+    pytest.importorskip("flashinfer")
+    rows = [(0, 1400, ((1101, 1381),)), (0, 300, ((10, 290),))]
+    _, _, pairs = _attend_with_blocks(backend, rows, window=1024, page=128, q_heads=16, kv_heads=8)
+    for got, want in pairs:
+        torch.testing.assert_close(got, want, rtol=0, atol=ATOL)
 
 
 @pytest.mark.parametrize("tokens", [1, 16, 300])

@@ -44,15 +44,21 @@ class LLMSubmodule(DeclaredTokenDecoder):
         32, 64, 128, 256, 512, 1024, 2048, MAX_BATCH_TOKENS + DeclaredTokenDecoder.MIXED_CAPTURE_BATCH_SIZES[-1],
     ]
 
+    def __init__(self, model: torch.nn.Module, config: Any, encoders=()):
+        super().__init__(model, config, encoders)
+        # an image's tokens see one another only where the checkpoint says so (`Gemma4Model.declare_state`, whose
+        # image walk then reads through a BlockWindow); otherwise they read causally, as the reference does
+        self._image_blocks = bool(self._media_walks) and config.text.use_bidirectional_attention == "vision"
+
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
         # An image prompt's step plans a second attention pass for its blocks, from the step's own blocks, which
         # FlashInfer plans eagerly (`FlashInferManager._plan_blocks`): its walks don't capture.
-        return [
-            config for config in super().get_accelerator_graph_configs(device, tp_world_size)
-            if config.capture_graph_walk not in self._media_walks
-        ]
+        configs = super().get_accelerator_graph_configs(device, tp_world_size)
+        if not self._image_blocks:
+            return configs
+        return [config for config in configs if config.capture_graph_walk not in self._media_walks]
 
     def declare_step(
         self,
@@ -63,16 +69,17 @@ class LLMSubmodule(DeclaredTokenDecoder):
         **kwargs,
     ) -> SubmoduleStep:
         step = super().declare_step(graph_walk, request_ids, inputs, per_request_info, **kwargs)
-        if graph_walk not in self._media_walks:
+        if not self._image_blocks or graph_walk not in self._media_walks:
             return step
         # a media row is a whole prompt (the media walks don't chunk), so each image lies in its step
         blocks = {
             (rid, "main"): row_blocks for rid, inp in zip(request_ids, inputs, strict=True)
             if (mask := inp.tensor_inputs.get(MEDIA_MASK)) is not None and (row_blocks := image_blocks(mask))
         }
-        if blocks:
-            step.state = {**step.state, self.KV_CACHE: dataclasses.replace(step.state[self.KV_CACHE], blocks=blocks)}
-        return step
+        if not blocks:
+            return step
+        kv = dataclasses.replace(step.state[self.KV_CACHE], blocks=blocks)
+        return dataclasses.replace(step, state={**step.state, self.KV_CACHE: kv})
 
     def node_step(
         self, segments: list[Segment], prefill_tokens: Mapping[int, torch.Tensor], advance: tuple[int, ...] | None,

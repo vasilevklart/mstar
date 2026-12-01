@@ -160,7 +160,9 @@ def _ours(hf, cfg: dict, state: dict | None = None, vision=None) -> tuple[LLMSub
         SLIDING_ATTN: _Attention(sliding_kv, specs[SLIDING_ATTN].config),
         GLOBAL_ATTN: _Attention(global_kv, specs[GLOBAL_ATTN].config),
     }
-    node = LLMSubmodule(model, SimpleNamespace(stop_token_ids=(1,), hidden_size=config.hidden_size))
+    node = LLMSubmodule(
+        model, SimpleNamespace(stop_token_ids=(1,), hidden_size=config.hidden_size, text=config), encoders,
+    )
     model_stub = SimpleNamespace(declare_state=lambda: declared, get_combined_graph_walks=text_combined_walks)
     node.bind_node_state(node_handles(model_stub, "LLM", resources))
     return node, positions

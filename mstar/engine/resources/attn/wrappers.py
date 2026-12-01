@@ -332,12 +332,17 @@ class FlashInferPrefillWrapper(PagedKernel):
         dtype: torch.dtype = torch.bfloat16,
         kv_lens: torch.Tensor | None = None,
         window_left: int = -1,
+        disable_split_kv: bool = False,
         **kwargs
     ):
         """Plan attention and compute KV write indices.
 
         ``window_left`` is the number of preceding positions each query sees;
-        -1 is unbounded.
+        -1 is unbounded. ``disable_split_kv`` keeps each query tile's keys in
+        one CTA, which a non-causal plan with a window needs on fa2: its
+        scheduler sizes a windowed tile's keys as a causal one's, ``window_left``
+        plus the tile, so a split cuts off the keys past the tile's queries
+        (eager only).
 
         In CUDA graph mode, updates static buffers via .copy_() so that
         the same GPU addresses are used during graph replay.
@@ -350,6 +355,8 @@ class FlashInferPrefillWrapper(PagedKernel):
         consume them as CPU and async-H2D copy to the device for our own
         per-token bookkeeping below.
         """
+        if disable_split_kv and self.accelerator_graph:
+            raise ValueError("disable_split_kv is planned eagerly; a captured wrapper plans its splits once")
         if self.accelerator_graph and paged_kv_indices.device.type != "cuda":
             # planned inline behind the step in flight, which a pageable copy
             # would wait for: stage page-locked, copy the indices in ourselves
@@ -386,6 +393,7 @@ class FlashInferPrefillWrapper(PagedKernel):
             # host lengths, so plan neither rebuilds them nor copies pageable ones
             seq_lens=kv_lens,
             window_left=window_left,
+            disable_split_kv=disable_split_kv,
         )
         self._pin_row_count()
 

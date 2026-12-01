@@ -168,9 +168,10 @@ class Gemma4VisionTower(nn.Module):
         return hidden
 
     def project(self, hidden: torch.Tensor, **_: torch.Tensor) -> torch.Tensor:
-        """Each run of ``k * k`` patches (`cell_order`) averaged into a soft token in fp32, then
-        scaled, standardized and projected."""
-        pooled = hidden.float().view(-1, self._cell, hidden.shape[-1]).mean(1) * self._root
+        """Each run of ``k * k`` patches (`cell_order`) averaged into a soft token in fp32 and
+        rounded to the tower's dtype, as the reference's pooler returns it, then scaled,
+        standardized in fp32, and projected."""
+        pooled = hidden.float().view(-1, self._cell, hidden.shape[-1]).mean(1).to(hidden.dtype).float() * self._root
         pooled = ((pooled - self.std_bias.float()) * self.std_scale.float()).to(hidden.dtype)
         return self.embedding_projection(rms_norm_no_weight(pooled, self._eps))
 

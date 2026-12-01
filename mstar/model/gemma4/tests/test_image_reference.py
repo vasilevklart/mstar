@@ -17,13 +17,15 @@ import torch
 
 pytest.importorskip("transformers.models.gemma4.modeling_gemma4")
 
+from mstar.model.components.sampled_token_decoder import MEDIA_EMBEDS, MEDIA_MASK  # noqa: E402
 from mstar.model.gemma4.components.vision import Gemma4VisionTower, cell_order  # noqa: E402
-from mstar.model.gemma4.config import Gemma4VisionConfig  # noqa: E402
+from mstar.model.gemma4.config import KV_CACHE, Gemma4VisionConfig  # noqa: E402
 from mstar.model.gemma4.submodules import image_blocks  # noqa: E402
 from mstar.model.gemma4.tests.test_reference import TINY, WINDOW, _ours, _step  # noqa: E402
 from mstar.model.gemma4.tests.test_vision_reference import VISION, _Within  # noqa: E402
 from mstar.model.gemma4.weight_loader import load_vision_tensors  # noqa: E402
 from mstar.model.multimodal import splice_media  # noqa: E402
+from mstar.model.submodule_base import ARNodeInputs  # noqa: E402
 
 TEXT = dict(TINY, use_bidirectional_attention="vision")
 IMAGE, BOI, EOI = 120, 121, 122
@@ -123,9 +125,15 @@ def test_an_image_prompt_then_decode_match_transformers(blocks):
         text_state = {name: t for name, t in hf.state_dict().items() if name.startswith("model.language_model.")}
         node, rope = _ours(None, TEXT, state=text_state, vision=Gemma4VisionConfig.from_dict(VISION))
         mask = prompt == IMAGE
-        embeds = splice_media(node.model.embed(prompt), mask, _soft_tokens(_tower(hf), images))
-        got = [_step(node, rope, prompt, 0, walk="prefill_vision", embeds=embeds,
-                     blocks=image_blocks(mask) if blocks else ())]
+        soft = _soft_tokens(_tower(hf), images)
+        embeds = splice_media(node.model.embed(prompt), mask, soft)
+        # the blocks the node names on the image walk's step, as the engine would take them
+        declared = node.declare_step("prefill_vision", [7], [ARNodeInputs(
+            input_seq_len=len(prompt), input_ids=prompt, tensor_inputs={MEDIA_EMBEDS: soft, MEDIA_MASK: mask},
+        )])
+        named = declared.state[KV_CACHE].blocks[(7, "main")]
+        assert named == ((4, 16), (22, 26))
+        got = [_step(node, rope, prompt, 0, walk="prefill_vision", embeds=embeds, blocks=named if blocks else ())]
         for i in range(len(prompt), len(sequence)):
             got.append(_step(node, rope, sequence[i:i + 1], i, walk="decode"))
         got = torch.cat(got)
@@ -141,3 +149,30 @@ def test_image_blocks_are_the_runs_of_the_mask():
     assert image_blocks(mask) == ((1, 3), (5, 6), (7, 10))
     assert image_blocks(torch.zeros(4, dtype=torch.bool)) == ()
     assert image_blocks(torch.ones(3, dtype=torch.bool)) == ((0, 3),)
+
+
+@pytest.mark.parametrize("bidirectional", ["vision", None])
+def test_blocks_are_named_on_the_image_walk_only_where_the_checkpoint_reads_images_whole(bidirectional):
+    """A text walk's step names none, and a checkpoint without `use_bidirectional_attention: "vision"` reads
+    its images causally (one Window read, which takes no blocks), as transformers does."""
+    node, _ = _ours(None, dict(TEXT, use_bidirectional_attention=bidirectional), state=_text_state(),
+                    vision=Gemma4VisionConfig.from_dict(VISION))
+    mask = torch.tensor([0, 1, 1, 1, 0, 0], dtype=torch.bool)
+    image = ARNodeInputs(input_seq_len=6, input_ids=torch.arange(6), tensor_inputs={
+        MEDIA_EMBEDS: torch.zeros(3, TEXT["hidden_size"]), MEDIA_MASK: mask,
+    })
+    on_image = node.declare_step("prefill_vision", [3], [image]).state[KV_CACHE].blocks
+    assert on_image == ({(3, "main"): ((1, 4),)} if bidirectional else {})
+    text = ARNodeInputs(input_seq_len=6, input_ids=torch.arange(6))
+    assert not node.declare_step("prefill_text", [3], [text]).state[KV_CACHE].blocks
+    # the image walk's prefill runs uncaptured only where its blocks plan a second pass
+    walks = {config.capture_graph_walk for config in node.get_accelerator_graph_configs(torch.device("cpu"))}
+    assert ("prefill_vision" in walks) == (bidirectional is None)
+
+
+def _text_state() -> dict:
+    """A random text tower's weights under the checkpoint's names."""
+    from mstar.model.gemma4.tests.test_reference import _hf as text_hf
+
+    hf = text_hf(TINY)
+    return {f"model.language_model.{k[len('model.'):]}": v for k, v in hf.state_dict().items() if k.startswith("model.")}
