@@ -69,17 +69,21 @@ def _tuned_buckets():
 
 
 @pytest.fixture
-def untuned():
+def untuned(tmp_path, monkeypatch):
     """FlashInfer's tuner starts each case empty: its tactics are process-wide, so a case run after a tuned one
-    would otherwise run the tuned tactics whatever the order or selection of cases."""
+    would otherwise run the tuned tactics whatever the order or selection of cases. The tactics file goes to a
+    compile cache directory of the case's own, so none is reused from an earlier run."""
     from flashinfer.autotuner import AutoTuner
 
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
     AutoTuner.get().clear_cache()
-    yield
+    yield tmp_path
     AutoTuner.get().clear_cache()
 
 
-def _check_flashinfer_experts(tokens, tune):
+def _check_flashinfer_experts(tokens, tactics):
+    """FlashInfer's experts at ``tokens`` against torch, on its ``default`` tactics, ones ``tuned`` at load, or ones
+    the load ``loaded`` from an earlier start's file."""
     from flashinfer.fused_moe.utils import map_to_hybrid_bucket
 
     x = torch.randn(tokens, _H, device="cuda", generator=torch.Generator(device="cuda").manual_seed(1)) * 0.5
@@ -89,12 +93,14 @@ def _check_flashinfer_experts(tokens, tune):
     assert experts.finalize(FLASHINFER_SM90, max_tokens=_MAX_TOKENS) == FLASHINFER_SM90
     # the engine casts the node to its dtype after the model finalizes; FlashInfer's swiglu scalars stay fp32
     experts.to(torch.bfloat16)
-    if tune:
+    if tactics != "default":
         experts.autotune(_K, torch.bfloat16)
+    if tactics == "tuned":
         # the bucket this step looks its tactic up in was tuned (the default tactic is correct too, so the numbers
         # alone wouldn't show a miss)
         assert map_to_hybrid_bucket(tokens, _MAX_TOKENS) in _tuned_buckets()
     else:
+        # nothing profiled: no tuning, or all of it loaded
         assert not _tuned_buckets()
     got = experts(x.to(torch.bfloat16), weights, ids).float()
     torch.testing.assert_close(got, want, rtol=3e-2, atol=3e-2 * want.abs().max().item())
@@ -103,8 +109,7 @@ def _check_flashinfer_experts(tokens, tune):
 @_hopper
 @pytest.mark.parametrize("tokens", [1, 16, 300])
 def test_flashinfer_experts_match_torch(tokens, untuned):
-    # FlashInfer's default tactics
-    _check_flashinfer_experts(tokens, tune=False)
+    _check_flashinfer_experts(tokens, "default")
 
 
 @_hopper
@@ -112,4 +117,26 @@ def test_flashinfer_experts_match_torch(tokens, untuned):
 def test_autotuned_flashinfer_experts_match_torch(tokens, untuned):
     # the tactics serving runs, tuned at load: steps between the powers of two (600, 1500) take the 256-step
     # buckets', and one past the largest step the largest bucket's
-    _check_flashinfer_experts(tokens, tune=True)
+    _check_flashinfer_experts(tokens, "tuned")
+
+
+@_hopper
+def test_tuned_tactics_are_kept_for_the_next_start(untuned, monkeypatch):
+    from flashinfer.autotuner import AutoTuner
+
+    cuda = torch.device("cuda")
+    path = mxfp4.tactics_cache_path(cuda, _MAX_TOKENS)
+    assert path is not None and path.parent.parent == untuned
+    # another bucket range is another file
+    assert mxfp4.tactics_cache_path(cuda, 1024) != path
+    _check_flashinfer_experts(600, "tuned")
+    assert path.is_file()
+    # the next start: an empty tuner, the same compile cache directory. Its tuning loads the file, profiles nothing
+    AutoTuner.get().clear_cache()
+    _check_flashinfer_experts(1500, "loaded")
+    # a file that doesn't read is tuned over
+    AutoTuner.get().clear_cache()
+    path.write_text("{")
+    _check_flashinfer_experts(600, "tuned")
+    monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR")
+    assert mxfp4.tactics_cache_path(cuda, _MAX_TOKENS) is None

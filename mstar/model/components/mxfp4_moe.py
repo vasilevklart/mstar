@@ -107,8 +107,9 @@ class Mxfp4Experts(nn.Module):
 
     def autotune(self, top_k: int, dtype: torch.dtype) -> None:
         """Tune FlashInfer's MoE for this layer's shape, ``top_k`` experts a token and ``dtype`` activations, up to
-        the node's largest step (`mxfp4.autotune_flashinfer_sm90`). The tactics are process-wide, so one layer
-        tunes every layer of its shape. Nothing to tune for the bf16 layout."""
+        the node's largest step, or load the tactics an earlier start kept beside the compile caches
+        (`mxfp4.autotune_flashinfer_sm90`). The tactics are process-wide, so one layer tunes every layer of its
+        shape. Nothing to tune for the bf16 layout."""
         if self.backend == FLASHINFER_SM90:
             mxfp4.autotune_flashinfer_sm90(self._flashinfer, top_k, dtype, self._max_tokens)
 

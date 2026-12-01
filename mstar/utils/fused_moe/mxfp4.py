@@ -17,9 +17,16 @@ interleaves gate and up rows (gate ``2i``, up ``2i + 1``); the layouts here take
 
 from __future__ import annotations
 
+import json
+import logging
+import os
+import re
+from pathlib import Path
 from typing import NamedTuple
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 # e2m1: sign, two exponent bits, one mantissa bit
 E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
@@ -161,24 +168,58 @@ def flashinfer_sm90_experts(
     )
 
 
+def tactics_cache_path(device: torch.device, tune_max_tokens: int) -> Path | None:
+    """Where tuned MoE tactics persist across starts: beside the compile caches (``TORCHINDUCTOR_CACHE_DIR``, by
+    default ``~/.cache/mstar/torchinductor``), one file per GPU model, FlashInfer version and bucket range, so a
+    change in any of them tunes afresh. Within the file FlashInfer keys each tactic by its op and shapes, and it
+    refuses a file another environment wrote. None without a writable compile cache directory."""
+    import flashinfer
+
+    root = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+    if not root:
+        return None
+    gpu = re.sub(r"[^A-Za-z0-9.]+", "_", torch.cuda.get_device_name(device)).strip("_")
+    major, minor = torch.cuda.get_device_capability(device)
+    name = f"{gpu}-sm{major}{minor}-flashinfer{flashinfer.__version__}-max{tune_max_tokens}.json"
+    path = Path(root) / "flashinfer_moe_tactics" / name
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return path if os.access(path.parent, os.W_OK) else None
+
+
 @torch.no_grad()
 def autotune_flashinfer_sm90(weights: FlashInferMxfp4, top_k: int, dtype: torch.dtype, tune_max_tokens: int) -> None:
     """Run FlashInfer's autotuner over the layer's shapes once, so every later call (every layer of the same shape,
     every capture) takes the tactic it measured fastest for its token bucket rather than the default. Its buckets
     are FlashInfer's own up to ``tune_max_tokens``, the largest step the node runs (`get_hybrid_num_tokens_buckets`:
     to 2048, the powers of two to 256, then steps of 256); a larger step takes the largest bucket's tactic. On one
-    gpt-oss-20b layer on an H200 the tuned tactics are 1.9-2.8x faster
-    from 256 to 2048 tokens; tuning to 2048 takes about 1 minute of its start (3 for the 120b's 128 experts). The
-    choice lives in FlashInfer's process-wide tuner cache."""
-    from flashinfer.autotuner import autotune
+    gpt-oss-20b layer on an H200 the tuned tactics are 1.9-2.8x faster from 256 to 2048 tokens; tuning to 2048 takes
+    about 1 minute of the 20b's start (3 for the 120b's 128 experts). The tactics live in FlashInfer's process-wide
+    tuner cache, and in a file (`tactics_cache_path`) that a later start loads instead of tuning again."""
+    from flashinfer.autotuner import AutoTuner, autotune
 
     experts, device = weights.w13.shape[0], weights.w13.device
+    cache = tactics_cache_path(device, tune_max_tokens)
+    if cache is not None and cache.exists():
+        try:
+            json.loads(cache.read_text())
+        except (OSError, ValueError):
+            # e.g. a start killed while writing it, which FlashInfer would raise on
+            logger.warning("FlashInfer MoE tactics at %s don't read as JSON; tuning afresh", cache)
+            cache.unlink(missing_ok=True)
     generator = torch.Generator(device).manual_seed(0)
     x = torch.randn(tune_max_tokens, weights.hidden, device=device, generator=generator).to(dtype)
     ids = torch.argsort(torch.rand(tune_max_tokens, experts, device=device, generator=generator), dim=-1)
     scores = torch.full((tune_max_tokens, top_k), 1.0 / top_k, device=device)
-    with autotune(True):
+    profiled = len(AutoTuner.get().profiling_cache)
+    with autotune(True, cache=None if cache is None else str(cache)):
         flashinfer_sm90_experts(x, weights, scores, ids[:, :top_k].to(torch.int32), tune_max_tokens)
+    if len(AutoTuner.get().profiling_cache) == profiled:
+        logger.info("FlashInfer MoE tactics reused from %s", cache or "this process's tuning")
+    else:
+        logger.info("FlashInfer MoE tactics tuned%s", "" if cache is None else f", kept in {cache}")
 
 
 def flashinfer_sm90_applies(device: torch.device) -> bool:
