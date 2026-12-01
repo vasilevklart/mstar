@@ -312,9 +312,10 @@ def test_encoder_submodule_batches_and_declares_one_capture_per_batch_size():
     assert torch.allclose(out["a"]["encoder_states"][0], single["encoder_states"][0], atol=1e-5)
 
 
-def test_encoder_capture_traces_the_encoder_once_for_every_batch_size():
+def test_encoder_capture_traces_the_encoder_once_for_batch_sizes_above_one():
     """The per-request outputs are built outside the compiled frame: inside it, the request list's length guards
-    the batch size, and every captured batch size would trace the whole encoder again."""
+    the batch size, and every captured batch size would trace the whole encoder again. (Batch size 1 gets a trace of
+    its own: Dynamo specializes sizes 0 and 1.)"""
     from torch._dynamo.utils import counters
 
     from mstar.engine.accelerator_graph_runner import compile_captured

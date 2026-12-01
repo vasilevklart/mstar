@@ -119,11 +119,9 @@ class WhisperEncoderSubmodule(NodeSubmodule):
     # when the default compile was max-autotune (now MSTAR_COMPILE_LEVEL=2);
     # not yet measured at the default level 1.
     ENCODER_COMPILE = True
-    # The engine's blanket torch.compile of ``forward_batched`` traces the
-    # per-request Python around the tensor work and guards on request ids
-    # and batch composition, so every new batch recompiled (1-2 s stalls,
-    # up to the recompile limit per frame) until it was measured and
-    # switched off. Every window is graph-replayed anyway.
+    # Off: every window is graph-replayed, and the engine's blanket
+    # torch.compile of the eager path recompiled the encoder for every new
+    # batch (1-2 s stalls, up to the recompile limit per frame).
     disable_torch_compile = True
 
     def __init__(self, encoder: WhisperEncoderModel, config: WhisperModelConfig):

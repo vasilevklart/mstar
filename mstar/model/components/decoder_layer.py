@@ -87,8 +87,9 @@ def no_cursor(i: int, self_attn: nn.Module) -> None:
 
 
 def eager_frame(forward: Callable) -> Callable:
-    """Dynamo skips ``forward``'s frame and still compiles what it calls, for a frame around `run_layers` with no tensor
-    work of its own. Otherwise it and its resume after `run_layers` would recompile on every shape for nothing."""
+    """Dynamo skips ``forward``'s frame and still compiles what it calls, for a frame with no tensor work of its own:
+    one around `run_layers`, or one that loops over per-request entries. Otherwise it (and its resume after each call
+    that breaks the graph) would trace again for every shape or batch size for nothing."""
     dynamo = torch._dynamo.eval_frame
     dynamo.set_code_exec_strategy(
         forward.__code__, dynamo.FrameExecStrategy(dynamo.FrameAction.SKIP, dynamo.FrameAction.DEFAULT),
