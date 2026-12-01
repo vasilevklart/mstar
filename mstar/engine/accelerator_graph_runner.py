@@ -44,7 +44,7 @@ from mstar.model.submodule_base import (
     with_segment_steps,
 )
 from mstar.platforms import current_platform
-from mstar.platforms.compile import deterministic_inductor_options, with_inductor_overrides
+from mstar.platforms.compile import PerShapeInductor, deterministic_inductor_options, with_inductor_overrides
 from mstar.utils import profiler
 from mstar.utils.device import DeviceCapability
 
@@ -109,6 +109,18 @@ def compile_kwargs(
     options.update(kwargs.pop("options", None) or {})
     options.update(inductor_options)
     return {**kwargs, "options": options}
+
+
+def compile_captured(
+    forward: Callable[..., Any], config_mode: str | None, inductor_options: Mapping[str, Any] | None = None,
+) -> Callable[..., Any]:
+    """``forward`` compiled for a capture config's buckets (`compile_kwargs`): traced by Dynamo once at its first
+    bucket and once more, symbolic, at its second, and compiled by Inductor per bucket (`PerShapeInductor`)."""
+    kwargs = compile_kwargs(config_mode, inductor_options)
+    if os.environ.get("MSTAR_TRACE_ONCE", "0") != "1":  # prototype A/B switch
+        return torch.compile(forward, **kwargs)
+    backend = PerShapeInductor(kwargs.pop("mode", None), kwargs.pop("options", None))
+    return torch.compile(forward, fullgraph=kwargs["fullgraph"], dynamic=None, backend=backend)
 
 
 def blocked_capture_resources(step, resources: Mapping[str, Resource]) -> list[str]:
@@ -1418,8 +1430,8 @@ class AcceleratorGraphRunner:
         if not spec.config.compile:
             return forward
         if spec.config_idx not in self._compiled_forwards:
-            self._compiled_forwards[spec.config_idx] = torch.compile(
-                forward, **compile_kwargs(spec.config.compile_mode, spec.config.inductor_options),
+            self._compiled_forwards[spec.config_idx] = compile_captured(
+                forward, spec.config.compile_mode, spec.config.inductor_options,
             )
         return with_recompile_limit(with_inductor_overrides(
             self._compiled_forwards[spec.config_idx], spec.num_tokens,
@@ -2004,6 +2016,8 @@ class PiecewiseAcceleratorGraphRunner:
         # scopes buffer allocation; `label` carries it but mangled with the region
         self._node_name = node_name
         self._prepared_shapes: list | None = None
+        # ``capture_fn`` compiled once for every shape (`compile_captured`), on the first warm-up
+        self._compiled_fn: Callable[..., Any] | None = None
 
         # [] captures nothing: an eager-only region, which ``run`` still drives
         # through its step
@@ -2338,10 +2352,9 @@ class PiecewiseAcceleratorGraphRunner:
 
         fn = self._config.capture_fn
         if self._config.compile:
-            fn = with_inductor_overrides(
-                torch.compile(fn, **compile_kwargs(self._config.compile_mode)),
-                shape.total_tokens,
-            )
+            if self._compiled_fn is None:
+                self._compiled_fn = compile_captured(fn, self._config.compile_mode)
+            fn = with_inductor_overrides(self._compiled_fn, shape.total_tokens)
 
         def run_fn():
             try:
