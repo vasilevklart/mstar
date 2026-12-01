@@ -138,8 +138,10 @@ class LatentMoE(nn.Module):
         self.world = self.comm_group.world_size
 
     def process_weights_after_loading(self, device=None) -> None:
-        del device
-        self.gate.finalize_weights()
+        # with the tuned kernels on the GPU, a decode's routing (fp32 logits, biased top-16, renormalized weights)
+        # runs in fused_moe's two router kernels, ties to the lower expert
+        on_gpu = device is not None and torch.device(device).type == "cuda"
+        self.gate.finalize_weights(topk_kernel=on_gpu and not self.reference)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         topk_weights, topk_ids, _ = self.gate(x)
