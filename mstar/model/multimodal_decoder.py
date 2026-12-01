@@ -43,7 +43,7 @@ from mstar.model.base import (
     WalkStep,
     state_layouts,
 )
-from mstar.model.components.request_kwargs import sample_settings
+from mstar.model.components.request_kwargs import ngram_history, sample_settings
 from mstar.model.keys import KV_CACHE, MIXED, PREFILL_TEXT, SAMPLER
 from mstar.model.multimodal import (
     MEDIA_LAYOUT,
@@ -73,6 +73,7 @@ SAMPLING_KEYS = (
     "temperature", "top_p", "top_k", "min_p",
     "repetition_penalty", "penalize_prompt", "ignore_eos",
     "return_logprobs", "logprobs_mode",
+    "no_repeat_ngram_size", "no_repeat_ngram_window_size",
 )
 
 # A mixed step's prompt rows (as many as `max_rows_in_combined` lets in) take
@@ -154,6 +155,8 @@ class MultimodalDecoderModel(Model):
     # the checkpoint's sampling defaults, under whatever a request sets (set
     # by `__init__`; a model built without it reads none)
     sampling_defaults: Mapping[str, object] = MappingProxyType({})
+    # ids the n-gram ban never bans, when the defaults ban n-grams
+    no_repeat_ngram_exempt_ids: tuple[int, ...] = ()
 
     def __init__(self, model_path_hf: str, cache_dir: str | None = None):
         self.model_path_hf = model_path_hf
@@ -408,13 +411,15 @@ class MultimodalDecoderModel(Model):
     # -----------------------------------------------------------------------
 
     def _sampler_spec(self, vocab_size: int) -> SamplerSpec:
-        """The LLM's sampler. Its min-p filter is on only where the checkpoint
-        defaults min_p; elsewhere a request's min_p > 0 is refused at
-        admission (a 400), not dropped."""
+        """The LLM's sampler. Its min-p filter and n-gram ban are on only where
+        the checkpoint defaults them; elsewhere a request asking for one is
+        refused at admission (a 400), not dropped."""
         return SamplerSpec(
             resource_key=SAMPLER, nodes={"LLM"}, vocab_size=vocab_size,
             enable_repetition_penalty=True,
             enable_min_p=bool(self.sampling_defaults.get("min_p")),
+            no_repeat_ngram_history=ngram_history(self.sampling_defaults),
+            no_repeat_ngram_exempt_ids=self.no_repeat_ngram_exempt_ids,
         )
 
     def get_request_resource_configs(

@@ -133,6 +133,7 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
             ),
             "conv": TensorType((conv_dim, c.linear_conv_kernel_dim - 1), dtype=None, shard=0),
         })
+        sampler = self._sampler_spec(c.vocab_size)
         state = [
             Array(
                 KV_CACHE, nodes={"LLM"}, layers=c.full_layer_indices,
@@ -147,8 +148,8 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
                 updates={CONV: CausalConv(), LINEAR_ATTN: GatedDeltaNet(qk_l2norm=True)},
             ),
             Sampler(
-                SAMPLER, nodes={"LLM"}, vocab_size=c.vocab_size, penalty=True,
-                min_p=self._sampler_spec(c.vocab_size).enable_min_p,
+                SAMPLER, nodes={"LLM"}, vocab_size=c.vocab_size, penalty=True, min_p=sampler.enable_min_p,
+                ngram_history=sampler.no_repeat_ngram_history, ngram_exempt_ids=sampler.no_repeat_ngram_exempt_ids,
             ),
             # Prefill steps may split over the LLM's SP ranks, and decode never does, so decode's compiled frame
             # traces the bracket straight through. "none" until a deployment opts in: the LLM on SP ranks over KV

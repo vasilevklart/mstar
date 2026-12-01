@@ -24,6 +24,7 @@ from mstar.engine.resources.sampler.utils import (
     Sampler,
     SamplerBuffers,
     SamplingConfig,
+    TokenHistory,
     _rng_offset_stride,
     samples_greedy,
 )
@@ -62,6 +63,8 @@ class SamplerResource(Resource):
         enable_logprobs: bool = False,
         enable_processed_logprobs: bool = False,
         greedy_capture: bool | None = None,
+        no_repeat_ngram_history: int = 0,
+        no_repeat_ngram_exempt_ids: tuple[int, ...] = (),
     ):
         self._track_seen_tokens = enable_repetition_penalty
         self._loopback_state = dict(loopback_state or {})
@@ -91,6 +94,22 @@ class SamplerResource(Resource):
             self._stop_ids = torch.tensor(
                 sorted(set(min_tokens_stop_ids)), dtype=torch.long, device=device,
             )
+        if no_repeat_ngram_history < 0:
+            raise ValueError(f"no_repeat_ngram_history={no_repeat_ngram_history} must be >= 0")
+        # The n-gram ban's sequences, built only when the spec enables the ban.
+        # Only a request that bans takes a row: the rest read the scratch row.
+        self._ngram: TokenHistory | None = None
+        self._ngram_exempt: torch.Tensor | None = None
+        if no_repeat_ngram_history:
+            self._ngram = TokenHistory(no_repeat_ngram_history, device)
+            if no_repeat_ngram_exempt_ids:
+                self._ngram_exempt = torch.tensor(
+                    sorted(set(no_repeat_ngram_exempt_ids)), dtype=torch.long, device=device,
+                )
+        # Resident requests that ban n-grams, kept like `_penalty_rids`; a step
+        # with none of them gathers and scatters no sequence.
+        self._ngram_rids: set[str] = set()
+        self._ngram_this_step = False
         # Decided once for the node, so its eager and captured steps draw through
         # the same kernel: fused_sample (small vocabularies) lacks these processors,
         # so a node that enables one draws through FlashInfer, asked for or not.
@@ -103,6 +122,8 @@ class SamplerResource(Resource):
             history=self._history,
             stop_ids=self._stop_ids,
             enable_top_p_first=enable_top_p_first,
+            ngram=self._ngram,
+            ngram_exempt=self._ngram_exempt,
             fused_draw=self.fused_draw,
         )
         # Two flags, because they have different lifetimes.
@@ -206,6 +227,8 @@ class SamplerResource(Resource):
             enable_logprobs=spec.enable_logprobs,
             enable_processed_logprobs=spec.enable_processed_logprobs,
             greedy_capture=spec.greedy_capture,
+            no_repeat_ngram_history=spec.no_repeat_ngram_history,
+            no_repeat_ngram_exempt_ids=tuple(spec.no_repeat_ngram_exempt_ids),
         )
 
     def build_accelerator_graph_buffers(
@@ -246,6 +269,8 @@ class SamplerResource(Resource):
                 stop_ids=self._stop_ids,
                 enable_top_p_first=self._enable_top_p_first,
                 enable_processed_logprobs=self._enable_processed_logprobs,
+                ngram=self._ngram,
+                ngram_exempt=self._ngram_exempt,
             )
         return options
 
@@ -290,6 +315,12 @@ class SamplerResource(Resource):
             self._sampled_rids.add(rid)
         if self._history is not None:
             self._history.register(rid)
+        if resolved.no_repeat_ngram_size > 0:
+            self._ngram_rids.add(rid)
+            self._ngram.register(rid)
+        elif rid in self._ngram_rids:  # a re-ingest that drops the ban
+            self._ngram_rids.discard(rid)
+            self._ngram.unregister(rid)
         if self._cg_buffers is not None and not self._cg_buffers.ingraph_scatter:
             # with the in-graph scatter the row is taken at admission (`reserve`)
             self._cg_buffers.register_request(
@@ -330,10 +361,21 @@ class SamplerResource(Resource):
         processed = cfg.return_logprobs and cfg.logprobs_mode == "processed"
         if processed and not self._enable_processed_logprobs:
             return "asks for processed logprobs but the node's SamplerSpec has enable_processed_logprobs=False"
-        if (cfg.uses_history or cfg.uses_filter_order or processed) and self._sampler.device.type != "cuda":
+        ngram, window = cfg.no_repeat_ngram_size, cfg.no_repeat_ngram_window_size
+        if ngram < 0 or window < 0:
+            return f"asks for no_repeat_ngram_size={ngram}, no_repeat_ngram_window_size={window}; both must be >= 0"
+        history = self._ngram.window if self._ngram is not None else 0
+        if ngram > 0 and max(ngram, window) > history:
+            # past it the ring holds no whole n-gram, or not all of the window
             return (
-                "asks for repetition_window, min_tokens, top_p_first, top_p_min_keep or "
-                f"processed logprobs, which are CUDA-only (device {self._sampler.device})"
+                f"asks for no_repeat_ngram_size={ngram}, no_repeat_ngram_window_size={window} but the "
+                f"node's SamplerSpec has no_repeat_ngram_history={history}"
+            )
+        cuda_only = cfg.uses_history or cfg.uses_filter_order or processed or ngram > 0
+        if cuda_only and self._sampler.device.type != "cuda":
+            return (
+                "asks for repetition_window, min_tokens, top_p_first, top_p_min_keep, "
+                f"no_repeat_ngram_size or processed logprobs, which are CUDA-only (device {self._sampler.device})"
             )
         return None
 
@@ -374,6 +416,9 @@ class SamplerResource(Resource):
         self._cached_prefix.pop(rid, None)
         if self._history is not None:
             self._history.unregister(rid)
+        if rid in self._ngram_rids:
+            self._ngram_rids.discard(rid)
+            self._ngram.unregister(rid)
         if self._cg_buffers is not None:
             self._cg_buffers.unregister_request(rid)
 
@@ -487,6 +532,7 @@ class SamplerResource(Resource):
         if (
             bufs is None or not bufs.ingraph_scatter or self._penalty_live or self._history is not None
             or (self._logprob_rids and not self._logprob_rids.isdisjoint(ctx.request_ids))
+            or (self._ngram_rids and not self._ngram_rids.isdisjoint(ctx.request_ids))
             or self._kept_rids_of(step, ctx) is not None
         ):
             return 1
@@ -578,6 +624,33 @@ class SamplerResource(Resource):
         kept = frozenset(ctx.request_ids) if step.kept_rids is None else step.kept_rids
         return kept - mid_prefill.keys() - rebuild
 
+    def _track_prompts(self, step: SamplerStep, ctx: StepContext) -> None:
+        """Fold the step's prompt tokens, and those a prefix-cache hit kept out
+        of its inputs, into the seen-token masks (``penalize_prompt``) and the
+        banning requests' sequences. A sequence is ordered, so the cached tokens
+        go first, by position, and a rebuild re-prefills tokens it already has."""
+        configs = self._sampler._sampling_config
+        penalty = self._penalty_live
+        ngram = self._ngram if self._ngram_this_step else None
+
+        def track(rid, tokens) -> None:
+            if penalty and configs[rid].penalize_prompt:
+                self._sampler.get_token_mask(rid).add_tokens(tokens)
+            if ngram is not None and rid in self._ngram_rids and rid not in ctx.rebuild_rids:
+                ngram.extend(rid, tokens)
+
+        # dropped as they are used: `plan` runs on every step of a resident
+        # request, and these belong to the one prefill that was cut
+        for rid in ctx.request_ids:
+            skipped = self._cached_prefix.pop(rid, None)
+            if skipped is not None:
+                for _, tokens in sorted(skipped.items()):
+                    track(rid, tokens)
+        for rid, tokens in step.prefill_tracked_tokens.items():
+            # a replay's padding rows are declared too, and hold no state
+            if not ctx.is_padding_row(rid):
+                track(rid, tokens)
+
     def plan(self, step: SamplerStep, ctx: StepContext):
         laps = PhaseLaps(f"{ctx.plan_phase}.sampler.")
         self._set_penalty_flags(step, ctx)
@@ -589,21 +662,9 @@ class SamplerResource(Resource):
             # repeat because none of its rows asked, and a request ingested since is
             # no row of it. Its one row per request would be the last replay's.
             self._logprobs_this_step = bool(self._logprob_rids) and ctx.repeats == 1
-        if not ctx.is_preplan and self._penalty_live:
-            configs = self._sampler._sampling_config
-            for rid, tokens in step.prefill_tracked_tokens.items():
-                # a replay's padding rows are declared too, and hold no mask
-                if ctx.is_padding_row(rid):
-                    continue
-                if configs[rid].penalize_prompt:
-                    self._sampler.get_token_mask(rid).add_tokens(tokens)
-            # dropped as they are used: `plan` runs on every step of a resident
-            # request, and these belong to the one prefill that was cut
-            for rid in ctx.request_ids:
-                skipped = self._cached_prefix.pop(rid, None)
-                if skipped is not None and configs[rid].penalize_prompt:
-                    for tokens in skipped.values():
-                        self._sampler.get_token_mask(rid).add_tokens(tokens)
+            self._ngram_this_step = bool(self._ngram_rids) and not self._ngram_rids.isdisjoint(ctx.request_ids)
+            if self._penalty_live or self._ngram_this_step:
+                self._track_prompts(step, ctx)
 
         # A step planned ahead promotes here. Its static config was gathered in
         # the preplan; the per-step state (RNG offset + seen-token mask) is NOT
@@ -698,6 +759,8 @@ class SamplerResource(Resource):
             )
         if self._history is not None:
             self._history.gather_step(ctx.request_ids, padded_bs)
+        if self._ngram_this_step:
+            self._ngram.gather_step(ctx.request_ids, padded_bs)
 
     def commit(self, step: SamplerStep, ctx: StepContext):
         # None on an eager step, which never gathered one
@@ -717,6 +780,10 @@ class SamplerResource(Resource):
             if keep_gpu is None:
                 keep_gpu = self._cg_buffers.keep_mask(keep)
             self._history.scatter_step(keep_gpu)
+        if self._ngram_this_step:
+            if keep_gpu is None:
+                keep_gpu = self._cg_buffers.keep_mask(keep)
+            self._ngram.scatter_step(keep_gpu)
         if self._cg_buffers.ingraph_scatter:
             # the captured sample scattered both rows itself, a dropped row's to the trash row
             if self._penalty_needed_this_step:

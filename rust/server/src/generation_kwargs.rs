@@ -67,6 +67,8 @@ const REAL_RULES: &[Rule<f64>] = &[
 /// `INT_KNOB_RULES`, and `max_output_tokens` and the output geometry (`_INT_RULES`).
 const INT_RULES: &[Rule<i128>] = &[
     ("top_k", ">= 0 (0 is off)", |v| v >= 0),
+    ("no_repeat_ngram_size", ">= 0 (0 is off)", |v| v >= 0),
+    ("no_repeat_ngram_window_size", ">= 0 (0 is no window)", |v| v >= 0),
     ("max_output_tokens", ">= 1", |v| v >= 1),
     ("num_inference_steps", ">= 1", |v| v >= 1),
     ("num_step", ">= 1", |v| v >= 1),
@@ -281,6 +283,17 @@ mod tests {
         assert_eq!(err(json!({"ignore_eos": "yes"})), "ignore_eos must be true or false; got 'yes'");
         assert_eq!(err(json!({"seed": true})), "seed must be an integer, got True.");
         assert_eq!(err(json!({"temperature": "inf"})), "temperature must be a finite number >= 0 (0 is greedy); got inf");
+        assert_eq!(err(json!({"no_repeat_ngram_size": -1})), "no_repeat_ngram_size must be an integer >= 0 (0 is off); got -1");
+        assert_eq!(
+            err(json!({"no_repeat_ngram_window_size": 1.5})),
+            "no_repeat_ngram_window_size must be an integer >= 0 (0 is no window); got 1.5"
+        );
+    }
+
+    #[test]
+    fn the_ngram_ban_knobs_are_integers() {
+        let out = into_map(normalize(kw(json!({"no_repeat_ngram_size": "35", "no_repeat_ngram_window_size": 128.0}))).unwrap());
+        assert_eq!(Value::Object(out), json!({"no_repeat_ngram_size": 35, "no_repeat_ngram_window_size": 128}));
     }
 
     #[test]

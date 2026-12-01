@@ -318,6 +318,16 @@ notes in :doc:`models` say so.
    * - ``penalize_prompt``
      - ``true`` / ``false``
      - Whether ``repetition_penalty`` also counts the prompt (default ``true``).
+   * - ``no_repeat_ngram_size``
+     - integer ``>= 0``
+     - ``0`` is off. No token may complete an n-gram of this size that the request's
+       tokens, its prompt's included, already hold (transformers'
+       ``no_repeat_ngram_size``). A model whose sampler has no n-gram ban refuses it; a
+       deployment turns one on in its ``resources:`` block (:doc:`serving`).
+   * - ``no_repeat_ngram_window_size``
+     - integer ``>= 0``
+     - Only n-grams inside the last this-many tokens count, as Unlimited-OCR's
+       ``generation_config.json`` asks. ``0`` looks back as far as the sampler keeps.
    * - ``seed``
      - signed 64-bit integer
      - Seeds FlashInfer's sampler. A seeded request repeats only when its batch

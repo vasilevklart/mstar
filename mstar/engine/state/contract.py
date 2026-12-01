@@ -402,10 +402,13 @@ class Sampler:
     min_p: bool = False
     eos_ids: tuple[int, ...] = ()    # the ids min_tokens bars
     draws: int = 1                   # draws in each step that lists it
+    ngram_history: int = 0           # tokens the n-gram ban looks back over; 0: no ban
+    ngram_exempt_ids: tuple[int, ...] = ()    # ids the ban never bans
 
     def __post_init__(self):
         object.__setattr__(self, "nodes", frozenset(self.nodes))
         object.__setattr__(self, "eos_ids", tuple(self.eos_ids))
+        object.__setattr__(self, "ngram_exempt_ids", tuple(self.ngram_exempt_ids))
         if not self.nodes:
             raise ValueError(f"Sampler {self.name!r}.nodes must be non-empty")
 
@@ -468,6 +471,8 @@ class SampleSettings:
     top_p_min_keep: int = 1
     return_logprobs: bool = False
     logprobs_mode: str = "raw"
+    no_repeat_ngram_size: int = 0
+    no_repeat_ngram_window_size: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)

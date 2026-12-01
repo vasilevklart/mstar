@@ -424,6 +424,8 @@ def _text(**fields):
 
 TEXT_CHAT_CASES = {
     "accepted": _text(temperature=0.3, top_p=0.9, max_tokens=16, seed=2, top_k=5),
+    # vLLM's extra sampling params ride extra_body; an integer-valued string or float normalizes alike
+    "ngram-ban": _text(temperature=0, no_repeat_ngram_size="35", no_repeat_ngram_window_size=128.0),
     # one input modality per part, or a model that rebuilds its turns from them keeps only the first
     "multi-turn": {"model": "glm52", "messages": [
         {"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"},

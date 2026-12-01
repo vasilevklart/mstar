@@ -32,6 +32,8 @@ REAL_KNOB_RULES = {
 }
 INT_KNOB_RULES = {
     "top_k": (">= 0 (0 is off)", lambda v: v >= 0),
+    "no_repeat_ngram_size": (">= 0 (0 is off)", lambda v: v >= 0),
+    "no_repeat_ngram_window_size": (">= 0 (0 is no window)", lambda v: v >= 0),
 }
 BOOL_KNOBS = ("ignore_eos", "penalize_prompt", "return_logprobs")
 
@@ -110,11 +112,21 @@ class SamplerSpec(NodeResourceSpec):
     # always. The twins cost capture memory and time, so a deployment that never
     # samples greedily turns them off in its ``resources:`` block.
     greedy_capture: bool | None = None
+    # The n-gram ban (``no_repeat_ngram_size``): how many of a request's latest
+    # tokens, its prompt's included, the ban looks back over. A request's window
+    # is at most this, and one without a window looks back this far. 0: no ban,
+    # and a request asking for one is refused.
+    no_repeat_ngram_history: int = 0
+    # Ids the ban never bans (DeepSeek-OCR's table cells).
+    no_repeat_ngram_exempt_ids: tuple[int, ...] = ()
 
     def apply_yaml_overrides(
         self, enable_logprobs: bool | None = None, enable_processed_logprobs: bool | None = None,
-        greedy_capture: bool | None = None,
+        greedy_capture: bool | None = None, no_repeat_ngram_history: int | None = None,
     ) -> None:
+        if no_repeat_ngram_history is not None:
+            check_int_knob("no_repeat_ngram_history", no_repeat_ngram_history, ">= 0", lambda v: v >= 0)
+            self.no_repeat_ngram_history = no_repeat_ngram_history
         if greedy_capture is not None:
             check_bool_knob("greedy_capture", greedy_capture)
             self.greedy_capture = greedy_capture
@@ -166,6 +178,13 @@ class SamplingReqConfig(ResourceReqConfig):
     # "processed", the distribution it was drawn from (0 for greedy).
     return_logprobs: bool = False
     logprobs_mode: str = "raw"
+    # HF's ``no_repeat_ngram_size``: no token may complete an n-gram of this
+    # size that the request's tokens, prompt included, already hold. 0 is off.
+    no_repeat_ngram_size: int = 0
+    # Only the n-grams inside the last this-many tokens count (Unlimited-OCR's
+    # generation_config key); 0: as far back as the node keeps
+    # (``SamplerSpec.no_repeat_ngram_history``).
+    no_repeat_ngram_window_size: int = 0
     _seed: int = 0 # set by the conductor
 
     def apply_conductor_config(
@@ -202,6 +221,19 @@ class SamplingReqConfig(ResourceReqConfig):
             raise ValueError("this deployment does not report logprobs; leave return_logprobs unset")
         if self.return_logprobs and self.logprobs_mode == "processed" and not spec.enable_processed_logprobs:
             raise ValueError("this deployment does not report processed logprobs; use logprobs_mode 'raw'")
+        if self.no_repeat_ngram_size:
+            history = spec.no_repeat_ngram_history
+            if not history:
+                raise ValueError(
+                    "this deployment has no n-gram ban (its sampler's no_repeat_ngram_history is 0); "
+                    "send no_repeat_ngram_size 0 or leave it unset"
+                )
+            if max(self.no_repeat_ngram_size, self.no_repeat_ngram_window_size or 0) > history:
+                raise ValueError(
+                    f"no_repeat_ngram_size and no_repeat_ngram_window_size must be at most {history}, "
+                    "the tokens this deployment's n-gram ban looks back over; got "
+                    f"{self.no_repeat_ngram_size} and {self.no_repeat_ngram_window_size}"
+                )
         # a windowed penalty counts the generation history, not the seen-token mask
         windowed = self.repetition_window > 0 and spec.max_repetition_window > 0
         if self.repetition_penalty not in (None, 1) and not (spec.enable_repetition_penalty or windowed):

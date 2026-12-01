@@ -41,6 +41,7 @@ from mstar.model.base import KVLabel, LabelLayout, Model, ProcessPromptOutput, S
 from mstar.model.components.request_kwargs import (
     SAMPLING_KEYS,
     generation_config_dir,
+    ngram_history,
     sampling_defaults,
 )
 from mstar.model.glm5_next.config import (
@@ -202,14 +203,15 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                     sm_scale=self.config.qk_head_dim ** -0.5,
                 ),
             ),
-            # min-p only where the checkpoint defaults it; elsewhere a request's
-            # min_p > 0 is refused at admission
+            # min-p and the n-gram ban only where the checkpoint defaults them;
+            # elsewhere a request asking for one is refused at admission
             SamplerSpec(
                 resource_key=SAMPLER,
                 nodes={"LLM"},
                 vocab_size=self.config.vocab_size,
                 enable_repetition_penalty=True,
                 enable_min_p=bool(self.sampling_defaults.get("min_p")),
+                no_repeat_ngram_history=ngram_history(self.sampling_defaults),
             ),
             RecurrentStateSpec(
                 resource_key=KDA_STATE,

@@ -60,6 +60,7 @@ def test_sample_settings_carry_every_field_a_sampling_config_sets():
         "temperature": 0.3, "top_k": 7, "top_p": 0.8, "min_p": 0.05, "repetition_penalty": 1.2, "repetition_window": 16,
         "penalize_prompt": False, "min_tokens": 3, "ignore_eos": True, "top_p_first": True, "top_p_min_keep": 2,
         "return_logprobs": True, "logprobs_mode": "processed",
+        "no_repeat_ngram_size": 35, "no_repeat_ngram_window_size": 128,
     }
     assert knobs.keys() == {field.name for field in fields(SampleSettings)}, "a field with no knob here goes unchecked"
     settings = sample_settings(SamplingReqConfig(**knobs))
@@ -84,7 +85,8 @@ def test_sample_settings_and_sampling_configs_default_alike():
     ({"temperature": 0.7, "min_p": 0.0}, False, False),
     ({"temperature": 0.7, "min_p": 0.05}, False, True),
     ({"temperature": 0.9, "top_p": 0.95, "repetition_penalty": 1.04}, True, False),
-], ids=["greedy", "min-p-zero", "min-p", "penalty"])
+    ({"temperature": 0.0, "no_repeat_ngram_size": 35, "no_repeat_ngram_window_size": 128}, False, False),
+], ids=["greedy", "min-p-zero", "min-p", "penalty", "ngram-ban"])
 def test_a_declared_samplers_flags_are_its_defaults_capabilities(defaults, penalty, min_p):
     (spec,) = build_specs([Sampler("sampler", nodes={"LLM"}, vocab_size=8, **sampler_flags(defaults))])
     on_resources = SamplerSpec(resource_key="sampler", nodes={"LLM"}, vocab_size=8)

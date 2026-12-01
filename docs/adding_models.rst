@@ -334,6 +334,12 @@ that no sampler declares fails the request.
 - ``repetition_window``, ``top_p_first`` and ``top_p_min_keep`` stay at their defaults
   until a port needs them: they ask the node's sampler for a capability a ``Sampler``
   declaration doesn't name yet.
+- ``no_repeat_ngram_size`` and ``no_repeat_ngram_window_size``: transformers' n-gram ban,
+  over the prompt and reply, with Unlimited-OCR's window (CUDA only). It needs
+  ``Sampler(ngram_history=N)``, the tokens each banning request keeps (``ngram_history`` of
+  ``sampler_flags`` gives it when the checkpoint's defaults ban), and ``ngram_exempt_ids``
+  lists ids it never bans. A step bans in place on the logits before the draw and puts
+  them back after, so ``"raw"`` log-probs read the model's logits.
 
 A step whose every row samples greedily (temperature 0, no repetition penalty, no
 ``min_tokens`` and no log-probs) takes each row's argmax instead of the full sampler's draw,
@@ -1162,8 +1168,8 @@ The spec types are:
        intention. It selects which kernel variant is recorded into the captured graph.
        Whether the penalty runs on a given step is decided from the
        ``repetition_penalty`` values of the resident requests.
-       ``enable_min_p``, ``max_repetition_window``, ``min_tokens_stop_ids`` and
-       ``enable_top_p_first`` are capabilities of the same kind. See
+       ``enable_min_p``, ``max_repetition_window``, ``min_tokens_stop_ids``,
+       ``enable_top_p_first`` and ``no_repeat_ngram_history`` are capabilities of the same kind. See
        ``SampleSettings`` above.
    * - ``RecurrentStateSpec(config=RecurrentStateConfig(...))``
      - Fixed-size per-request state that carries between steps (an LSTM's ``h`` and

@@ -27,6 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
+from mstar.engine.resources.sampler.ngram import NGramRows, ban_ngrams, unban_ngrams
 from mstar.platforms.dispatch import PlatformDispatch
 from mstar.utils.device import DeviceCapability
 from mstar.utils.h2d import H2DMirror, PinnedStager, to_device_nonblocking
@@ -993,6 +994,8 @@ class GenerationHistory:
     rows read it, and nothing real writes it.
     """
 
+    TOKEN_DTYPE = torch.long
+
     def __init__(self, window: int, device: torch.device, capacity: int = 64):
         self.window = window
         self.device = device
@@ -1002,7 +1005,7 @@ class GenerationHistory:
         self._free = list(range(capacity - 1, 0, -1))
         self._pending_reset: set[int] = set()
         self.count = torch.zeros(capacity, dtype=torch.int32, device=device)
-        self.tokens = torch.full((capacity, window), -1, dtype=torch.long, device=device)
+        self.tokens = torch.full((capacity, window), -1, dtype=self.TOKEN_DTYPE, device=device)
         self._stager = PinnedStager(torch.long, numel=capacity)
         # graph path, allocated by ``allocate_step_buffers``
         self.step_count: torch.Tensor | None = None
@@ -1037,7 +1040,7 @@ class GenerationHistory:
         if capacity > self.count.shape[0]:
             n = self.count.shape[0]
             count = torch.zeros(capacity, dtype=self.count.dtype, device=self.device)
-            tokens = torch.full((capacity, self.window), -1, dtype=torch.long, device=self.device)
+            tokens = torch.full((capacity, self.window), -1, dtype=self.TOKEN_DTYPE, device=self.device)
             count[:n].copy_(self.count)
             tokens[:n].copy_(self.tokens)
             self.count, self.tokens = count, tokens
@@ -1073,7 +1076,7 @@ class GenerationHistory:
         if self.step_count is not None and self.step_count.shape[0] >= max_bs:
             return
         self.step_count = torch.zeros(max_bs, dtype=torch.int32, device=self.device)
-        self.step_tokens = torch.full((max_bs, self.window), -1, dtype=torch.long, device=self.device)
+        self.step_tokens = torch.full((max_bs, self.window), -1, dtype=self.TOKEN_DTYPE, device=self.device)
         self._step_idx = torch.zeros(max_bs, dtype=torch.long, device=self.device)
 
     def gather_step(self, request_ids, padded_bs: int) -> None:
@@ -1100,6 +1103,32 @@ class GenerationHistory:
         self.count.index_copy_(0, idx, count)
         if self.window:
             self.tokens.index_copy_(0, idx, tokens)
+
+
+class TokenHistory(GenerationHistory):
+    """Each banning request's sequence for the n-gram ban (`ngram.py`), its
+    prompt included and in order: ``count`` is its length so far, and position
+    p of it sits at ``p % window`` of its ring. The prompt joins on the host's
+    side (``extend``), each drawn token in the draw (``unban_ngrams``); the slots
+    and the graph path's round trip are `GenerationHistory`'s."""
+
+    TOKEN_DTYPE = torch.int32
+
+    def extend(self, rid, tokens: torch.Tensor) -> None:
+        """Append ``tokens``, a span of ``rid``'s prompt, to its sequence. GPU
+        thread, before the gather of the step they are the prompt of."""
+        self._sync_device()
+        slot = self._rid_to_slot.get(rid)
+        n = tokens.numel()
+        if slot is None or n == 0:
+            return
+        kept = min(n, self.window)  # the ring keeps the last `window`
+        src = tokens.reshape(-1)[n - kept:]
+        src = to_device_nonblocking(src.to(self.TOKEN_DTYPE), self.device)
+        count = self.count[slot:slot + 1]
+        at = (count.long() + (n - kept) + torch.arange(kept, device=self.device)) % self.window
+        self.tokens[slot].index_copy_(0, at, src)
+        count.add_(n)
 
 
 # Temperatures below this are greedy: past it 1/T overflows fp32 and the paths disagree.
@@ -1174,7 +1203,8 @@ def samples_greedy(cfg: "SamplingConfig") -> bool:
     top-k, top-p or min-p filter keeps, so a greedy row with top_p < 1 draws
     the same token. What does move it is a penalty (the seen-token mask or the
     window) or the min-tokens floor, both applied to the logits first, and a
-    row asking for log-probs needs the full sampler's scoring.
+    row asking for log-probs needs the full sampler's scoring. The n-gram ban
+    moves it too, but the lean step bans as the full one does.
     """
     temperature = canonical_sampling_values(cfg.temperature, cfg.top_k, cfg.top_p, cfg.min_p)[0]
     return (
@@ -1208,7 +1238,7 @@ class ScalarField(NamedTuple):
 def scalar_fields(
     enable_min_p: bool = False, windowed: bool = False, min_tokens: bool = False,
     enable_top_p_first: bool = False, enable_logprobs: bool = False,
-    enable_processed_logprobs: bool = False,
+    enable_processed_logprobs: bool = False, ngram: bool = False,
 ) -> tuple[ScalarField, ...]:
     """The scalars a sampler's spec enables, in the order its per-step rows
     pack them. Every field defaults to what ``SamplingConfig()`` reads as."""
@@ -1231,6 +1261,8 @@ def scalar_fields(
         fields.append(ScalarField("return_logprobs", torch.bool, False))
     if enable_processed_logprobs:
         fields.append(ScalarField("processed_logprobs", torch.bool, False))
+    if ngram:
+        fields += [ScalarField("ngram_size", torch.int32, 0), ScalarField("ngram_window", torch.int32, 0)]
     return tuple(fields)
 
 
@@ -1251,6 +1283,8 @@ def scalar_values(cfg: "SamplingConfig", windowed: bool) -> dict[str, float | in
         "top_p_min_keep": int(cfg.top_p_min_keep),
         "return_logprobs": bool(cfg.return_logprobs),
         "processed_logprobs": cfg.logprobs_mode == "processed",
+        "ngram_size": int(cfg.no_repeat_ngram_size),
+        "ngram_window": int(cfg.no_repeat_ngram_window_size),
     }
 
 
@@ -1276,6 +1310,8 @@ class SamplingConfig:
     penalize_prompt: bool = True
     return_logprobs: bool = False
     logprobs_mode: str = "raw"
+    no_repeat_ngram_size: int = 0
+    no_repeat_ngram_window_size: int = 0
     _seed: int = 0 # set by the conductor
 
     def set_seed(self, seed: int):
@@ -1371,6 +1407,9 @@ class Sampler(BaseSampler):
     history: GenerationHistory | None = None
     stop_ids: torch.Tensor | None = None
     enable_top_p_first: bool = False
+    # the n-gram ban's sequences, and the ids it never bans
+    ngram: "TokenHistory | None" = None
+    ngram_exempt: torch.Tensor | None = None
     # Whether the node draws through ``fused_sample`` where it covers the step
     # (``SamplerResource.fused_draw``), as its captured sampler does.
     fused_draw: bool = True
@@ -1450,8 +1489,12 @@ class Sampler(BaseSampler):
         """
         configs = [self._sampling_config[rid] for rid in request_ids]
         history, rows = self._gather_history(request_ids, configs)
+        ngram, ngram_slots = self._gather_ngram(request_ids, configs)
+        ban = ban_ngrams(logits, ngram) if ngram is not None else None
         if greedy:
             tokens = self._broadcast_tokens(greedy_tokens(logits))
+            if ban is not None:
+                self._lift_ngram_ban(logits, ban, ngram, ngram_slots, tokens, request_ids, kept_rids)
             # no row of a greedy step asked for one
             self.logprobs = None
             if history is not None:
@@ -1531,6 +1574,9 @@ class Sampler(BaseSampler):
         #       same rid would need to sync, but amortized over a full
         #       generation this is cheap.
         tokens = self._broadcast_tokens(tokens)
+        if ban is not None:
+            # before the log-probs: raw ones read the logits as the model gave them
+            self._lift_ngram_ban(logits, ban, ngram, ngram_slots, tokens, request_ids, kept_rids)
 
         want = [c.return_logprobs for c in configs]
         self.logprobs = None
@@ -1565,6 +1611,17 @@ class Sampler(BaseSampler):
             rows, count = rows.index_select(0, sel), count.index_select(0, sel)
             new_tokens = None if new_tokens is None else new_tokens.index_select(0, sel)
         self.history.write(rows, new_tokens, count)
+
+    def _lift_ngram_ban(self, logits, ban, rows: NGramRows, slots, tokens, request_ids, kept_rids) -> None:
+        """Undo ``ban`` and keep the kept rows' draws in their sequences."""
+        unban_ngrams(logits, ban, rows, tokens)
+        count, seq = rows.count, rows.tokens
+        if kept_rids is not None:
+            sel = to_device_nonblocking(
+                [i for i, rid in enumerate(request_ids) if rid in kept_rids], slots.device, dtype=torch.long,
+            )
+            slots, count, seq = slots.index_select(0, sel), count.index_select(0, sel), seq.index_select(0, sel)
+        self.ngram.write(slots, seq, count)
 
     def _advance_offsets(self, request_ids, kept_rids, logits: torch.Tensor) -> None:
         # FlashInfer consumes one offset unit per sampled row. The XPU kernel
@@ -1612,6 +1669,20 @@ class Sampler(BaseSampler):
             min_tokens=dev[2].to(torch.int32) if self.stop_ids is not None else None,
             stop_ids=self.stop_ids,
         ), rows
+
+    def _gather_ngram(
+        self, request_ids: list[str], configs: list[SamplingConfig],
+    ) -> tuple[NGramRows | None, torch.Tensor | None]:
+        """This batch's ``NGramRows`` and the master rows they came from;
+        ``None`` when the node has no ban or no row asks for one."""
+        if self.ngram is None or not any(c.no_repeat_ngram_size for c in configs):
+            return None, None
+        slots, tokens, count = self.ngram.read(request_ids)
+        dev = self._stage([
+            [c.no_repeat_ngram_size for c in configs],
+            [c.no_repeat_ngram_window_size for c in configs],
+        ]).to(torch.int32)
+        return NGramRows(count=count, tokens=tokens, size=dev[0], window=dev[1], exempt=self.ngram_exempt), slots
 
     def _gather_filter(self, configs: list[SamplingConfig]) -> "FilterOrder | None":
         """This batch's ``FilterOrder``; ``None`` when the node lacks it or no
@@ -2116,6 +2187,7 @@ class AcceleratorGraphableSampler(BaseSampler):
     # node's spec enables it.
     history: HistoryRows | None = None
     order: FilterOrder | None = None
+    ngram: NGramRows | None = None
     # ``[bs]`` per-step row of the slot's ``last_token`` buffer: the captured
     # sample writes the (TP-agreed) token here, and ``commit`` scatters it to
     # the slot master so the next step can read the token on the device.
@@ -2153,8 +2225,8 @@ class AcceleratorGraphableSampler(BaseSampler):
         ``last_token_buf`` is left out: the resource decides whether anything reads it."""
         if (
             self.offset_buf.device.type != "cuda" or self.min_p_buf is not None or self.history is not None
-            or self.order is not None or self.ingraph_scatter or self.logprob_buf is not None
-            or (self.tp_group is not None and self.tp_group.world_size > 1)
+            or self.order is not None or self.ngram is not None or self.ingraph_scatter
+            or self.logprob_buf is not None or (self.tp_group is not None and self.tp_group.world_size > 1)
         ):
             return None
         top_k, top_p = self.top_k_buf, self.top_p_buf
@@ -2199,6 +2271,7 @@ class AcceleratorGraphableSampler(BaseSampler):
         if self.ingraph_scatter:
             self.gather_in_graph()
         processed = self.processed_logprobs_buf is not None
+        ban = ban_ngrams(logits, self.ngram) if self.ngram is not None else None
         codes = sample_accelerator_graphable_gpu(
             logits, self.temperature_buf,
             top_k, top_p,
@@ -2215,6 +2288,9 @@ class AcceleratorGraphableSampler(BaseSampler):
         codes, probs = codes if processed else (codes, None)
         self.offset_buf.add_(_rng_offset_stride(logits.device.type, logits.shape[-1]))
         codes = self._broadcast_tokens(codes)
+        if ban is not None:
+            # before the log-probs, which read the model's logits; the TP-agreed token
+            unban_ngrams(logits, ban, self.ngram, codes)
         if self.logprob_buf is not None:
             # before the history moves on: the min-tokens floor reads its count
             chosen = token_logprobs(logits, codes, self.temperature_buf)
@@ -2244,7 +2320,10 @@ class AcceleratorGraphableSampler(BaseSampler):
     def _sample_greedy(self, logits: torch.Tensor) -> torch.Tensor:
         if self.ingraph_scatter:
             self.gather_in_graph()
+        ban = ban_ngrams(logits, self.ngram) if self.ngram is not None else None
         codes = self._broadcast_tokens(greedy_tokens(logits))
+        if ban is not None:
+            unban_ngrams(logits, ban, self.ngram, codes)
         self.offset_buf.add_(_rng_offset_stride(logits.device.type, logits.shape[-1]))
         if self.logprob_buf is not None:
             # no row of a greedy step asked for one
@@ -2619,6 +2698,13 @@ class SamplerBuffers:
     logprob: torch.Tensor | None = None
     # Per-request ``logprobs_mode == "processed"``; only when the spec enables it.
     processed_logprobs: "HostBuffer | None" = None
+    # The n-gram ban, when the spec enables it: each request's n and window as
+    # static rows, its sequence the resource's ``TokenHistory``, gathered inline
+    # like the generation history.
+    ngram: "TokenHistory | None" = None
+    ngram_size: "HostBuffer | None" = None
+    ngram_window: "HostBuffer | None" = None
+    ngram_exempt: torch.Tensor | None = None
     # Request rows in the masters, trash row excluded; doubles when registrations outgrow it.
     _master_capacity: int = field(default=0, repr=False)
     # Request rows of the device masters; lags ``_master_capacity`` until the gpu thread grows them.
@@ -2723,6 +2809,8 @@ class SamplerBuffers:
         enable_logprobs: bool = False,
         enable_processed_logprobs: bool = False,
         fused_draw: bool = True,
+        ngram: "TokenHistory | None" = None,
+        ngram_exempt: torch.Tensor | None = None,
     ) -> "SamplerBuffers":
         """Allocate sampling buffers for ``max_batch_size``.
 
@@ -2766,10 +2854,12 @@ class SamplerBuffers:
         )
         if history is not None:
             history.allocate_step_buffers(max_batch_size)
+        if ngram is not None:
+            ngram.allocate_step_buffers(max_batch_size)
         fields = cls.fields_for(
             enable_min_p=enable_min_p, history=history, stop_ids=stop_ids,
             enable_top_p_first=enable_top_p_first, enable_logprobs=enable_logprobs,
-            enable_processed_logprobs=enable_processed_logprobs,
+            enable_processed_logprobs=enable_processed_logprobs, ngram=ngram,
         )
         buffers = cls(
             max_batch_size=max_batch_size,
@@ -2787,6 +2877,8 @@ class SamplerBuffers:
             },
             history=history,
             stop_ids=stop_ids,
+            ngram=ngram,
+            ngram_exempt=ngram_exempt,
             logprob=torch.zeros(cg_slots, max_batch_size, device=device) if enable_logprobs else None,
             _master_capacity=cap,
             _device_capacity=cap,
@@ -2810,12 +2902,16 @@ class SamplerBuffers:
         enable_top_p_first: bool = False,
         enable_logprobs: bool = False,
         enable_processed_logprobs: bool = False,
+        ngram: "TokenHistory | None" = None,
+        ngram_exempt: torch.Tensor | None = None,
     ) -> tuple[ScalarField, ...]:
         """The scalars ``allocate`` gives these options a buffer each."""
+        del ngram_exempt  # a node's constant, not a request's
         return scalar_fields(
             enable_min_p=enable_min_p, windowed=history is not None and history.window > 0,
             min_tokens=stop_ids is not None, enable_top_p_first=enable_top_p_first,
             enable_logprobs=enable_logprobs, enable_processed_logprobs=enable_processed_logprobs,
+            ngram=ngram is not None,
         )
 
     def slice_for_bs(
@@ -2849,6 +2945,12 @@ class SamplerBuffers:
             "order": (
                 FilterOrder(scalar("top_p_first"), scalar("top_p_min_keep"))
                 if self.top_p_first is not None else None
+            ),
+            "ngram": (
+                NGramRows(
+                    count=self.ngram.step_count[:bs], tokens=self.ngram.step_tokens[:bs],
+                    size=scalar("ngram_size"), window=scalar("ngram_window"), exempt=self.ngram_exempt,
+                ) if self.ngram is not None else None
             ),
             "last_token_buf": self.last_token.slot_view(cg_slot, bs),
             "return_logprobs_buf": scalar("return_logprobs"),

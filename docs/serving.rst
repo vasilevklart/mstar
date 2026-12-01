@@ -547,7 +547,8 @@ them by that name:
      linear_attn:               # a recurrent layer's resource (GDN, Mamba-2)
        backend: flashinfer
      sampler:
-       greedy_capture: false    # also: enable_logprobs, enable_processed_logprobs
+       greedy_capture: false    # also: enable_logprobs, enable_processed_logprobs,
+                                # no_repeat_ngram_history
 
 Use one block per resource. A model with two caches, such as Whisper's decoder cache and
 its encoder context, can therefore size each one separately. If a block names a resource
@@ -564,6 +565,13 @@ argmax, and the engine from capturing a twin of each batched bucket for them. A 
 whose vocabulary is past 4096 has them by default (see ``SamplerSpec`` in
 :doc:`adding_models`), so a deployment that never samples greedily can save their capture
 memory and time this way.
+
+``no_repeat_ngram_history: N`` on a sampler gives it the n-gram ban that
+``no_repeat_ngram_size`` asks for (:ref:`generation-parameters`): each banning request keeps
+its last ``N`` tokens, its prompt's included, a request's window is at most ``N``, and a
+request without one looks back ``N`` tokens, which is transformers' whole sequence while
+the sequence is shorter. A model whose ``generation_config.json`` defaults the ban has it
+already, with ``N`` at least 1024. A step none of whose requests ban runs no host work for it.
 
 ``prefix_cache: false`` turns cross-request prefix reuse off for that cache, and
 ``prefix_cache_salt`` keeps two otherwise identical deployments off each other's

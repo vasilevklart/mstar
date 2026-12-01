@@ -139,6 +139,7 @@ class Phi4MMModel(MultimodalDecoderModel):
 
     def declare_state(self) -> list[Array | Sampler]:
         cfg = self.config
+        sampler = self._sampler_spec(cfg.vocab_size)
         return [
             Array(
                 KV_CACHE, nodes={"LLM"}, layers=frozenset(range(cfg.num_hidden_layers)),
@@ -151,8 +152,8 @@ class Phi4MMModel(MultimodalDecoderModel):
                 reads={ATTN: Read(mask=Causal(), op=Attend(q_heads=cfg.num_attention_heads))},
             ),
             Sampler(
-                SAMPLER, nodes={"LLM"}, vocab_size=cfg.vocab_size, penalty=True,
-                min_p=self._sampler_spec(cfg.vocab_size).enable_min_p,
+                SAMPLER, nodes={"LLM"}, vocab_size=cfg.vocab_size, penalty=True, min_p=sampler.enable_min_p,
+                ngram_history=sampler.no_repeat_ngram_history, ngram_exempt_ids=sampler.no_repeat_ngram_exempt_ids,
             ),
             vision_array(self.vision_config),
         ]

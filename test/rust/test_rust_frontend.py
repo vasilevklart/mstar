@@ -354,6 +354,37 @@ def test_generate_submits_the_layout_python_does(fields, files, tmp_path, monkey
     assert got_files == want_files
 
 
+def test_generate_carries_the_ngram_ban_knobs_as_python_does(tmp_path, monkeypatch):
+    """The n-gram ban's fields reach ``submit_request`` alike from both
+    frontends' ``/generate``, and normalize there to the same integers."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from mstar.api_server import entrypoint
+    from mstar.utils.generation_kwargs import normalize_generation_kwargs
+
+    mk = {"no_repeat_ngram_size": "35", "no_repeat_ngram_window_size": 128.0, "temperature": 0}
+    form = {"text": "hi", "output_modalities": "text", "streaming": "false", "model_kwargs": json.dumps(mk)}
+    python = _GeneratePython(tmp_path)
+    monkeypatch.setattr(entrypoint, "api_server", python)
+    assert TestClient(entrypoint.app).post("/generate", data=form).status_code == 200
+    (want,) = python.submitted
+
+    stub = _StubAPIServer()
+    with _model_stack("qwen3_omni", stub) as (port, _upload):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/generate", data=urllib.parse.urlencode(form).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            assert r.status == 200
+    (sub,) = stub.submitted
+    assert sub["mk"] == want["model_kwargs"] == mk
+    assert normalize_generation_kwargs(sub["mk"]) == {
+        "no_repeat_ngram_size": 35, "no_repeat_ngram_window_size": 128, "temperature": 0,
+    }
+
+
 def _post_raw(port, path, raw_bytes, content_type="application/json", timeout=15):
     """POST a raw body (possibly malformed), application/json by default;
     return (status, parsed_json_or_None)."""

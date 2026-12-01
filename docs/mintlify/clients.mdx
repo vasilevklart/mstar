@@ -144,6 +144,8 @@ actions = policy.infer({
 | `min_p` | number in `[0, 1]` | `0` is off. A model whose sampler has no min-p filter refuses `min_p > 0`. |
 | `repetition_penalty` | number `> 0` | `1` is off. Counts the prompt's tokens as well as generated ones unless `penalize_prompt` is `false`. A model whose sampler has no penalty refuses any value other than `1`. |
 | `penalize_prompt` | `true` / `false` | Whether `repetition_penalty` also counts the prompt (default `true`). |
+| `no_repeat_ngram_size` | integer `>= 0` | `0` is off. No token may complete an n-gram of this size that the request's tokens, its prompt's included, already hold (transformers' `no_repeat_ngram_size`). A model whose sampler has no n-gram ban refuses it; a deployment turns one on in its `resources:` block ([Serving](/serving)). |
+| `no_repeat_ngram_window_size` | integer `>= 0` | Only n-grams inside the last this-many tokens count, as Unlimited-OCR's `generation_config.json` asks. `0` looks back as far as the sampler keeps. |
 | `seed` | signed 64-bit integer | Seeds FlashInfer's sampler. A seeded request repeats only when its batch repeats: the draw also depends on its batch position and on the batch's first request, so under continuous batching the same seed can give different tokens. Absent, the server derives a seed from the request id. Each sampler of a multi-stage model draws its own stream from it. |
 | `max_output_tokens` | integer `>= 1` | In the model's output unit (text tokens, codec frames). `max_tokens`, `max_completion_tokens` and `max_new_tokens` are accepted as aliases, in that order of increasing precedence below `max_output_tokens` itself. A value above the model's limit is refused rather than cut short. |
 | `ignore_eos` | `true` / `false` |  |

@@ -34,9 +34,15 @@ logger = logging.getLogger(__name__)
 SAMPLING_KEYS = (
     "temperature", "top_p", "top_k", "min_p",
     "repetition_penalty", "penalize_prompt", "ignore_eos",
+    "no_repeat_ngram_size", "no_repeat_ngram_window_size",
 )
 # the ASR references decode greedily; a checkpoint's generation_config.json overrides
 GREEDY_SAMPLING: Mapping[str, object] = MappingProxyType({"temperature": 0.0, "top_p": 1.0})
+# How far back a sampler whose defaults ban n-grams looks: past the windows the
+# OCR cards ask for (90, 128, and 1024 for documents), so a request may widen its
+# own. A default without a window (HF's plain ``no_repeat_ngram_size``) looks this
+# far back too, which is HF's whole sequence only while it is shorter.
+NGRAM_HISTORY = 1024
 
 _INT_RULES = {**INT_KNOB_RULES, "max_output_tokens": (">= 1", lambda v: v >= 1)}
 _STRS = ("language", "task", "initial_prompt", "assistant_prefix")
@@ -71,19 +77,33 @@ def generation_config_dir(model_path_hf: str | None, cache_dir: str | None) -> s
     return str(Path(path).parent)
 
 
+def ngram_history(defaults: Mapping[str, object]) -> int:
+    """``SamplerSpec.no_repeat_ngram_history`` for ``defaults``: 0 unless they ban
+    n-grams, else room for their n-gram and window and `NGRAM_HISTORY` at least.
+    A deployment's ``resources:`` block may set it instead."""
+    size = defaults.get("no_repeat_ngram_size") or 0
+    if not size:
+        return 0
+    return max(NGRAM_HISTORY, int(size), int(defaults.get("no_repeat_ngram_window_size") or 0))
+
+
 def sampler_capabilities(defaults: Mapping[str, object]) -> dict:
     """``SamplerSpec`` capability flags: on only when the defaults use them, so a
     request ``min_p`` or penalty on a greedy model is refused at admission."""
     return {
         "enable_repetition_penalty": defaults.get("repetition_penalty", 1) != 1,
         "enable_min_p": bool(defaults.get("min_p")),
+        "no_repeat_ngram_history": ngram_history(defaults),
     }
 
 
 def sampler_flags(defaults: Mapping[str, object]) -> dict:
-    """`sampler_capabilities` as the ``penalty`` and ``min_p`` a declared `Sampler` takes."""
+    """`sampler_capabilities` as the ``penalty``, ``min_p`` and ``ngram_history`` a declared `Sampler` takes."""
     capabilities = sampler_capabilities(defaults)
-    return {"penalty": capabilities["enable_repetition_penalty"], "min_p": capabilities["enable_min_p"]}
+    return {
+        "penalty": capabilities["enable_repetition_penalty"], "min_p": capabilities["enable_min_p"],
+        "ngram_history": capabilities["no_repeat_ngram_history"],
+    }
 
 
 def sampling_config(defaults: Mapping[str, object], kwargs: dict | None) -> SamplingReqConfig:

@@ -146,6 +146,8 @@ SNAPSHOT = {
         ["top_p_min_keep", "KEYWORD_ONLY", '1'],
         ["return_logprobs", "KEYWORD_ONLY", 'False'],
         ["logprobs_mode", "KEYWORD_ONLY", "'raw'"],
+        ["no_repeat_ngram_size", "KEYWORD_ONLY", '0'],
+        ["no_repeat_ngram_window_size", "KEYWORD_ONLY", '0'],
     ],
     "SampleStep": [
         ["apply_penalty", "KEYWORD_ONLY", 'True'],
@@ -161,6 +163,8 @@ SNAPSHOT = {
         ["min_p", "KEYWORD_ONLY", 'False'],
         ["eos_ids", "KEYWORD_ONLY", '()'],
         ["draws", "KEYWORD_ONLY", '1'],
+        ["ngram_history", "KEYWORD_ONLY", '0'],
+        ["ngram_exempt_ids", "KEYWORD_ONLY", '()'],
     ],
     "Segment": [
         ["request_id", "POSITIONAL_OR_KEYWORD", None],

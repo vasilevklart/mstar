@@ -552,6 +552,9 @@ _KNOBS = {
     "min_p": "min_p",
     "repetition_penalty": "repetition_penalty",
     "max_new_tokens": "max_output_tokens",
+    "no_repeat_ngram_size": "no_repeat_ngram_size",
+    # not HF's: Unlimited-OCR's window for its ban
+    "no_repeat_ngram_window_size": "no_repeat_ngram_window_size",
 }
 
 
