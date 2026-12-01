@@ -44,8 +44,7 @@ def test_more_values_than_the_destination_holds_are_refused():
 def test_a_segment_is_rewritten_only_after_its_queued_copies(side_stream):
     """Copies queued behind a sleeping GPU, past the ring's segments: a segment
     comes back only once the copies out of it ran, on a side stream and on the
-    default one, whose raw handle 0 the events have to map back to it. 512 KB
-    copies: the driver may take a small one's bytes when it is issued."""
+    default one."""
     stager = PinnedStager(torch.int64, numel=1 << 16, depth=2)
     seg = stager._seg_numel  # one copy a segment
     dsts = [torch.full((seg,), -1, dtype=torch.int64, device="cuda") for _ in range(6)]
@@ -57,3 +56,18 @@ def test_a_segment_is_rewritten_only_after_its_queued_copies(side_stream):
             stager.copy_(dst, np.full(seg, i, dtype=np.int64))
     torch.cuda.synchronize()
     assert [int(d.unique().item()) for d in dsts] == list(range(6))
+
+
+def test_a_segment_event_on_the_default_streams_raw_handle_waits_for_its_work():
+    """The direct path keeps raw stream handles, and the legacy default stream's
+    is 0: ``ExternalStream(0)`` is another stream, whose event would complete at
+    once and free a segment that queued copies still read."""
+    from mstar.utils import h2d
+
+    stream = torch.cuda.default_stream()
+    with torch.cuda.stream(stream):
+        torch.cuda._sleep(50_000_000)
+        event = h2d._record_event((torch._C._cuda_getCurrentRawStream(0), 0))
+        assert not event.query()
+    torch.cuda.synchronize()
+    assert event.query()
