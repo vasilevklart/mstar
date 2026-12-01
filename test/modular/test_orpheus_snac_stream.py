@@ -291,9 +291,16 @@ def test_no_window_size_falls_back_to_eager(overrides):
 
 
 def test_model_kwargs_override_the_window(monkeypatch):
+    import huggingface_hub
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
     from mstar.model.orpheus import orpheus_model
 
+    def offline(**kw):
+        raise LocalEntryNotFoundError("offline")
+
     monkeypatch.setattr(orpheus_model, "_resolve_local_hf_snapshot", lambda repo_id, **kw: repo_id)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", offline)  # the tokenizer's look at the checkpoint
     monkeypatch.setattr(orpheus_model.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: None)
     model = OrpheusModel(
         "unused", snac_chunk_schedule=[2], snac_chunk_frames=8,

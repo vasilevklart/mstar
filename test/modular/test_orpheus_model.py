@@ -163,9 +163,10 @@ def test_no_checkpoint_download_fetches_the_training_state(monkeypatch):
 
 
 def _tokenizer_dir_for(monkeypatch, tmp_path, model_path_hf, hub):
-    """The directory ``OrpheusModel(model_path_hf)`` reads its tokenizer from, and the repos it
-    asked the Hub for. ``hub`` maps a repo id to the snapshot its download returns (a directory
-    under ``tmp_path``) or the exception it raises."""
+    """The directory ``OrpheusModel(model_path_hf)`` reads its tokenizer from, the repos it asked
+    the Hub for (a list that grows with later calls on the model) and the model. ``hub`` maps a
+    repo id to the snapshot its download returns (a directory under ``tmp_path``) or the exception
+    it raises."""
     import huggingface_hub
 
     from mstar.model.orpheus import orpheus_model
@@ -185,8 +186,8 @@ def _tokenizer_dir_for(monkeypatch, tmp_path, model_path_hf, hub):
     monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", gated)
     monkeypatch.setattr(orpheus_model.AutoTokenizer, "from_pretrained", lambda src, **k: read.append(src))
-    OrpheusModel(model_path_hf)
-    return read[0], asked
+    model = OrpheusModel(model_path_hf)
+    return read[0], asked, model
 
 
 def _snapshot(tmp_path, name, tokenizer=True):
@@ -204,36 +205,45 @@ def test_the_tokenizer_comes_from_the_served_checkpoint_when_it_ships_one(monkey
     from mstar.model.orpheus import orpheus_model
 
     mirror = _snapshot(tmp_path, "mirror-snapshot")
-    read, asked = _tokenizer_dir_for(monkeypatch, tmp_path, "org/mirror", {"org/mirror": mirror})
+    read, asked, _ = _tokenizer_dir_for(monkeypatch, tmp_path, "org/mirror", {"org/mirror": mirror})
     assert read == str(mirror)
     assert orpheus_model.PRETRAINED_TOKENIZER not in asked
 
 
 def test_a_local_checkpoint_is_read_in_place(monkeypatch, tmp_path):
-    """A local directory is the tokenizer's source without asking the Hub, also when its relative
-    path is also a Hub repo id."""
+    """A local directory is the tokenizer's and the weights' source without asking the Hub, also
+    when its relative path is also a Hub repo id."""
     (tmp_path / "org").mkdir()
     _snapshot(tmp_path / "org", "repo")
     monkeypatch.chdir(tmp_path)
-    read, asked = _tokenizer_dir_for(monkeypatch, tmp_path, "org/repo", {})
+    read, asked, model = _tokenizer_dir_for(monkeypatch, tmp_path, "org/repo", {})
     assert read == "org/repo"
+    assert model.checkpoint_path() == "org/repo"
     assert asked == []
 
 
 def test_the_pretrained_tokenizer_serves_a_checkpoint_without_one(monkeypatch, tmp_path):
-    """A checkpoint without tokenizer files, or one the Hub won't give (gated, offline), falls
-    back to the pretrained repo's tokenizer."""
-    from huggingface_hub.errors import LocalEntryNotFoundError
+    """A checkpoint without tokenizer files, or one the Hub won't give (gated, offline, a path
+    that is neither a directory here nor a repo id), falls back to the pretrained repo's tokenizer."""
+    import httpx
+    from huggingface_hub.errors import GatedRepoError, HFValidationError, LocalEntryNotFoundError
 
     from mstar.model.orpheus import orpheus_model
 
     pretrained = _snapshot(tmp_path, "pretrained-snapshot")
     weights_only = _snapshot(tmp_path, "weights-only", tokenizer=False)
-    for served, answer in (("org/weights-only", weights_only), ("org/gated", LocalEntryNotFoundError("gated"))):
-        read, asked = _tokenizer_dir_for(
+    url = "https://huggingface.co/org/gated/resolve/main/tokenizer.json"
+    gated = GatedRepoError("gated", response=httpx.Response(401, request=httpx.Request("HEAD", url)))
+    for served, answer in (
+        ("org/weights-only", weights_only),
+        ("org/gated", gated),
+        ("org/offline", LocalEntryNotFoundError("offline")),
+        (str(tmp_path / "not-mounted"), HFValidationError("Repo id must be in the form 'repo_name'")),
+    ):
+        read, asked, _ = _tokenizer_dir_for(
             monkeypatch, tmp_path, served, {served: answer, orpheus_model.PRETRAINED_TOKENIZER: pretrained})
-        assert read == str(pretrained)
-        assert asked == [served, orpheus_model.PRETRAINED_TOKENIZER]
+        assert read == str(pretrained), served
+        assert asked == [served, orpheus_model.PRETRAINED_TOKENIZER], served
 
 
 def test_a_local_error_is_not_sent_to_another_repo(monkeypatch, tmp_path):
