@@ -354,6 +354,73 @@ def test_generate_submits_the_layout_python_does(fields, files, tmp_path, monkey
     assert got_files == want_files
 
 
+def test_generate_reads_a_body_with_no_content_type_as_an_empty_form(tmp_path, monkeypatch):
+    """As Starlette reads it: no field is parsed, so each keeps its default."""
+    import http.client
+
+    from fastapi.testclient import TestClient
+
+    from mstar.api_server import entrypoint
+
+    body = b"text=hello&streaming=false"
+    python = _GeneratePython(tmp_path)
+    monkeypatch.setattr(entrypoint, "api_server", python)
+    TestClient(entrypoint.app, raise_server_exceptions=False).post("/generate", content=body)
+    stub = _StubAPIServer()
+    with _model_stack("qwen3_omni", stub) as (port, _upload):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        conn.request("POST", "/generate", body=body)  # no Content-Type
+        conn.getresponse().read()
+        conn.close()
+    want = [(sub["text"], sub["streaming"]) for sub in python.submitted]
+    assert [(sub["text"], sub["streaming"]) for sub in stub.submitted] == want == [(None, True)]
+
+
+def _generate_both(body, ctype, tmp_path, monkeypatch):
+    """``body`` posted to both frontends' ``/generate``: each one's (status, parsed body) and submissions."""
+    from fastapi.testclient import TestClient
+
+    from mstar.api_server import entrypoint
+
+    python = _GeneratePython(tmp_path)
+    monkeypatch.setattr(entrypoint, "api_server", python)
+    py = TestClient(entrypoint.app).post("/generate", content=body, headers={"Content-Type": ctype})
+    stub = _StubAPIServer()
+    with _model_stack("qwen3_omni", stub) as (port, _upload):
+        rust = _post_raw(port, "/generate", body, ctype, timeout=30)
+    return ((py.status_code, py.json()), python.submitted), (rust, stub.submitted)
+
+
+@pytest.mark.parametrize("encoding", ["multipart", "urlencoded"])
+@pytest.mark.parametrize("over", [0, 1], ids=["at-the-cap", "past-it"])
+def test_a_form_field_is_capped_as_starlette_caps_it(encoding, over, tmp_path, monkeypatch):
+    """1 MiB: a multipart part's value, or a urlencoded field's name and value."""
+    fields = {"output_modalities": "text", "streaming": "false"}
+    if encoding == "multipart":
+        body, ctype = _multipart({**fields, "text": "x" * ((1 << 20) + over)}, [])
+    else:
+        body = urllib.parse.urlencode({**fields, "text": "x" * ((1 << 20) - len("text") + over)}).encode()
+        ctype = "application/x-www-form-urlencoded"
+    (py, py_submitted), (rust, rust_submitted) = _generate_both(body, ctype, tmp_path, monkeypatch)
+    assert rust[0] == py[0] == (400 if over else 200)
+    if over:
+        assert rust[1] == py[1]
+    assert len(rust_submitted) == len(py_submitted) == 1 - over
+
+
+def test_a_form_field_that_is_not_utf8_reads_as_latin1(tmp_path, monkeypatch):
+    """As Starlette reads it."""
+    boundary = "----mstarlatin1"
+    body = b"".join(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'.encode() + value + b"\r\n"
+        for name, value in (("text", b"caf\xe9"), ("streaming", b"false"))
+    ) + f"--{boundary}--\r\n".encode()
+    (py, py_submitted), (rust, rust_submitted) = _generate_both(
+        body, f"multipart/form-data; boundary={boundary}", tmp_path, monkeypatch)
+    assert rust[0] == py[0] == 200
+    assert rust_submitted[0]["text"] == py_submitted[0]["text"] == "café"
+
+
 def _post_raw(port, path, raw_bytes, content_type="application/json", timeout=15):
     """POST a raw body (possibly malformed), application/json by default;
     return (status, parsed_json_or_None)."""

@@ -442,6 +442,36 @@ fn multipart_failure(e: &MultipartError, fallback: String) -> (u16, String) {
     }
 }
 
+/// The most bytes a form field may hold: the `max_part_size` of Starlette's
+/// form parsers, which the Python routes parse with.
+const MAX_FORM_FIELD_BYTES: usize = 1 << 20;
+
+/// A multipart form field's text, refused past [`MAX_FORM_FIELD_BYTES`] with
+/// Starlette's message as it is read, and read as Latin-1 where it isn't
+/// UTF-8, as Starlette reads it.
+async fn form_field_text(mut field: axum::extract::multipart::Field<'_>, name: &str) -> Result<String, (u16, String)> {
+    let mut data = Vec::new();
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) if data.len() + chunk.len() > MAX_FORM_FIELD_BYTES => {
+                return Err((400, format!("Part exceeded maximum size of {}KB.", MAX_FORM_FIELD_BYTES / 1024)));
+            }
+            Ok(Some(chunk)) => data.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(e) => return Err(multipart_failure(&e, format!("reading form field {name:?}: {e}"))),
+        }
+    }
+    Ok(String::from_utf8(data).unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect()))
+}
+
+/// Starlette's refusal of a urlencoded form with a field (its name and value,
+/// as sent) past [`MAX_FORM_FIELD_BYTES`], if `body` has one.
+fn urlencoded_field_refusal(body: &[u8]) -> Option<String> {
+    body.split(|&b| b == b'&')
+        .any(|field| field.len() - usize::from(field.contains(&b'=')) > MAX_FORM_FIELD_BYTES)
+        .then(|| format!("Field exceeded maximum size of {}KB.", MAX_FORM_FIELD_BYTES / 1024))
+}
+
 /// Blocking work off the async workers: decoding a data URL, writing an
 /// upload, a remote fetch of up to 30 s. On a worker it stalls every
 /// connection that worker drives; the Python routes run it in a thread too.
@@ -1714,7 +1744,6 @@ async fn generate(State(st): State<AppState>, req: axum::extract::Request) -> Re
             &format!("/generate takes multipart/form-data or urlencoded fields, not {content_type}"),
         );
     }
-    // Starlette reads a body with no content type as an empty form.
     if base_type != "multipart/form-data" {
         // No file uploads on this path (files force multipart), matching how
         // these clients already behave.
@@ -1725,6 +1754,11 @@ async fn generate(State(st): State<AppState>, req: axum::extract::Request) -> Re
             Err(e) if is_length_limit(&e) => return detail_error(413, &body_too_large()),
             Err(e) => return detail_error(400, &format!("reading form body: {e}")),
         };
+        // Starlette reads a body with no content type as an empty form
+        let body = if base_type.is_empty() { Bytes::new() } else { body };
+        if let Some(refusal) = urlencoded_field_refusal(&body) {
+            return detail_error(400, &refusal);
+        }
         for (k, v) in form_urlencoded::parse(&body) {
             match k.as_ref() {
                 "text" => text = Some(v.into_owned()),
@@ -1809,14 +1843,11 @@ async fn generate(State(st): State<AppState>, req: axum::extract::Request) -> Re
             paths.push(save_path.to_string_lossy().into_owned());
         } else {
             // Propagate a field read failure (body-limit overrun, mid-upload
-            // disconnect, non-UTF-8) as a 400 rather than silently treating it
-            // as an empty value.
-            let val = match field.text().await {
+            // disconnect, a field past Starlette's cap) as a 400 rather than
+            // silently treating it as an empty value.
+            let val = match form_field_text(field, &name).await {
                 Ok(v) => v,
-                Err(e) => {
-                    let (status, msg) = multipart_failure(&e, format!("reading form field {name:?}: {e}"));
-                    return detail_error(status, &msg);
-                }
+                Err((status, msg)) => return detail_error(status, &msg),
             };
             match name.as_str() {
                 "text" => text = Some(val),
