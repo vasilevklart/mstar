@@ -307,10 +307,14 @@ class AiterChunkedPrefill(GDNPrefillKernel):
             output_final_state=True,
             cu_seqlens=plan.cu_seqlens,
             state_dtype=state.dtype,
-            # the prebuilt HIP hidden-state stage takes bf16 K=V=128 only
+            # The prebuilt HIP hidden-state stage takes bf16 K=V=128 only, and
+            # (AITER 0.1.25) no more rows than the state has, indexed or not. A
+            # bucket the pool refuses to capture warms up here with all its rows
+            # on the sink, so a bucket wider than the pool takes the Triton stage.
             use_chunk_hip=(
                 q.dtype is torch.bfloat16
                 and geometry.head_k_dim == 128 and geometry.head_v_dim == 128
+                and plan.num_rows <= state.shape[0]
             ),
             # AITER falls back to Triton where FlyDSL's prepare cannot serve
             use_prepare_flydsl=True,

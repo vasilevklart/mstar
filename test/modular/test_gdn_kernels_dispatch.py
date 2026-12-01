@@ -11,7 +11,8 @@ Everything here runs on the CPU: ``current_platform`` is pointed at a chosen
 ``Platform``, builds touch no device, and no kernel launches.
 """
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -525,3 +526,33 @@ def test_fresh_rows_read_zeros_and_carried_rows_keep_their_state():
     assert not state[3].any() and not state[0].any()
     untouched = [1, 2, 4, 6, 7]
     assert torch.equal(state[untouched], torch.ones(5, 2, 2, 2))
+
+
+@pytest.mark.parametrize("rows, hip", [(8, True), (16, False)])
+def test_an_eager_prefill_of_more_rows_than_the_state_has_keeps_off_aiters_hip_stage(
+    monkeypatch, rows, hip,
+):
+    """AITER 0.1.25's HIP hidden-state stage requires ``initial_state.size(0) >=
+    rows``, indexed or not. A bucket the pool refuses to capture warms up on the
+    eager kernel with all its rows on the sink: on an 8-row state, 16 rows take
+    the Triton stage and 8 keep the HIP one."""
+    calls = []
+
+    def chunk_gated_delta_rule_opt_vk(**kwargs):
+        calls.append(kwargs)
+        return torch.zeros_like(kwargs["v"]), None
+
+    aiter_gdn = ModuleType("aiter.ops.triton.gated_delta_net")
+    aiter_gdn.build_gated_delta_rule_prefill_metadata = lambda *args, **kwargs: None
+    aiter_gdn.chunk_gated_delta_rule_opt_vk = chunk_gated_delta_rule_opt_vk
+    monkeypatch.setitem(sys.modules, aiter_gdn.__name__, aiter_gdn)
+
+    kernel = AiterChunkedPrefill(_aiter_kernels())  # K = V = 128
+    plan = _prefill_plan((4,) * rows, [0] * rows, [False] * rows)
+    kernel.plan(plan)
+    tokens = 4 * rows
+    q = torch.zeros(tokens, 1, 128, dtype=torch.bfloat16)
+    gate = torch.zeros(tokens, 1, dtype=torch.bfloat16)
+    state = torch.zeros(8, 1)  # only its row count matters here
+    kernel.run(plan, q, q, q, gate, gate, state, torch.zeros(1), torch.zeros(1))
+    assert calls[0]["use_chunk_hip"] is hip
