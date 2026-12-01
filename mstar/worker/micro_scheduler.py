@@ -451,8 +451,10 @@ class MicroScheduler:
 
         def schedule(key, entries):
             # a yield-away runs the other walks: the chain's own rows parked
-            # under the combined walk wait for its next step
-            return self._schedule_key(key, entries, skip_walk=skip_walk)
+            # under the combined walk wait for its next step (another node's
+            # rows of the same walk are the yield-away's to take)
+            own = skip_walk if key == exclude_target else None
+            return self._schedule_key(key, entries, skip_walk=own)
 
         # A backlogged key goes first, oldest first, so a split set drains
         # before anything else starts; its fresh rows ride along. A key whose

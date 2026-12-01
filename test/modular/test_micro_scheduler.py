@@ -2165,6 +2165,26 @@ def test_a_yield_away_checks_the_rows_behind_the_chains_parked_ones():
     ]
 
 
+def test_a_yield_away_parks_only_its_own_nodes_rows():
+    """The walk a yield-away parks is its chain's, on the chain's node: another
+    node's decode rows, parked under that node's combined walk, are the
+    yield-away's to run."""
+    engine = _Engine(max_bs={MIXED: 8, WALK: 8, "prefill": 8})
+    sched = make_scheduler(
+        engine_manager=SimpleNamespace(get_engine=lambda name: engine),
+        parallel_leader_nodes={NODE, "B"},
+        combined_walk_of={(node, walk): MIXED for node in (NODE, "B") for walk in ("prefill", WALK)},
+    )
+    parked = _batch(["b0"], node="B", walk=MIXED)
+    parked.request_walks = {"b0": WALK}
+    sched.backlog[("B", MIXED)] = parked
+
+    batch = _next_batch(sched, _Manager([]), exclude_target=(NODE, WALK))
+
+    assert batch is not None and batch.node_name == "B"
+    assert list(batch.request_to_worker_graph) == ["b0"]
+
+
 def test_a_chain_holding_its_step_leaves_every_row_queued():
     """Continuing rows at the decode cap holding the step under ARRIVAL: the
     merge pops nothing, another walk's rows included, and the chain keeps
