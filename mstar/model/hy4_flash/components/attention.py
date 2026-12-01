@@ -121,14 +121,18 @@ class Hy4Attention(MLAAttention):
     def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
         if not self.mla_absorb:
             raise NotImplementedError("Hy4-flash runs the absorbed MLA only")
-        gate = torch.sigmoid(self.linear_gate(hidden_states))
+        gate = self.linear_gate(hidden_states)
         num_tokens = hidden_states.shape[0]
         fused = F.linear(hidden_states, self.fused_qkv_a_proj_weight)
         attn_latent = self._attend_state(fused, hidden_states, position_ids)
-        out = self._out(attn_latent) * gate
+        out = self.gated(self._out(attn_latent), gate)
         world = self.comm_group.world_size
         out = self.o_proj(out.view(num_tokens, -1))
         return self.post_proj_norm(out, self.comm_group if world > 1 else None)
+
+    def gated(self, out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        """Each head's output times the sigmoid of its gate: a region the engine may compile into one kernel."""
+        return out * torch.sigmoid(gate)
 
     def _sinks(self) -> torch.Tensor:
         return self.learnable_sink_param
