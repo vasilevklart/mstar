@@ -45,10 +45,6 @@ class OrpheusLLMSubmodule(DeclaredTokenDecoder):
     # tokens a step runs, a prompt's chunk and any decode rows beside it
     MAX_BATCH_TOKENS = 512
 
-    def capture_compile_mode(self, graph_walk: str) -> str | None:
-        # max-autotune until the default compile level (mstar serve -O) is measured on this model
-        return "max-autotune-no-cudagraphs"
-
 
 class SNACDecoderSubmodule(NodeSubmodule):
     """SNAC 24kHz streaming decoder submodule.

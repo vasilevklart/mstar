@@ -34,6 +34,13 @@ def test_the_llm_captures_every_walk_it_runs():
     assert runs | set(model.get_combined_graph_walks()["LLM"]) <= captured
 
 
+def test_the_llm_captures_compile_at_the_compile_level():
+    """None takes mstar serve -O's compile, so max-autotune is -O2's to choose."""
+    llm = OrpheusLLMSubmodule(None, _make_model().config)
+    configs = [config for config in llm.get_accelerator_graph_configs("cpu") if config.compile]
+    assert configs and {config.compile_mode for config in configs} == {None}
+
+
 
 # ── generation-input contract ───────────────────────────────────────────────
 
