@@ -22,6 +22,7 @@ from mstar.engine.resources.attn.base import (
 )
 from mstar.engine.resources.attn.config import AttentionStep
 from mstar.engine.resources.attn.workspace import Workspace, WorkspacePool
+from mstar.engine.resources.attn.wrappers import _direct_plan_supported
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import KVConfig, KVLayout
 from mstar.engine.resources.kv.plan import KVPlanOutputs
@@ -51,6 +52,51 @@ def _flashinfer_at_least(version: str) -> bool:
     except ImportError:
         return False
     return Version(flashinfer.__version__) >= Version(version)
+
+
+def _kv_lens(kv_indptr: torch.Tensor, last_page_len: torch.Tensor, page_size: int) -> torch.Tensor:
+    """Each row's KV length, int32, 0 for a row with no pages (in numpy for host inputs)."""
+    if kv_indptr.device.type == "cpu" and last_page_len.device.type == "cpu":
+        pages = np.diff(kv_indptr.numpy())
+        lens = np.where(pages > 0, (np.maximum(pages, 1) - 1) * page_size + last_page_len.numpy(), 0)
+        return torch.from_numpy(lens.astype(np.int32))
+    pages = kv_indptr[1:] - kv_indptr[:-1]
+    lens = (pages - 1).clamp_min(0) * page_size + last_page_len
+    return torch.where(pages > 0, lens, torch.zeros_like(lens)).to(torch.int32)
+
+
+# The work list FlashInfer's MLA planner fills holds this many items (``_FA_MAX_WORK_ITEMS`` in
+# its plan checks; the arrays ``MLAPlan`` writes, scheduler.cuh).
+_FA_MAX_WORK_ITEMS = 16384
+
+
+_GRAPH_BUFFERS = ("_qo_indptr_buf", "_kv_indptr_buf", "_kv_indices_buf", "_kv_len_arr_buf")
+
+
+def _direct_mla_backend(wrapper, num_heads: int, buffers: tuple[torch.Tensor, ...]):
+    """The fa2/fa3 backend a captured ``BatchMLAPagedAttentionWrapper``'s plan resolved to, when
+    its later plans can call that backend's planner directly (``FlashInferMLAWrapper._plan_direct``)
+    on a checked FlashInfer version; else None. ``buffers``: the captured metadata buffers the
+    wrapper was built on, which the backend must still hold.
+
+    FlashInfer's MLA ``plan`` spends ~0.8 ms of Python a step before its planner runs: argument
+    dataclasses, checks of what a captured wrapper fixes (backend, dims, dtypes, buffer shapes),
+    a Python walk of the work partition, and device snapshots to roll back to. Two of its checks
+    depend on the step: the work-list bound, which ``_plan_direct`` keeps, and the causal tile
+    boundary, which cannot fire when ``num_heads`` divides the 64-row query tile."""
+    if not _direct_plan_supported():
+        return None
+    backend = getattr(wrapper, "_planned_backend", None)
+    if (
+        getattr(backend, "_backend", None) not in ("fa2", "fa3")
+        or not getattr(backend, "_use_cuda_graph", False)
+        or getattr(backend, "_use_profiler", True)
+        or not hasattr(getattr(backend, "_cached_module", None), "plan_with_staged_workspace_bytes")
+        or any(getattr(backend, name, None) is not buf for name, buf in zip(_GRAPH_BUFFERS, buffers, strict=True))
+        or 64 % num_heads
+    ):
+        return None
+    return backend
 
 
 class FlashInferMLAWrapper:
@@ -91,6 +137,10 @@ class FlashInferMLAWrapper:
         self.kv_dtype = None
         self._qo_indptr_buf: torch.Tensor | None = None
         self._kv_len_buf: torch.Tensor | None = None  # the rows' planned kv lengths, on device
+        # a captured wrapper's later plans: FlashInfer's planner, directly (``_plan_direct``)
+        self._direct = None
+        self._direct_key: tuple | None = None
+        self._direct_sms = 0
         on_gpu = torch.device(device).type == "cuda"
         self.fallback = not on_gpu or not flashinfer_mla_supports(kv_lora_rank, qk_rope_head_dim)
         if self.fallback:
@@ -136,9 +186,12 @@ class FlashInferMLAWrapper:
         **kwargs,
     ):
         """Inputs may be CPU tensors (the KV plan builds them on the host)."""
-        num_pages = paged_kv_indptr[1:] - paged_kv_indptr[:-1]
-        kv_len_arr = (num_pages - 1).clamp_min(0) * self.page_size + paged_kv_last_page_len
-        kv_len_arr = torch.where(num_pages > 0, kv_len_arr, torch.zeros_like(kv_len_arr)).to(torch.int32)
+        kv_len_arr = _kv_lens(paged_kv_indptr, paged_kv_last_page_len, self.page_size)
+        key = (bool(causal), dtype, kv_dtype or dtype)
+        if self._direct_key == key and self._plan_direct(
+            qo_indptr, paged_kv_indptr, paged_kv_indices, kv_len_arr, key[0],
+        ):
+            return
         if not self.use_cuda_graph or self.fallback:
             # eager: keep the qo_indptr on device for select_last_hidden
             self._qo_indptr_buf = qo_indptr.to(self.device, dtype=torch.int32, non_blocking=True)
@@ -170,6 +223,47 @@ class FlashInferMLAWrapper:
         )
         self.dtype = dtype
         self.kv_dtype = kv_dtype or dtype
+        if self.use_cuda_graph:
+            self._direct = _direct_mla_backend(self.attn_wrapper, self.num_qo_heads, (
+                self._qo_indptr_buf, self._kv_indptr_buf, self._kv_indices_buf, self._kv_len_buf))
+            self._direct_key = None if self._direct is None else key
+            if self._direct is not None and not self._direct_sms:
+                self._direct_sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+
+    def _plan_direct(self, qo_indptr, kv_indptr, kv_indices, kv_lens, causal: bool) -> bool:
+        """What FlashInfer's ``plan`` does per step on the path ``_direct_mla_backend`` checked:
+        its planner over the host arrays, which stages the work lists itself, and the four
+        metadata copies into the captured buffers. False, with nothing changed, for a step it
+        does not cover (another row count, more pages than the buffer holds, non-int32 or device
+        inputs, a work list that may not fit); ``plan`` then goes through FlashInfer's."""
+        backend = self._direct
+        rows = self.batch_size
+        if (
+            qo_indptr.numel() != rows + 1 or kv_indptr.numel() != rows + 1
+            or kv_indices.numel() > self._kv_indices_buf.numel()
+            or not all(t.device.type == "cpu" and t.dtype == torch.int32 and t.is_contiguous()
+                       for t in (qo_indptr, kv_indptr, kv_indices, kv_lens))
+        ):
+            return False
+        # A work item is a query tile (64 or 128 packed query-head rows) or a KV split of one,
+        # and MLAPlan splits no shorter than the mean KV per SM cluster: tiles plus one item per
+        # SM bound the list. The product bound keeps its int32 split arithmetic in range.
+        tiles = (int(qo_indptr[-1]) * self.num_qo_heads + 63) // 64 + rows
+        if tiles + self._direct_sms > _FA_MAX_WORK_ITEMS or tiles * int(kv_lens.numpy().max()) >= 2**30:
+            return False
+        plan_info, staged = self._workspace.plan(
+            backend._cached_module.plan_with_staged_workspace_bytes,
+            backend._float_workspace_buffer, backend._int_workspace_buffer,
+            backend._pin_memory_int_workspace_buffer, qo_indptr, kv_indptr, kv_lens,
+            self.num_qo_heads, self.kv_lora_rank, causal,
+        )
+        self._qo_indptr_buf.copy_(qo_indptr, non_blocking=True)
+        self._kv_indptr_buf.copy_(kv_indptr, non_blocking=True)
+        self._kv_indices_buf[: kv_indices.numel()].copy_(kv_indices, non_blocking=True)
+        self._kv_len_buf.copy_(kv_lens, non_blocking=True)
+        backend._plan_info = self.attn_wrapper._plan_info = plan_info
+        backend._staged_int_workspace_bytes = staged
+        return True
 
     @torch.compiler.disable
     def run(self, q_nope: torch.Tensor, q_pe: torch.Tensor, kv_cache_layer: torch.Tensor, return_lse: bool = False):
