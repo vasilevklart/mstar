@@ -291,7 +291,7 @@ def test_dsa_longctx_decode_past_topk(tmp_path):
     assert specs[KV_RESOURCE].config.layout == KVLayout.MLA
     assert specs[KV_RESOURCE].config.head_dim == cfg.kv_lora_rank + cfg.qk_rope_head_dim
     assert specs[KV_RESOURCE].config.kv_lora_rank == cfg.kv_lora_rank
-    assert specs[ATTN_RESOURCE].config.backend is AttnBackend.FLASHINFER_MLA
+    assert specs[ATTN_RESOURCE].config.backend is AttnBackend.AUTO
 
     prompt_ids = torch.arange(10, 10 + PROMPT_LEN, device=DEVICE)
 

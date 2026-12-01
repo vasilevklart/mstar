@@ -117,7 +117,8 @@ def test_glm52_resources_absorbed_is_mla_latent_layout():
     assert kv.config.kv_lora_rank == cfg.kv_lora_rank == 512
     assert kv.config.qk_rope_head_dim == cfg.qk_rope_head_dim == 64
     assert isinstance(attn, AttentionSpec)
-    assert attn.config.backend is AttnBackend.FLASHINFER_MLA
+    # the platform's MLA kernel (mla_backend): FlashInfer's on NVIDIA, Triton's on AMD
+    assert attn.config.backend is AttnBackend.AUTO
     assert attn.config.kv_cache == KV_RESOURCE
     assert attn.config.sm_scale == cfg.qk_head_dim ** -0.5  # 256**-0.5, no mscale
     assert attn.depends_on() == {KV_RESOURCE}
