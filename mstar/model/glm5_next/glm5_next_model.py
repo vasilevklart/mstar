@@ -102,6 +102,8 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             self.config = Glm5NextModelConfig.reduced_fp8()
         else:
             self.config = Glm5NextModelConfig()
+        if "num_hidden_layers" in kwargs:
+            self._first_layers(kwargs["num_hidden_layers"], kwargs)
         if kwargs.get("dsa_long_context", False):
             # rather than serve a long context densely
             raise NotImplementedError(
@@ -142,6 +144,24 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
         self.sampling_defaults = sampling_defaults(
             generation_config_dir(self.model_path_hf, cache_dir), DEFAULT_SAMPLING)
+
+    def _first_layers(self, value, kwargs) -> None:
+        """Serve the checkpoint's first ``value`` layers, as GLM-5.2's ``num_hidden_layers``
+        does: a whole-stack check at production dims on one GPU (4 layers are 3 KDA layers and
+        one MLA + MoE layer). The draft module sits past the trunk, so MTP is refused."""
+        n = value
+        if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= self.config.num_hidden_layers:
+            raise ValueError(
+                f"num_hidden_layers must be an integer from 1 to {self.config.num_hidden_layers}, got {n!r}")
+        if kwargs.get("mtp_num_draft_tokens"):
+            raise ValueError("mtp_num_draft_tokens needs the checkpoint's own trunk depth; with "
+                             "num_hidden_layers set, trunk layers would load as the MTP layer")
+        c = self.config
+        c.num_hidden_layers = n
+        c.layer_types = c.layer_types[:n]
+        c.mlp_layer_types = c.mlp_layer_types[:n]
+        c.indexer_types = c.indexer_types[:n]
+        c._validate()
 
     @property
     def tokenizer(self):

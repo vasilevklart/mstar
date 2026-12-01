@@ -407,6 +407,29 @@ def test_serve_yaml_pages_cover_the_slot_pool(name):
     assert (kv["max_num_pages"] - 1) * kv["page_size"] >= requests * cfg.kv_rows
 
 
+def test_num_hidden_layers_serves_the_first_layers():
+    """Four layers: three KDA layers with dense MLPs and one MLA layer with the MoE, so one GPU
+    runs every kernel of the model at production dims."""
+    model = object.__new__(Glm5NextModel)
+    model.config = Glm5NextModelConfig()
+    model._first_layers(4, {})
+    cfg = model.config
+    assert cfg.num_hidden_layers == 4 and len(cfg.layer_types) == len(cfg.mlp_layer_types) == 4
+    assert cfg.kda_layer_indices == (0, 1, 2) and cfg.full_attn_layer_indices == (3,)
+    assert not cfg.is_dense_mlp_layer(3) and cfg.is_dense_mlp_layer(2)
+    for bad in (0, 46, True, "4"):
+        with pytest.raises(ValueError, match="num_hidden_layers"):
+            _first_layers_of_fresh(bad, {})
+    with pytest.raises(ValueError, match="MTP"):
+        _first_layers_of_fresh(4, {"mtp_num_draft_tokens": 2})
+
+
+def _first_layers_of_fresh(value, kwargs):
+    model = object.__new__(Glm5NextModel)
+    model.config = Glm5NextModelConfig()
+    model._first_layers(value, kwargs)
+
+
 def test_glm5next_model_constructs_from_config():
     """The five node resources, full-size and reduced; each builds on CPU."""
     model = object.__new__(Glm5NextModel)
