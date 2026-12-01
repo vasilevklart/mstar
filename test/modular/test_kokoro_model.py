@@ -382,6 +382,19 @@ def test_missing_spacy_model_gives_an_install_hint(monkeypatch):
         frontend.backend("a")
 
 
+@pytest.mark.parametrize("version, hint", [
+    ((3, 12, 3), "`pip install 'misaki[en]>=0.9.4'`"),
+    ((3, 13, 0), "Python 3.12"),  # misaki 0.9.4 doesn't install there
+])
+def test_the_g2p_install_hint_works_on_this_python(monkeypatch, version, hint):
+    import types
+
+    from mstar.model.kokoro import g2p as g2p_module
+
+    monkeypatch.setattr(g2p_module, "sys", types.SimpleNamespace(version_info=version))
+    assert hint in g2p_module.install_hint("a")
+
+
 def test_misaki_english_g2p_if_available():
     pytest.importorskip("misaki")
     pytest.importorskip("spacy")
@@ -526,6 +539,8 @@ def test_voices_and_requests_follow_the_installed_g2p(voices_dir):
 
 
 def test_missing_language_backend_is_reported_once(monkeypatch):
+    # the hint names a pip command on Python 3.12 (on 3.13+ it says misaki needs 3.12)
+    monkeypatch.setattr(g2p, "sys", SimpleNamespace(version_info=(3, 12, 3)))
     monkeypatch.setitem(sys.modules, "misaki.ja", None)  # `from misaki import ja` -> ImportError
     frontend = G2PFrontend(chunk_target=40, max_phonemes=510, espeak_fallback=False)
     assert frontend.available("j") is False
