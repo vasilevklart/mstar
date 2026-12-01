@@ -759,8 +759,9 @@ c=4 up it makes no difference.
 On AMD GPUs the gated DeltaNet layers run AITER's kernels (``linear_attn.backend:
 auto``): FlyDSL decode and a chunked prefill, captured for prefill buckets up to
 ``linear_attn.max_captured_prefill_tokens`` (512 by default) on a chunk schedule
-fixed per bucket (a sequential kernel where the chunked stages don't serve the
-head dims); text and vision prefill buckets above that run eagerly. Prefix
+fixed per bucket (a sequential kernel where the chunked stages don't serve it: other
+head dims, fp16 activations, or a bucket of more rows than ``gdn_state`` has slots);
+text and vision prefill buckets above that run eagerly. Prefix
 caching is off for these layers on AMD GPUs: AITER's kernels keep no state checkpoints,
 so the recurrent pool keeps no snapshot slots and the node's caches stay shut. Their steps
 don't split over SP ranks either: AITER's prefill updates the state pool in place only

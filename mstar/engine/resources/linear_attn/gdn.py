@@ -242,6 +242,8 @@ class GDNManager(LinearAttnManager):
                     has_sink_state=self._has_sink,
                     null_slot_id=null_slot_id,
                     kernels=self._kernels,
+                    # a step of the bucket plans its rows (a replay pads to them)
+                    rows=lease.bucket.bs if lease is not None else None,
                 )
         return store[key]
 

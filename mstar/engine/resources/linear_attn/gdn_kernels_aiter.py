@@ -113,6 +113,7 @@ class AiterGDNKernels(GDNKernels):
         max_captured_prefill_tokens: int,
         flydsl_decode: bool,
         chunked_capture: bool = False,
+        pool_rows: int | None = None,
     ):
         self.geometry = geometry
         self.state_dtype = state_dtype
@@ -122,9 +123,12 @@ class AiterGDNKernels(GDNKernels):
         self.qk_l2norm = qk_l2norm
         self.max_captured_prefill_tokens = max_captured_prefill_tokens
         self.flydsl_decode = flydsl_decode
-        # whether a captured prefill bucket runs the chunked kernel
-        # (`AiterCapturedChunkedPrefill`) rather than the sequential one
+        # whether a captured prefill bucket may run the chunked kernel
+        # (`AiterCapturedChunkedPrefill`) rather than the sequential one; a
+        # bucket of more rows than the pool has slots (``pool_rows``) may not (see
+        # `captured_prefill`)
         self.chunked_capture = chunked_capture
+        self.pool_rows = pool_rows
         # dt_bias in the activations' dtype, which FlyDSL's decode takes; see
         # `dt_bias_as`
         self._dt_bias: dict[int, tuple[torch.Tensor, int, torch.Tensor]] = {}
@@ -139,6 +143,9 @@ class AiterGDNKernels(GDNKernels):
         state_dtype: torch.dtype,
         has_sink: bool,
         device: torch.device,
+        *,
+        compute_dtype: torch.dtype | None = None,
+        pool_rows: int | None = None,
     ) -> AiterGDNKernels:
         if not _installed("aiter"):
             raise ImportError(
@@ -174,7 +181,7 @@ class AiterGDNKernels(GDNKernels):
             logger.info(
                 "gdn decode: AITER's sequential kernel, not FlyDSL's (%s)", reason,
             )
-        chunked = cls._chunked_capture_unsupported(geometry, device)
+        chunked = cls._chunked_capture_unsupported(geometry, device, compute_dtype)
         if chunked is not None:
             logger.info(
                 "gdn captured prefill: AITER's sequential kernel, not the "
@@ -188,19 +195,26 @@ class AiterGDNKernels(GDNKernels):
             max_captured_prefill_tokens=bound,
             flydsl_decode=reason is None,
             chunked_capture=chunked is None,
+            pool_rows=pool_rows,
         )
 
     @staticmethod
     def _chunked_capture_unsupported(
-        geometry: DeltaNetGeometry, device: torch.device,
+        geometry: DeltaNetGeometry, device: torch.device, compute_dtype: torch.dtype | None,
     ) -> str | None:
         """Why a captured bucket cannot run the chunked kernel, or None.
 
         Its bounded schedule is checked against the stages
         `AiterCapturedChunkedPrefill` names: FlyDSL's prepare and the HIP
         hidden-state stage, which take bf16 K = V = 128 on gfx942/gfx950. The
-        Triton stages AITER falls back to elsewhere are not.
+        Triton stages AITER falls back to elsewhere (fp16 among them) are not,
+        so fp16 or an unknown compute dtype keeps the sequential kernel.
         """
+        if compute_dtype is not torch.bfloat16:
+            return (
+                f"its stages are checked for bf16 activations, and these nodes compute "
+                f"in {compute_dtype if compute_dtype is not None else 'differing or unknown dtypes'}"
+            )
         k, v = geometry.head_k_dim, geometry.head_v_dim
         if k != 128 or v != 128:
             return f"its prepare and hidden-state stages take K=V=128, got K={k} V={v}"
@@ -245,10 +259,22 @@ class AiterGDNKernels(GDNKernels):
     def chunked_prefill(self) -> GDNPrefillKernel:
         return AiterChunkedPrefill(self)
 
-    def captured_prefill(self, bs: int, num_tokens: int) -> GDNPrefillKernel:
-        if self.chunked_capture:
+    def captured_prefill(
+        self, bs: int, num_tokens: int, rows: int | None = None,
+    ) -> GDNPrefillKernel:
+        if self.chunked_capture and self.chunked_capture_fits(bs if rows is None else rows):
             return AiterCapturedChunkedPrefill(self, num_tokens=num_tokens)
         return AiterSequentialPrefill(self, bs=bs, num_tokens=num_tokens)
+
+    def chunked_capture_fits(self, rows: int | None) -> bool:
+        """Whether a captured bucket whose steps plan ``rows`` rows fits the
+        chunked kernel's pool check. AITER 0.1.25's hidden-state stage requires
+        ``initial_state.size(0) >= rows``, padding rows included, although
+        they all address the sink, so a bucket of more rows than the pool has
+        slots runs the sequential kernel. (A layer's state also has the
+        snapshot slots after them where the engine opens the prefix cache,
+        which this bound leaves out.)"""
+        return rows is not None and self.pool_rows is not None and rows <= self.pool_rows
 
     def decode(self, bs: int | None) -> GDNDecodeKernel:
         if self.flydsl_decode:
@@ -404,8 +430,10 @@ class AiterCapturedChunkedPrefill(GDNPrefillKernel):
       block) that walks its row's chunks from the buffers, storing chunk i at
       ``chunk_offsets[row] + i``; the chunk bound only sizes that store;
     - the output stage (Triton) runs a program per listed chunk; the slots
-      past the step's chunks are listed as chunks past the last row's end,
-      whose loads and stores are all masked off.
+      past the step's chunks are listed as chunks past the last row's end.
+      Their token loads and stores are masked by that row's length, and the
+      chunk-state tile each still loads at its grid index stays inside the
+      hidden states, which are sized by the bucket's chunk bound.
 
     A row with no tokens (padding, or a row with nothing to extend, which the
     pool sends to its sink) gets an empty span here, where the wrapper's
