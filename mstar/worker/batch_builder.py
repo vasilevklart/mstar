@@ -473,7 +473,8 @@ def fill_token_budget(
     take, left, pending = _take_whole(rids, tokens, budget)
     dropped = {rid for rid in pending if rid not in chunkable}
     cut = [rid for rid in pending if rid in chunkable]
-    share = left // len(pending) if pending else 0
+    # the rows that sit out leave their share to the cut rows
+    share = left // len(cut) if cut else 0
     if cut and share < min_chunk:
         n = min(len(cut), max(left, 0) // min_chunk)
         share = max(left // n, min_chunk) if n else 0

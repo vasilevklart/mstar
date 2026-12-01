@@ -84,6 +84,13 @@ def test_a_head_that_cannot_be_cut_keeps_its_place_over_a_floored_row():
     assert dropped == {"p0"}
 
 
+@pytest.mark.parametrize("budget,floor", [(64, 1), (2048, 128)])
+def test_a_row_that_sits_out_leaves_its_share_to_the_rows_that_are_cut(budget, floor):
+    take, dropped = fill_token_budget(["a", "b"], {"a": 3000, "b": 5000}, {"b"}, budget, floor)
+    assert take == {"b": budget}
+    assert dropped == {"a"}
+
+
 def test_a_row_that_cannot_be_cut_sits_out_over_budget():
     take, dropped = fill_token_budget(["d0", "p0"], {"d0": 1, "p0": 100}, set(), 10)
     assert take == {"d0": 1}
