@@ -24,7 +24,7 @@ Registered model families
 | `kokoro` | `hexgrad/Kokoro-82M` | TTS (82M, not autoregressive): misaki G2P + PL-BERT prosody + iSTFTNet decoder, 54 bundled voices and voice blends, sentence-chunked streaming, batched across requests. |
 | `voxcpm2` | `openbmb/VoxCPM2` | Tokenizer-free TTS: MiniCPM-4 base and residual LMs emit continuous latent patches through a local flow-matching DiT, decoded by AudioVAE V2 in streamed chunks. Zero-shot, voice design, and cloning from a clip. 48 kHz. |
 | `muse_glimmer` *(Beta)* | `meta-models/Muse-Glimmer-30B` | Meta's 30B dense agentic VLM (text + image in, text out): sliding-window and NoPE global attention layers 3:1, plus a windowed ViT perception encoder. |
-| `gemma4_31b` *(Beta)* | `google/gemma-4-31B-it` | Google's Gemma 4 31B dense LLM (text in, text out; vision not served yet): sliding-window (head dim 256) and global (head dim 512) layers 5:1. |
+| `gemma4_31b` *(Beta)* | `google/gemma-4-31B-it` | Google's Gemma 4 31B dense VLM (text + image in, text out): sliding-window (head dim 256) and global (head dim 512) layers 5:1, plus a 27-layer ViT. |
 | `gemma4_26b_a4b` *(Beta)* | `google/gemma-4-26B-A4B-it` | Gemma 4 26B-A4B: the 31B's attention layout with 128 routed experts (top 8) beside each layer's dense MLP, about 4B active. |
 | `ripple_65b` *(Experimental)* | `ricursiveAI/Ripple-65B-Preview` | Ricursive's 65B dense text LLM: sliding-window and NoPE global attention layers 4:1, with a value residual from the token embeddings. BF16, TP2 or TP4. |
 | `nemotron_duplex` *(Beta)* | `nvidia/NVIDIA-NemotronLabs-VoiceChat-11B` | Full-duplex speech-to-speech (NemotronLabs VoiceChat-11B): Fast-Conformer encoder + Nemotron-H hybrid Mamba-2/attention backbone + EarTTS talker + RVQ codec; user speech in, agent text and 22.05 kHz speech out. |
@@ -177,12 +177,14 @@ Three in four layers attend a 2048-token sliding window; every layer writes the 
 
 ## Gemma 4 (`gemma4_31b`, `gemma4_26b_a4b`) {#gemma-4-gemma4-31b-gemma4-26b-a4b}
 
-Google's Gemma 4 31B (dense) and 26B-A4B (128 experts, 8 active, beside a dense MLP): text chat on `POST /generate` and `/v1/chat/completions`. Images, audio and the 12B / E4B / E2B checkpoints are not served yet. bf16 needs one 141 GB GPU:
+Google's Gemma 4 31B (dense) and 26B-A4B (128 experts, 8 active, beside a dense MLP): text and image chat on `POST /generate` and `/v1/chat/completions` (`image_url` parts). Audio, video and the 12B / E4B / E2B checkpoints are not served yet. bf16 needs one 141 GB GPU:
 
 ```text
 mstar serve gemma4_31b --gpus 0
 mstar serve gemma4_26b_a4b --gpus 0
 ```
+
+Images follow transformers' `Gemma4Processor`: each is resized, keeping its aspect ratio, to at most 280 soft tokens of 3 x 3 patches of 16 pixels, and written as `<|image>`, its soft tokens, `<image|>` where the chat template puts `<|image|>`. The 27-layer vision tower (2D RoPE, scale 1) attends within each image and pools each 3 x 3 cell into one soft token. On the sliding layers an image's soft tokens also see the image's later tokens, still within the window (the checkpoints' `use_bidirectional_attention: "vision"`); the global layers stay causal. The engine runs that as a second FlashInfer pass over each image's queries, not causal, its keys ending at the image's end (`BlockWindow`), so an image prompt prefills in one step, without chunking or a captured graph; text-only prompts run as before.
 
 Five in six layers attend a 1024-token sliding window (head dim 256); the rest are global (head dim 512, fewer KV heads, and V is the key projection before its norm and rotation). The two kinds can't share a pool, so each keeps its own array: `kv_cache` for the sliding layers and `kv_global` for the global ones. The sliding pool keeps every token for now (a pool whose every layer keeps a window has no full group to sit beside), and its attention masks to the window. Neither pool prefix caches yet, so the configs set `prefix_cache: false`. The global layers' head dim 512 runs on FlashInfer's FA2 kernels (FA3 stops at 256). Attention runs at softmax scale 1, the q and k norms carrying the scale, and the logits are soft-capped at 30. Sampling defaults to the checkpoint's (temperature 1, top_p 0.95, top_k 64); `enable_thinking: true` asks the chat template for a thinking turn. Recipe: [Gemma 4](/models/gemma4).
 

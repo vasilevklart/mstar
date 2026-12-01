@@ -16,9 +16,10 @@ import torch.nn.functional as F
 
 pytest.importorskip("transformers.models.gemma4.modeling_gemma4")
 
+from mstar.engine.resources.attn.config import AttentionStep  # noqa: E402
 from mstar.engine.resources.step import StepContext  # noqa: E402
 from mstar.engine.state import ArrayStep, Segment, SubmoduleStep  # noqa: E402
-from mstar.engine.state.adapters import build_specs, node_handles  # noqa: E402
+from mstar.engine.state.adapters import build_specs, node_handles, state_steps  # noqa: E402
 from mstar.model.components.gemma4 import Gemma4TextConfig, inv_freq_proportional  # noqa: E402
 from mstar.model.gemma4.components.language_model import Gemma4ForCausalLM  # noqa: E402
 from mstar.model.gemma4.config import (  # noqa: E402
@@ -28,10 +29,12 @@ from mstar.model.gemma4.config import (  # noqa: E402
     SAMPLER,
     SLIDING_ATTN,
     Gemma4Config,
+    image_encoder,
 )
 from mstar.model.gemma4.gemma4_model import Gemma4Model  # noqa: E402
 from mstar.model.gemma4.submodules import LLMSubmodule  # noqa: E402
 from mstar.model.gemma4.weight_loader import load_text_tensors  # noqa: E402
+from mstar.model.multimodal import text_combined_walks  # noqa: E402
 
 WINDOW = 8
 TINY = dict(
@@ -65,12 +68,16 @@ class _KV:
 
 class _Attention:
     """Causal attention over every token the double keeps, masked to ``window`` at ``scale``, as an
-    attention resource built from the spec would run it."""
+    attention resource built from the spec would run it. A query in one of the step's ``blocks``
+    (the step's `AttentionStep.blocks` for its row, set by the test) also sees the block's later
+    keys, within the window, as FlashInfer's block pass gives it."""
 
     requires_kv_write = True
+    reads_blocks = True
 
     def __init__(self, kv, config):
         self.kv, self.window, self.scale = kv, config.sliding_window, config.sm_scale
+        self.blocks = ()
 
     def run(self, q, *, label, kv_cache_layer, k, v, layer_idx):
         keys, values = self.kv.cache[label, layer_idx]
@@ -78,6 +85,8 @@ class _Attention:
         query = torch.arange(start, len(keys))[:, None]
         key = torch.arange(len(keys))[None, :]
         mask = key <= query
+        for s, e in self.blocks:
+            mask |= (query >= start + s) & (query < start + e) & (key < start + e)
         if self.window is not None:
             mask &= key > query - self.window
         groups = q.shape[1] // keys.shape[1]
@@ -125,17 +134,21 @@ def _hf(cfg: dict):
     return model
 
 
-def _ours(hf, cfg: dict) -> tuple[LLMSubmodule, _Positions]:
-    """Our stack with ``hf``'s weights, as the node that runs it, bound to doubles of the resources
-    its declarations resolve to."""
+def _ours(hf, cfg: dict, state: dict | None = None, vision=None) -> tuple[LLMSubmodule, _Positions]:
+    """Our stack with ``hf``'s weights (or the checkpoint's ``state``), as the node that runs it, bound
+    to doubles of the resources its declarations resolve to; with ``vision``, a config's, the
+    declarations of a model that takes images."""
     config = Gemma4TextConfig.from_dict(cfg)
     model = Gemma4ForCausalLM(config).eval()
-    # the checkpoint's names: the multimodal model's text tower, its head tied
-    state = {f"model.language_model.{k[len('model.'):]}": v for k, v in hf.state_dict().items()
-             if k.startswith("model.")}
+    if state is None:
+        # the checkpoint's names: the multimodal model's text tower, its head tied
+        state = {f"model.language_model.{k[len('model.'):]}": v for k, v in hf.state_dict().items()
+                 if k.startswith("model.")}
     load_text_tensors(model, state.items(), config)
+    encoders = () if vision is None else (image_encoder(),)
     stub = SimpleNamespace(
-        config=SimpleNamespace(text=config), _sampler_spec=lambda vocab: SimpleNamespace(enable_min_p=False),
+        config=SimpleNamespace(text=config, vision=vision), media=encoders, encoders=encoders,
+        _sampler_spec=lambda vocab: SimpleNamespace(enable_min_p=False),
     )
     declared = Gemma4Model.declare_state(stub)
     specs = {spec.resource_key: spec for spec in build_specs(declared)}
@@ -148,20 +161,37 @@ def _ours(hf, cfg: dict) -> tuple[LLMSubmodule, _Positions]:
         GLOBAL_ATTN: _Attention(global_kv, specs[GLOBAL_ATTN].config),
     }
     node = LLMSubmodule(model, SimpleNamespace(stop_token_ids=(1,), hidden_size=config.hidden_size))
-    node.bind_node_state(node_handles(SimpleNamespace(declare_state=lambda: declared), "LLM", resources))
+    model_stub = SimpleNamespace(declare_state=lambda: declared, get_combined_graph_walks=text_combined_walks)
+    node.bind_node_state(node_handles(model_stub, "LLM", resources))
     return node, positions
 
 
-def _step(node: LLMSubmodule, positions: _Positions, ids: torch.Tensor, start: int) -> torch.Tensor:
-    """One step of ``ids`` at positions from ``start``, as the engine brackets it; every token's logits."""
+def _step(
+    node: LLMSubmodule, positions: _Positions, ids: torch.Tensor, start: int, walk: str = "prefill_text",
+    embeds: torch.Tensor | None = None, blocks: tuple = (),
+) -> torch.Tensor:
+    """One step of ``ids`` (or ``embeds``) at positions from ``start`` on ``walk``, as the engine brackets
+    it, ``blocks`` declared on the sliding array; every token's logits. The attention doubles take the
+    blocks of the attention step the declared step expands to."""
     positions.ids["main"] = torch.arange(start, start + len(ids))
-    for handle in (node.state_handles[KV_CACHE], node.state_handles[GLOBAL_KV]):
-        step = SubmoduleStep(segments=[Segment("r", "main", len(ids))], state={handle.name: ArrayStep()})
-        step.set_ctx(StepContext(("r",), "walk", 0, False))
+    handles = {name: node.state_handles[name] for name in (KV_CACHE, GLOBAL_KV)}
+    declared = {KV_CACHE: ArrayStep(blocks={("r", "main"): blocks} if blocks else {}), GLOBAL_KV: ArrayStep()}
+    expanded = state_steps(
+        SubmoduleStep(segments=[Segment("r", "main", len(ids))], state=declared), handles, graph_walk=walk,
+    )
+    for name, handle in handles.items():
+        step = SubmoduleStep(segments=[Segment("r", "main", len(ids))], state={name: declared[name]})
+        step.set_ctx(StepContext(("r",), walk, 0, False))
         handle.end_step(step)
         handle.begin_step(step)
+        # each resource's step is under its key, the key of the first read on it
+        for key, attention_step in expanded.steps.items():
+            if isinstance(attention_step, AttentionStep) and key in handle.reads:
+                handle.reads[key].blocks = (attention_step.blocks or {}).get(("r", "main"), ())
     model = node.model
-    hidden = model(model.embed(ids), label="main", **node.decoder_kwargs("prefill_text", None, len(ids)))
+    if embeds is None:
+        embeds = model.embed(ids)
+    hidden = model(embeds, label="main", **node.decoder_kwargs(walk, None, len(ids)))
     return model.logits(hidden)
 
 

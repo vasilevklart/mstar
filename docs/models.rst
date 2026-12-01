@@ -77,8 +77,8 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
        NoPE global attention layers 3:1, plus a windowed ViT perception encoder.
    * - ``gemma4_31b`` *(Beta)*
      - ``google/gemma-4-31B-it``
-     - Google's Gemma 4 31B dense LLM (text in, text out; vision not served yet):
-       sliding-window (head dim 256) and global (head dim 512) layers 5:1.
+     - Google's Gemma 4 31B dense VLM (text + image in, text out): sliding-window
+       (head dim 256) and global (head dim 512) layers 5:1, plus a 27-layer ViT.
    * - ``gemma4_26b_a4b`` *(Beta)*
      - ``google/gemma-4-26B-A4B-it``
      - Gemma 4 26B-A4B: the 31B's attention layout with 128 routed experts (top 8)
@@ -644,12 +644,24 @@ Gemma 4 (``gemma4_31b``, ``gemma4_26b_a4b``)
 ---------------------------------------------
 
 Google's Gemma 4 31B (dense) and 26B-A4B (128 experts, 8 active, beside a dense
-MLP): text chat on ``POST /generate`` and ``/v1/chat/completions``. Images,
-audio and the 12B / E4B / E2B checkpoints are not served yet. bf16 needs one
-141 GB GPU::
+MLP): text and image chat on ``POST /generate`` and ``/v1/chat/completions``
+(``image_url`` parts). Audio, video and the 12B / E4B / E2B checkpoints are not
+served yet. bf16 needs one 141 GB GPU::
 
     mstar serve gemma4_31b --gpus 0
     mstar serve gemma4_26b_a4b --gpus 0
+
+Images follow transformers' ``Gemma4Processor``: each is resized, keeping its
+aspect ratio, to at most 280 soft tokens of 3 x 3 patches of 16 pixels, and
+written as ``<|image>``, its soft tokens, ``<image|>`` where the chat template
+puts ``<|image|>``. The 27-layer vision tower (2D RoPE, scale 1) attends within
+each image and pools each 3 x 3 cell into one soft token. On the sliding layers
+an image's soft tokens also see the image's later tokens, still within the
+window (the checkpoints' ``use_bidirectional_attention: "vision"``); the global
+layers stay causal. The engine runs that as a second FlashInfer pass over each
+image's queries, not causal, its keys ending at the image's end
+(``BlockWindow``), so an image prompt prefills in one step, without chunking
+or a captured graph; text-only prompts run as before.
 
 Five in six layers attend a 1024-token sliding window (head dim 256); the rest
 are global (head dim 512, fewer KV heads, and V is the key projection before its

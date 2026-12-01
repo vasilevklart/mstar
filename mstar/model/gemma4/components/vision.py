@@ -133,6 +133,11 @@ class Gemma4VisionTower(nn.Module):
         super().__init__()
         if config.use_clipped_linears:
             raise NotImplementedError("Gemma 4's clipped vision linears aren't ported")
+        if not config.standardize or config.hidden_activation != "gelu_pytorch_tanh":
+            raise NotImplementedError(
+                f"this Gemma 4 vision tower standardizes and runs gelu-tanh; got standardize={config.standardize}, "
+                f"hidden_activation={config.hidden_activation!r}"
+            )
         self.config = config
         hidden = config.hidden_size
         self.input_proj = nn.Linear(3 * config.patch_size ** 2, hidden, bias=False)
@@ -145,7 +150,7 @@ class Gemma4VisionTower(nn.Module):
         self.embedding_projection = nn.Linear(hidden, text_hidden_size, bias=False)
         self._root = hidden ** 0.5
         self._eps = config.rms_norm_eps
-        self._pool = config.pooling_kernel_size ** 2
+        self._cell = config.pooling_kernel_size ** 2
 
     def embed(
         self, pixel_values: torch.Tensor, positions: torch.Tensor, **_: torch.Tensor,
@@ -165,7 +170,7 @@ class Gemma4VisionTower(nn.Module):
     def project(self, hidden: torch.Tensor, **_: torch.Tensor) -> torch.Tensor:
         """Each run of ``k * k`` patches (`cell_order`) averaged into a soft token in fp32, then
         scaled, standardized and projected."""
-        pooled = hidden.float().view(-1, self._pool, hidden.shape[-1]).mean(1) * self._root
+        pooled = hidden.float().view(-1, self._cell, hidden.shape[-1]).mean(1) * self._root
         pooled = ((pooled - self.std_bias.float()) * self.std_scale.float()).to(hidden.dtype)
         return self.embedding_projection(rms_norm_no_weight(pooled, self._eps))
 

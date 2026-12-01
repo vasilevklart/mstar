@@ -4,7 +4,9 @@ The text tower's config is shared with LTX-2.5's encoder (`components.gemma4`).
 The sliding layers (head_dim 256) and the global ones (``global_head_dim`` 512,
 fewer KV heads) can't share a pool, so each kind keeps its own array: the
 sliding one under the scaffold's ``KV_CACHE`` key, holding the step's positions,
-and the global one under ``GLOBAL_KV``.
+and the global one under ``GLOBAL_KV``. The sliding array has two reads, one per
+kind of walk: the window on text prompts and decode, and on an image prompt the
+window in which each image's tokens also see one another (``BlockWindow``).
 """
 
 from __future__ import annotations
@@ -15,12 +17,25 @@ from pathlib import Path
 
 from mstar.model.components.gemma4 import Gemma4TextConfig
 from mstar.model.keys import KV_CACHE, SAMPLER, VISION_ATTN  # noqa: F401 (re-exported)
+from mstar.model.multimodal import MediaEncoder
 
 GLOBAL_KV = "kv_global"
 SLIDING_ATTN = "attn_sliding"
+# the sliding layers' read on an image prompt, on the same resource as `SLIDING_ATTN`
+SLIDING_IMAGE_ATTN = "attn_sliding_image"
 GLOBAL_ATTN = "attn_global"
-# the vision tower's within-image attention (`Gemma4VisionTower`), not served yet
+# the vision tower's within-image attention (`Gemma4VisionTower`)
 VISION_TOKENS = "vision_tokens"
+# The vision node's inputs: each image's real patches in [0, 1] and their (x, y) patch positions,
+# cell-ordered (`vision_node.prepare_image`)
+PIXELS = "pixel_values"
+PIXEL_POSITIONS = "image_positions"
+
+
+def image_encoder() -> MediaEncoder:
+    """The ``vision_encoder`` node, which takes each patch's position beside its pixels (the tower's
+    position embedding and 2D RoPE read them)."""
+    return MediaEncoder("vision", "vision_encoder", (PIXELS, PIXEL_POSITIONS), "vision_embeds")
 
 # What the stack reads that `Gemma4TextConfig` would otherwise fill with LTX-2.5's 12B values,
 # where transformers fills its own (a 512 window, per-layer embeddings on, ...): a config.json
@@ -88,7 +103,8 @@ class Gemma4Config:
         ]
         if text.hidden_activation != "gelu_pytorch_tanh":
             refused.append(f"hidden_activation={text.hidden_activation!r}")
-        # "all" makes every layer bidirectional; "vision" changes images' masks only, and no image is served
+        # "all" makes every layer bidirectional; "vision" lets an image's tokens see one another on the
+        # sliding layers (`Gemma4Model.declare_state`)
         if text.use_bidirectional_attention not in (None, "vision"):
             refused.append(f"use_bidirectional_attention={text.use_bidirectional_attention!r}")
         # the loader reads the text tower alone, so an untied head would stay unloaded
@@ -130,6 +146,11 @@ class Gemma4VisionConfig:
     use_clipped_linears: bool = False
     hidden_activation: str = "gelu_pytorch_tanh"
     default_output_length: int = 280
+
+    @property
+    def spatial_merge_size(self) -> int:
+        """Patches per soft token along each axis, by the name the packed encoder cuts its output by."""
+        return self.pooling_kernel_size
 
     @classmethod
     def from_dict(cls, cfg: dict) -> Gemma4VisionConfig:

@@ -18,6 +18,17 @@ resources:
     prefix_cache: false
 
 node_groups:
-  # ~62 GB of bf16 weights: one 141 GB GPU (H200)
-  - node_names: [LLM]
+  # Text and images. ~62 GB of bf16 weights, the vision tower ~1 GB of them: one 141 GB GPU
+  # (H200). Colocated: the tower runs once per image prompt, then idles.
+  - node_names: [LLM, vision_encoder]
     ranks: [0]
+
+# An image prompt's walk runs eagerly (its blocks plan a second attention pass), so these
+# compile its kernels and frames, and the tower's captured block loop, before the server binds.
+warmup_requests:
+  - text: What is in this image?
+    files: [hf://nvidia/Cosmos3-Edge/assets/example_action_fd_umi_first_frame.png]
+    model_kwargs: {max_output_tokens: 4}
+  - text: What is in this image?
+    files: [hf://nvidia/Cosmos3-Edge/assets/edge_action_id_av_0_output.png]
+    model_kwargs: {max_output_tokens: 4}

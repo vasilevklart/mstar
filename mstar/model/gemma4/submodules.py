@@ -3,19 +3,32 @@
 What is Gemma 4's own: the step writes two arrays, the sliding layers' (the
 scaffold's ``KV_CACHE``, which keeps the positions) and the global layers'
 (``GLOBAL_KV``), and the global layers' RoPE is built in the forward from the
-step's positions (`ProportionalRope`).
+step's positions (`ProportionalRope`). An image prompt's step names each
+image's tokens as a block of its row on the sliding array, which its media
+walk's `BlockWindow` read lets see one another.
 """
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from typing import Any
 
 import torch
 
+from mstar.engine.accelerator_graph_config import AcceleratorGraphConfig
 from mstar.engine.state import ArrayStep, SampleStep, Segment, SubmoduleStep, positions
-from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.components.sampled_token_decoder import MEDIA_MASK, DeclaredTokenDecoder
 from mstar.model.gemma4.config import GLOBAL_KV
-from mstar.model.submodule_base import ModelInputsFromEngine
+from mstar.model.submodule_base import ARNodeInputs, ModelInputsFromEngine
+
+
+def image_blocks(mask: torch.Tensor) -> tuple[tuple[int, int], ...]:
+    """Each run of the tokens ``mask`` marks, as ``(start, end)``: one image's soft tokens, as transformers groups
+    them (`get_block_sequence_ids_for_mask`). Its sentinels keep two images apart."""
+    edges = torch.diff(mask.to(torch.int8), prepend=mask.new_zeros(1, dtype=torch.int8),
+                       append=mask.new_zeros(1, dtype=torch.int8))
+    bounds = edges.nonzero().flatten().tolist()
+    return tuple(zip(bounds[0::2], bounds[1::2], strict=True))
 
 
 class LLMSubmodule(DeclaredTokenDecoder):
@@ -30,6 +43,36 @@ class LLMSubmodule(DeclaredTokenDecoder):
     MIXED_TOKEN_BUCKETS = [
         32, 64, 128, 256, 512, 1024, 2048, MAX_BATCH_TOKENS + DeclaredTokenDecoder.MIXED_CAPTURE_BATCH_SIZES[-1],
     ]
+
+    def get_accelerator_graph_configs(
+        self, device: torch.device, tp_world_size: int = 1,
+    ) -> list[AcceleratorGraphConfig]:
+        # An image prompt's step plans a second attention pass for its blocks, from the step's own blocks, which
+        # FlashInfer plans eagerly (`FlashInferManager._plan_blocks`): its walks don't capture.
+        return [
+            config for config in super().get_accelerator_graph_configs(device, tp_world_size)
+            if config.capture_graph_walk not in self._media_walks
+        ]
+
+    def declare_step(
+        self,
+        graph_walk: str,
+        request_ids: list[str],
+        inputs: list[ARNodeInputs],
+        per_request_info: Mapping[int, Any] | None = None,
+        **kwargs,
+    ) -> SubmoduleStep:
+        step = super().declare_step(graph_walk, request_ids, inputs, per_request_info, **kwargs)
+        if graph_walk not in self._media_walks:
+            return step
+        # a media row is a whole prompt (the media walks don't chunk), so each image lies in its step
+        blocks = {
+            (rid, "main"): row_blocks for rid, inp in zip(request_ids, inputs, strict=True)
+            if (mask := inp.tensor_inputs.get(MEDIA_MASK)) is not None and (row_blocks := image_blocks(mask))
+        }
+        if blocks:
+            step.state = {**step.state, self.KV_CACHE: dataclasses.replace(step.state[self.KV_CACHE], blocks=blocks)}
+        return step
 
     def node_step(
         self, segments: list[Segment], prefill_tokens: Mapping[int, torch.Tensor], advance: tuple[int, ...] | None,

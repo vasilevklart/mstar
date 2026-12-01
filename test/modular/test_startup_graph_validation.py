@@ -791,21 +791,22 @@ def _qwen3_5(name, model_kwargs, tmp_path, monkeypatch):
 
 
 def _gemma4(name, model_kwargs, tmp_path, monkeypatch):
-    """Gemma 4's head dims and layer pattern with six layers: the resource rules read the layer
-    kinds, head counts and dims, not the other sizes."""
+    """Gemma 4's head dims and layer pattern with six layers, and a two-layer vision tower: the
+    resource rules read the layer kinds, head counts and dims, not the other sizes."""
     from mstar.model.components.gemma4 import Gemma4TextConfig, gemma4_layer_types
-    from mstar.model.gemma4.config import Gemma4Config
+    from mstar.model.gemma4.config import Gemma4Config, Gemma4VisionConfig, image_encoder
     from mstar.model.gemma4.gemma4_model import Gemma4Model
+    from mstar.model.multimodal_decoder import MediaIntake
     text = Gemma4TextConfig(
         hidden_size=256, num_hidden_layers=6, num_attention_heads=8, num_key_value_heads=4,
         num_global_key_value_heads=2, intermediate_size=512, vocab_size=1024,
-        layer_types=gemma4_layer_types(6), final_logit_softcapping=30.0,
+        layer_types=gemma4_layer_types(6), final_logit_softcapping=30.0, use_bidirectional_attention="vision",
     )
     config = Gemma4Config(
-        text=text, vision=None, stop_token_ids=(1, 106), image_token_id=None, boi_token_id=None,
-        eoi_token_id=None, vision_soft_tokens_per_image=None,
+        text=text, vision=Gemma4VisionConfig(num_hidden_layers=2), stop_token_ids=(1, 106), image_token_id=3,
+        boi_token_id=4, eoi_token_id=5, vision_soft_tokens_per_image=280,
     )
-    return _bare(Gemma4Model, config=config)
+    return _bare(Gemma4Model, config=config, media=(MediaIntake("image", image_encoder(), 3, None, sentinels=(4, 5)),))
 
 
 def _muse_configs(text_cls, max_positions):

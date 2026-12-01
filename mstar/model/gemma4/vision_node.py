@@ -14,10 +14,10 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
-from mstar.engine.state import ArrayStep, SubmoduleStep
+from mstar.engine.state import ArrayStep, SubmoduleStep, kernel_setting
 from mstar.model.components.block_loop_encoder import PackedBlockLoopEncoder
 from mstar.model.gemma4.components.vision import cell_order
-from mstar.model.gemma4.config import VISION_TOKENS
+from mstar.model.gemma4.config import PIXEL_POSITIONS, PIXELS, VISION_ATTN, VISION_TOKENS
 from mstar.model.multimodal_decoder import PreparedMedia
 from mstar.model.submodule_base import NodeInputs
 
@@ -34,7 +34,7 @@ def prepare_image(image: torch.Tensor, processor, pooling: int) -> PreparedMedia
         raise ValueError(f"the processor gave {pixels.shape[0]} patches for a {w} x {h} grid")
     order = cell_order(w, h, pooling)
     return PreparedMedia(
-        {"pixel_values": pixels[order].float(), "positions": positions[order].long()},
+        {PIXELS: pixels[order].float(), PIXEL_POSITIONS: positions[order].long()},
         [w * h // pooling ** 2], [(1, h, w)],
     )
 
@@ -42,10 +42,14 @@ def prepare_image(image: torch.Tensor, processor, pooling: int) -> PreparedMedia
 class VisionEncoderSubmodule(PackedBlockLoopEncoder):
     """The tower: a step's images packed into one call, one attention segment each."""
 
-    # up to 1120 soft tokens an image, 9 patches each
+    # An image is resized to fill 280 soft tokens of 9 patches (2,520), fewer only where its aspect
+    # ratio leaves part of the 48 px grid empty; the top bucket holds four.
     BLOCK_LOOP_PATCH_BUCKETS = [576, 1152, 2520, 5040, 10080]
     # images pack by concatenation: each is whole cells of contiguous patches
     MAX_BATCH_SIZE = 4
+    # As Qwen3.5's tower: compiled whole, `forward_batched` would recompile for every batch size.
+    # The block loop replays as a captured region; patch embed and the projection run around it.
+    disable_torch_compile = True
 
     def bind_state(self, handles: Mapping[str, Any]) -> None:
         self.vision = handles[VISION_TOKENS]
@@ -56,6 +60,9 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         state = {VISION_TOKENS: ArrayStep()} if attention else {}
         return SubmoduleStep(segments=super()._declare(rows).segments, state=state)
 
+    def max_segments_per_step(self) -> int:
+        return kernel_setting(self.vision, VISION_ATTN, "max_segments_per_step")
+
     def prepare_inputs(
         self, graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, **kwargs: Any,
     ) -> NodeInputs:
@@ -63,8 +70,8 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         return NodeInputs(
             input_seq_len=sum(sizes),
             tensor_inputs={
-                "pixel_values": torch.cat(inputs["pixel_values"], dim=0),
-                "positions": torch.cat(inputs["positions"], dim=0),
+                "pixel_values": torch.cat(inputs[PIXELS], dim=0),
+                "positions": torch.cat(inputs[PIXEL_POSITIONS], dim=0),
             },
             resource_step_info={"main": sizes},
         )
