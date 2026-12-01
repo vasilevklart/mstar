@@ -114,13 +114,25 @@ def compile_kwargs(
 def compile_captured(
     forward: Callable[..., Any], config_mode: str | None, inductor_options: Mapping[str, Any] | None = None,
 ) -> Callable[..., Any]:
-    """``forward`` compiled for a capture config's buckets (`compile_kwargs`): traced by Dynamo once at its first
-    bucket and once more, symbolic, at its second, and compiled by Inductor per bucket (`PerShapeInductor`)."""
+    """``forward`` compiled for a capture config's buckets (`compile_kwargs`): each frame traced by Dynamo once, with
+    its sizes symbolic, and compiled by Inductor once per bucket with them constant (`PerShapeInductor`).
+
+    Symbolic from the first trace, and without duck shapes: a later, more general trace of a frame would take the
+    buckets the first compiled, and its compiles of them would come at their capture, where recompiling is refused.
+    Duck shapes give dims equal at the first trace one symbol, which a bucket where they differ then traces again."""
     kwargs = compile_kwargs(config_mode, inductor_options)
     if os.environ.get("MSTAR_TRACE_ONCE", "0") != "1":  # prototype A/B switch
         return torch.compile(forward, **kwargs)
+    from torch.fx.experimental import _config as fx_config
+
     backend = PerShapeInductor(kwargs.pop("mode", None), kwargs.pop("options", None))
-    return torch.compile(forward, fullgraph=kwargs["fullgraph"], dynamic=None, backend=backend)
+    compiled = torch.compile(forward, fullgraph=kwargs["fullgraph"], dynamic=True, backend=backend)
+
+    def call(*args, **kw):
+        with fx_config.patch(use_duck_shape=False):
+            return compiled(*args, **kw)
+
+    return call
 
 
 def blocked_capture_resources(step, resources: Mapping[str, Resource]) -> list[str]:
