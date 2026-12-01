@@ -27,6 +27,7 @@ from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import KVConfig, KVLayout
 from mstar.engine.resources.kv.plan import KVPlanOutputs
 from mstar.engine.resources.step import SlotLease, StepContext
+from mstar.utils.h2d import PinnedStager
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,7 @@ def _direct_mla_backend(wrapper, num_heads: int, buffers: tuple[torch.Tensor, ..
         or not getattr(backend, "_use_cuda_graph", False)
         or getattr(backend, "_use_profiler", True)
         or not hasattr(getattr(backend, "_cached_module", None), "plan_with_staged_workspace_bytes")
+        or not hasattr(getattr(backend._cached_module, "_module", None), "plan")
         or any(getattr(backend, name, None) is not buf for name, buf in zip(_GRAPH_BUFFERS, buffers, strict=True))
         or 64 % num_heads
     ):
@@ -125,6 +127,7 @@ class FlashInferMLAWrapper:
         device: torch.device = torch.device("cuda"),
         use_cuda_graph: bool = False,
         backend: str = "auto",
+        work_stager: PinnedStager | None = None,
     ):
         self.device = device
         self.use_cuda_graph = use_cuda_graph
@@ -142,6 +145,7 @@ class FlashInferMLAWrapper:
         self._direct_backend = None
         self._planner_key: tuple | None = None
         self._num_sms = 0
+        self._work_stager = work_stager  # stages the planner's work lists; one per manager
         on_gpu = torch.device(device).type == "cuda"
         self.fallback = not on_gpu or not flashinfer_mla_supports(kv_lora_rank, qk_rope_head_dim)
         if self.fallback:
@@ -230,11 +234,14 @@ class FlashInferMLAWrapper:
             self._planner_key = None if self._direct_backend is None else key
             if self._direct_backend is not None and not self._num_sms:
                 self._num_sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+            if self._direct_backend is not None and self._work_stager is None:
+                self._work_stager = PinnedStager(torch.uint8)
 
     def _plan_direct(self, qo_indptr, kv_indptr, kv_indices, kv_lens, causal: bool) -> bool:
         """What FlashInfer's ``plan`` does per step on the path ``_direct_mla_backend`` checked:
-        its planner over the host arrays, which stages the work lists itself, and the four
-        metadata copies into the captured buffers. False, with nothing changed, for a step it
+        its native planner over the host arrays, the copy of the work lists it wrote into the
+        int workspace, and the four metadata copies into the captured buffers. False, with
+        nothing changed, for a step it
         does not cover: another row count, non-int32 or device inputs, more pages than the
         buffer holds or than ``kv_indptr`` names, a work list that may not fit the planner's
         arrays or its int32 arithmetic. ``plan`` then goes through FlashInfer's."""
@@ -261,12 +268,20 @@ class FlashInferMLAWrapper:
             or tiles * int(kv_lens.numpy().max()) >= 2**30
         ):
             return False
+        int_workspace, scratch = backend._int_workspace_buffer, backend._pin_memory_int_workspace_buffer
         plan_info, staged = self._workspace.plan(
-            backend._cached_module.plan_with_staged_workspace_bytes,
-            backend._float_workspace_buffer, backend._int_workspace_buffer,
-            backend._pin_memory_int_workspace_buffer, qo_indptr, kv_indptr, kv_lens,
+            backend._cached_module._module.plan,
+            backend._float_workspace_buffer, int_workspace, scratch, qo_indptr, kv_indptr, kv_lens,
             self.num_qo_heads, self.kv_lora_rank, causal,
         )
+        staged = int(staged)
+        if not 0 <= staged <= min(scratch.numel(), int_workspace.numel()):
+            raise ValueError(f"FlashInfer's MLA planner staged {staged} bytes of a {scratch.numel()}-byte scratch")
+        # The planner writes ~600 KB of work lists into its page-locked scratch, which the next
+        # plan rewrites while this copy may be queued, so they go through a pinned ring as
+        # FlashInfer stages them through fresh pinned memory. One memcpy: FlashInfer's torch
+        # copy_ splits them over the intra-op pool, which stalls for milliseconds on a busy host.
+        self._work_stager.copy_(int_workspace[:staged], scratch.numpy()[:staged])
         self._qo_indptr_buf.copy_(qo_indptr, non_blocking=True)
         self._kv_indptr_buf.copy_(kv_indptr, non_blocking=True)
         self._kv_indices_buf[: kv_indices.numel()].copy_(kv_indices, non_blocking=True)
@@ -364,6 +379,8 @@ class FlashInferMLAManager(AttentionManager):
             backend=backend,
         )
         self._workspaces = WorkspacePool(device, owner=kv_cache)
+        # the captured wrappers' direct plans stage their work lists through one ring
+        self._work_stager: PinnedStager | None = None
 
     @property
     def uses_kernel(self) -> bool:
@@ -384,9 +401,11 @@ class FlashInferMLAManager(AttentionManager):
         if wrapper is None:
             kwargs = {**self._wrapper_kwargs, "max_num_pages": captured_page_capacity(
                 num_rows, lease.bucket.num_tokens, self._kv_config)}
+            if self._work_stager is None:
+                self._work_stager = PinnedStager(torch.uint8)
             wrapper = FlashInferMLAWrapper(
                 workspace_buffer=self._workspaces.get(label, lease.slot),
-                batch_size=num_rows, use_cuda_graph=True, **kwargs,
+                batch_size=num_rows, use_cuda_graph=True, work_stager=self._work_stager, **kwargs,
             )
             self._cg_plan_states[key] = wrapper
         return wrapper

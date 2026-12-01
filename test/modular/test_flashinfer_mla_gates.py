@@ -94,10 +94,13 @@ def test_host_kv_lengths_match_the_device_formula():
     assert host.tolist() == torch_formula.tolist() == [0, 1, 39, 0, 32, 73]
 
 
-def _planned(backend="fa3", graph=True, staged=True, buffers=None, profiler=False):
+def _planned(backend="fa3", graph=True, staged=True, native=True, buffers=None, profiler=False):
+    # FlashInfer's staging proxy over the native planner module
     module = types.SimpleNamespace(plan=lambda *a: None)
     if staged:
         module.plan_with_staged_workspace_bytes = lambda *a: (None, 0)
+    if native:
+        module._module = types.SimpleNamespace(plan=lambda *a: (None, 0))
     bufs = buffers or tuple(torch.zeros(2, dtype=torch.int32) for _ in fm._GRAPH_BUFFERS)
     planned = types.SimpleNamespace(
         _backend=backend, _use_cuda_graph=graph, _use_profiler=profiler, _cached_module=module,
@@ -108,8 +111,9 @@ def _planned(backend="fa3", graph=True, staged=True, buffers=None, profiler=Fals
 
 def test_direct_plan_only_on_a_checked_fa_graph_backend(monkeypatch):
     """A captured wrapper re-plans directly only where its last plan landed on what the direct
-    call reproduces: a checked FlashInfer, fa2/fa3 under a graph, the staged planner, the
-    buffers the wrapper was built on, and heads that divide FlashInfer's query tile."""
+    call reproduces: a checked FlashInfer, fa2/fa3 under a graph, the staged planner over a
+    native one, the buffers the wrapper was built on, and heads that divide FlashInfer's query
+    tile."""
     monkeypatch.setattr(fm, "_direct_plan_supported", lambda: True)
     wrapper, bufs = _planned()
     assert fm._direct_mla_backend(wrapper, 8, bufs) is wrapper._planned_backend
@@ -117,7 +121,8 @@ def test_direct_plan_only_on_a_checked_fa_graph_backend(monkeypatch):
     assert fm._direct_mla_backend(wrapper, 8, other) is None  # not the buffers it was built on
     w, b = _planned("fa2")
     assert fm._direct_mla_backend(w, 16, b) is w._planned_backend
-    for case in (dict(backend="trtllm-gen"), dict(graph=False), dict(staged=False), dict(profiler=True)):
+    for case in (dict(backend="trtllm-gen"), dict(graph=False), dict(staged=False), dict(native=False),
+                 dict(profiler=True)):
         w, b = _planned(**case)
         assert fm._direct_mla_backend(w, 8, b) is None, case
     assert fm._direct_mla_backend(wrapper, 12, bufs) is None  # 12 heads don't divide 64
