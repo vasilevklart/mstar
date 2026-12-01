@@ -67,7 +67,7 @@ class _StubMeasuredRunner:
 
     size_captures = AcceleratorGraphRunner.size_captures
     size_lent_captures = AcceleratorGraphRunner.size_lent_captures
-    _agree_traced = AcceleratorGraphRunner._agree_traced
+    _agree_compiled = AcceleratorGraphRunner._agree_compiled
     NUM_WARMUP = AcceleratorGraphRunner.NUM_WARMUP
     _capture_stream = None
 
@@ -86,7 +86,7 @@ class _StubMeasuredRunner:
         self.warmed: list[tuple[BucketKey, int]] = []
         self.forwards: list[int] = []
         # whether sizing read each warm-up's peak
-        self.measured: list[bool] = []
+        self.peaks_read: list[bool] = []
 
     def prepare_for_capture(self):
         return [CGSlotSpec(bucket=b, slot=s, config=SimpleNamespace()) for b in self._steps for s in (0, 1)]
@@ -95,7 +95,7 @@ class _StubMeasuredRunner:
     def _warmed(self, spec, forwards, measured=False):
         self.warmed.append((spec.bucket, spec.slot))
         self.forwards.append(forwards)
-        self.measured.append(measured)
+        self.peaks_read.append(measured)
         step = self._steps[spec.bucket]
         yield WarmedSpec(
             run=lambda: step, static_inputs={}, static_input_keys=(), dummy_rids=[], dummy_metadata={},
@@ -319,8 +319,8 @@ def test_a_bucket_is_measured_on_its_last_slot(measured, num_slots):
     warmed = runner._warmed
 
     @contextmanager
-    def first_slot_compiles(spec, forwards, measured=False):
-        with warmed(spec, forwards, measured) as spec_warmed:
+    def first_slot_compiles(spec, forwards, read_peak=False):
+        with warmed(spec, forwards, read_peak) as spec_warmed:
             # what the first slot's compile and autotuning allocated
             yield spec_warmed._replace(peak=spec_warmed.peak + 4 * _GIB) if spec.slot == 0 else spec_warmed
 
@@ -329,7 +329,7 @@ def test_a_bucket_is_measured_on_its_last_slot(measured, num_slots):
     costs = _sized(runner.size_captures())
 
     assert runner.forwards == [1] * num_slots, "each slot of a bucket runs its forward once"
-    assert runner.measured == [False] * (num_slots - 1) + [True]
+    assert runner.peaks_read == [False] * (num_slots - 1) + [True]
     assert costs == steps, "the peak is the last slot's, without what the first slot's compile took"
 
 
@@ -341,44 +341,99 @@ def test_a_bucket_of_one_slot_runs_every_warm_up_forward_on_it(measured):
 
     runner.size_captures()
 
-    assert runner.forwards == [AcceleratorGraphRunner.NUM_WARMUP] and runner.measured == [True]
+    assert runner.forwards == [AcceleratorGraphRunner.NUM_WARMUP] and runner.peaks_read == [True]
 
 
-@pytest.mark.parametrize(
-    ("measured", "traces", "forwards", "calls"),
-    [(True, {1}, 1, 2), (True, set(), 1, 1), (False, {1}, 1, 1), (True, {1, 2}, 1, 2), (True, {2}, 2, 3),
-     (True, {1}, 2, 2)],
-    ids=["traced", "clean", "not_measured", "once_only", "one_slot_second", "one_slot_first"],
-)
-def test_a_measured_forward_that_traced_runs_once_more(monkeypatch, measured, traces, forwards, calls):
-    """Whisper turbo's 64-row decode traces one frame again on its second
-    call, a guard only that call fails: on the last slot's forward, where
-    sizing reads the peak, so the peak held the compile (82.7 MiB against
-    32.2 clean). A measured forward that traced runs once more, once."""
-    from torch._dynamo.utils import counters
+class _CountedPeer:
+    """One of two ranks, whose peer's flags are ``peer``, counting the agreements."""
 
-    for name in ("memory_allocated", "reset_peak_memory_stats", "max_memory_allocated"):
-        monkeypatch.setattr(torch.accelerator, name, lambda device=None: 0)
-    ran = []
+    world_size = 2
 
-    def forward(**kwargs):
-        ran.append(1)
-        if len(ran) in traces:
-            counters["frames"]["total"] += 1
-        return {}
+    def __init__(self, peer: list[bool]):
+        self._peer = peer
+        self.agreements = 0
 
-    runner = _StubMeasuredRunner(torch.device("cpu"), {_DECODE: _cost(1)})
-    runner._forward_for = lambda spec: forward
-    runner._dummy_rows = SimpleNamespace(ensure=lambda key, bs: [], reset=lambda rids, free=False: None)
-    runner._dummy_engine_inputs = lambda rids, walk: SimpleNamespace(per_request_info={})
-    runner._submodule = SimpleNamespace(declare_step=lambda **kwargs: None, preprocess=lambda **kwargs: {})
-    runner._graph_backend = SimpleNamespace(set_device=lambda: None, synchronize=lambda: None)
-    config = SimpleNamespace(get_node_inputs=lambda bs, tokens: None, get_config_type=lambda: None)
-
-    with AcceleratorGraphRunner._warmed(runner, CGSlotSpec(bucket=_DECODE, slot=1, config=config), forwards, measured):
+    def barrier(self):
         pass
 
-    assert len(ran) == calls
+    def agree(self, values, op):
+        self.agreements += 1
+        pick = min if op == ReduceOp.MIN else max
+        return [int(pick(a, b)) for a, b in zip(values, self._peer, strict=True)]
+
+
+def _warmed_over(kind: str, forward, peer: _CountedPeer):
+    """The real `_warmed` of a whole-forward (``kind`` "whole") or a piecewise runner over stubs, running ``forward``,
+    on a rank of ``peer``'s group; called with the slot's (forwards, whether sizing reads the peak)."""
+    trivial = CommGroup.trivial()
+    group = JointGroups(tp_group=trivial, sp_group=trivial, instance=peer)
+    rows = SimpleNamespace(ensure=lambda key, bs: [], reset=lambda rids, free=False: None)
+    backend = SimpleNamespace(set_device=lambda: None, synchronize=lambda: None)
+    if kind == "whole":
+        runner = _StubMeasuredRunner(torch.device("cpu"), {_DECODE: _cost(1)})
+        runner._comm_group, runner._dummy_rows, runner._graph_backend = group, rows, backend
+        runner._forward_for = lambda spec: forward
+        runner._dummy_engine_inputs = lambda rids, walk: SimpleNamespace(per_request_info={})
+        runner._submodule = SimpleNamespace(declare_step=lambda **kwargs: None, preprocess=lambda **kwargs: {})
+        config = SimpleNamespace(get_node_inputs=lambda bs, tokens: None, get_config_type=lambda: None)
+        spec = CGSlotSpec(bucket=_DECODE, slot=1, config=config)
+        return partial(AcceleratorGraphRunner._warmed, runner, spec)
+    runner = SimpleNamespace(
+        _comm_group=group, _dummy_rows=rows, _graph_backend=backend, _label="encoder", _lean=frozenset(),
+        _device=torch.device("cpu"), _autocast_dtype=None, _node_name="encoder",
+        _config=SimpleNamespace(make_static_inputs=lambda shape: {}, capture_fn=forward, compile=False),
+        _dummy_key=lambda shape, slot: slot, _declare=lambda *args, **kwargs: None,
+        _call_inputs=lambda static_inputs, rids, step: None, _plan=lambda step, shape: None,
+        _normalize_output=lambda out: out,
+    )
+    runner._bucket = partial(PiecewiseAcceleratorGraphRunner._bucket, runner)
+    runner._agree_compiled = partial(PiecewiseAcceleratorGraphRunner._agree_compiled, runner)
+    shape = SimpleNamespace(bs=1, total_tokens=8, seq_lens=[8])
+    return partial(PiecewiseAcceleratorGraphRunner._warmed, runner, shape, 1)
+
+
+@pytest.mark.parametrize("kind", ["whole", "piecewise"])
+@pytest.mark.parametrize(
+    ("read_peak", "compiles", "forwards", "peer", "calls", "peak"), [
+        (True, {1}, 1, False, 2, 1), (True, set(), 1, False, 1, 1), (False, {1}, 1, False, 1, 5),
+        (True, {1, 2}, 1, False, 2, 5), (True, {2}, 2, False, 3, 1), (True, {1}, 2, False, 2, 1),
+        (True, set(), 1, True, 2, 1),
+    ],
+    ids=["compiled", "clean", "peak_not_read", "once_only", "one_slot_second", "one_slot_first", "peer_compiled"],
+)
+def test_a_measured_forward_that_compiled_runs_once_more(
+    monkeypatch, kind, read_peak, compiles, forwards, peer, calls, peak,
+):
+    """Whisper turbo's 64-row decode traces one frame again on its second
+    call, a guard only that call fails: on the last slot's forward, where
+    sizing reads the peak, which then held the compile (82.7 MiB against
+    32.2 clean). A measured forward that compiled a graph, here or on any
+    other rank of the group, runs once more, once."""
+    from torch._dynamo.utils import counters
+
+    monkeypatch.setitem(counters["stats"], "unique_graphs", counters["stats"]["unique_graphs"])
+    peaks = []
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda device=None: 0)
+    monkeypatch.setattr(torch.accelerator, "reset_peak_memory_stats", lambda device=None: None)
+    monkeypatch.setattr(torch.accelerator, "max_memory_allocated", lambda device=None: peaks[-1])
+
+    def forward(*args, **kwargs):
+        compiled = len(peaks) + 1 in compiles
+        if compiled:
+            counters["stats"]["unique_graphs"] += 1
+        # what the compile allocated counts in the peak
+        peaks.append((5 if compiled else 1) * _GIB)
+        return {}
+
+    group = _CountedPeer([peer])
+
+    with _warmed_over(kind, forward, group)(forwards, read_peak) as warmed:
+        pass
+
+    assert len(peaks) == calls
+    assert warmed.peak == peak * _GIB
+    assert group.agreements == (1 if read_peak else 0), "one agreement where the peak is read, on every rank"
+
 
 def test_a_buckets_slots_are_sized_together_in_slot_order():
     """Sizing reads a bucket's peak off its last slot, after its first slot's

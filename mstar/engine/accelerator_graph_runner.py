@@ -512,28 +512,36 @@ def _sizing_forwards(num_warmup: int, num_slots: int) -> int:
     A bucket's first forward may compile, autotune, or search cuDNN's algorithms, which its peak must leave out. Its
     slots differ only in their padding rows and their resources' plans, which are built before a forward's peak is
     read, and what a first forward compiles or tunes is kept by shape, not by slot. So with two or more slots, each
-    runs it once, and the last slot's forward, after the first slot's, is the clean one; ``num_warmup`` above one
-    counts only for a single slot, which runs them all. A bucket's slots are sized together, in slot order
-    (`_capture_order`).
+    runs it once, and the last slot's forward, after the first slot's, is the clean one unless it compiled a graph
+    (`_measured_forwards`); ``num_warmup`` above one counts only for a single slot, which runs them all. A bucket's
+    slots are sized together, in slot order (`_capture_order`).
     """
     return num_warmup if num_slots == 1 else min(num_warmup, 1)
 
 
-def _measured_forwards(forwards: int, agree: Callable[[bool], bool] | None) -> Iterator[int]:
-    """Count out a warm-up's ``forwards``, and one more, once, where sizing reads the last one's peak and it traced a
-    frame: a guard that only a second call fails traces then (Whisper turbo's 64-row decode), and the compile would
-    count in the peak. ``agree`` (None where sizing doesn't read the peak) is whether any rank of the group traced,
-    as the extra forward may hold collectives."""
+def _measured_forwards(forwards: int, agree: Callable[[bool], bool] | None, what: str = "") -> Iterator[int]:
+    """Count out a warm-up's ``forwards``, and one more, once, where sizing reads the last one's peak and a graph was
+    compiled while it ran (Dynamo's count of compiled graphs, which ``fullgraph`` compiles keep too): a frame whose
+    guard fails only on its second call traces there (Whisper turbo's 64-row decode), and the compile would count in
+    the peak. ``agree`` (None where sizing doesn't read the peak) is whether that happened on any rank of the group,
+    as the extra forward may hold collectives; ``what`` names the warm-up in the log."""
     from torch._dynamo.utils import counters
 
+    again = False
     i = 0
     while i < forwards:
-        traced = counters["frames"]["total"]
+        graphs = counters["stats"]["unique_graphs"]
         yield i
         i += 1
-        if i == forwards and agree is not None and agree(counters["frames"]["total"] != traced):
+        if i < forwards or agree is None:
+            continue
+        compiled = counters["stats"]["unique_graphs"] != graphs
+        if not again and agree(compiled):
+            logger.info("%s: its measured forward compiled a graph; running it once more", what)
             forwards += 1
-            agree = None
+            again = True
+        elif again and compiled:
+            logger.warning("%s: its measured forward compiled a graph again; its peak holds the compile", what)
 
 
 def _capture_order(spec: CGSlotSpec) -> tuple:
@@ -1079,9 +1087,9 @@ class AcceleratorGraphRunner:
                 ) from e
         return self._capture_costs
 
-    def _agree_traced(self, traced: bool) -> bool:
-        """Whether a measured forward traced a frame on any rank of the group (`_measured_forwards`)."""
-        return bool(self._comm_group.agree([int(traced)], ReduceOp.MAX)[0])
+    def _agree_compiled(self, compiled: bool) -> bool:
+        """Whether a measured forward compiled a graph on any rank of the group (`_measured_forwards`)."""
+        return bool(self._comm_group.agree([int(compiled)], ReduceOp.MAX)[0])
 
     def size_lent_captures(self, wanted: bool) -> dict[BucketKey, CaptureCost]:
         """Capture every bucket a lender sized, thrown away, if ``wanted`` here
@@ -1321,8 +1329,8 @@ class AcceleratorGraphRunner:
     @contextmanager
     def _warmed(self, spec: CGSlotSpec, forwards: int, measured: bool = False) -> Iterator[WarmedSpec]:
         """Prepare ``spec`` and run its forward eagerly ``forwards`` times, as
-        its first capture needs; once more where sizing reads its peak and the
-        last traced a frame (`_measured_forwards`)."""
+        its first capture needs; once more where sizing reads its peak and a
+        graph was compiled while the last ran (`_measured_forwards`)."""
         walk = spec.bucket.graph_walk
         config = spec.config
         dummy_rids = self._dummy_rows.ensure(
@@ -1420,7 +1428,8 @@ class AcceleratorGraphRunner:
             self._graph_backend.set_device()
             self._graph_backend.synchronize()
             peak = returned = 0
-            for _ in _measured_forwards(forwards, self._agree_traced if measured else None):
+            what = f"AcceleratorGraphRunner[{self._submodule_name}] {spec}"
+            for _ in _measured_forwards(forwards, self._agree_compiled if measured else None, what):
                 # the last forward's peak, not the first's: that one may compile and autotune
                 live = torch.accelerator.memory_allocated(self._device)
                 torch.accelerator.reset_peak_memory_stats(self._device)
@@ -2214,7 +2223,7 @@ class PiecewiseAcceleratorGraphRunner:
         self._dummy_rows.release_all()
         return self._capture_costs
 
-    _agree_traced = AcceleratorGraphRunner._agree_traced
+    _agree_compiled = AcceleratorGraphRunner._agree_compiled
 
     def size_lent_captures(self, wanted: bool) -> dict[BucketKey, CaptureCost]:
         """Capture every shape a lender sized, thrown away, if ``wanted`` here
@@ -2410,7 +2419,8 @@ class PiecewiseAcceleratorGraphRunner:
             self._plan(step, shape)
             self._graph_backend.synchronize()
             warm_outputs, peak = None, 0
-            for _ in _measured_forwards(forwards, self._agree_traced if measured else None):
+            what = f"PiecewiseAcceleratorGraphRunner[{self._label}] bs={shape.bs} total_tokens={shape.total_tokens}"
+            for _ in _measured_forwards(forwards, self._agree_compiled if measured else None, what):
                 # as in `AcceleratorGraphRunner._warmed`
                 live = torch.accelerator.memory_allocated(self._device)
                 torch.accelerator.reset_peak_memory_stats(self._device)
