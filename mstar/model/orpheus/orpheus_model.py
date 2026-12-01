@@ -97,6 +97,8 @@ def _resolve_local_hf_snapshot(
 ) -> str:
     from huggingface_hub import snapshot_download
 
+    if Path(repo_id).is_dir():  # a local checkpoint, even one whose path also names a Hub repo
+        return str(Path(repo_id))
     try:
         local_dir = snapshot_download(
             repo_id=repo_id,
@@ -108,6 +110,38 @@ def _resolve_local_hf_snapshot(
         logger.warning("Error downloading from huggingface: %s", str(e))
         return repo_id
     return str(Path(local_dir))
+
+
+# The tokenizer of the pretrained checkpoint, for a served checkpoint that has none of its own.
+PRETRAINED_TOKENIZER = "canopylabs/orpheus-3b-0.1-pretrained"
+
+
+def _checkpoint_tokenizer_dir(model_path_hf: str, cache_dir: str | None) -> Path | None:
+    """The served checkpoint's tokenizer files on disk: the directory itself when it is local, else
+    its snapshot, or None when the Hub won't give them (gated, missing, offline). Other errors, a
+    cache that can't be written for one, are raised rather than sent to another repo."""
+    if Path(model_path_hf).is_dir():
+        return Path(model_path_hf)
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError, OfflineModeIsEnabled
+
+    try:
+        return Path(snapshot_download(repo_id=model_path_hf, cache_dir=cache_dir, allow_patterns=TOKENIZER_FILES))
+    except (HfHubHTTPError, LocalEntryNotFoundError, OfflineModeIsEnabled) as e:
+        logger.info("No tokenizer from %s (%s); reading %s's", model_path_hf, e, PRETRAINED_TOKENIZER)
+        return None
+
+
+def _tokenizer_source(model_path_hf: str | None, cache_dir: str | None) -> str:
+    """Where the tokenizer is read from: the served checkpoint when it ships one, else the
+    pretrained checkpoint. canopylabs/orpheus-3b-0.1-ft ships the pretrained repo's three tokenizer
+    files byte for byte, and both repos are gated, so a fine-tune, a mirror or a local copy no
+    longer also needs access to the pretrained repo."""
+    if model_path_hf:
+        local = _checkpoint_tokenizer_dir(model_path_hf, cache_dir)
+        if local is not None and (local / "tokenizer.json").is_file():
+            return str(local)
+    return _resolve_local_hf_snapshot(PRETRAINED_TOKENIZER, cache_dir=cache_dir, allow_patterns=TOKENIZER_FILES)
 
 
 class OrpheusModel(Model):
@@ -138,13 +172,8 @@ class OrpheusModel(Model):
             **_checkpoint_sampling_defaults(model_path_hf, cache_dir),
         )
 
-        tokenizer_source = _resolve_local_hf_snapshot(
-            "canopylabs/orpheus-3b-0.1-pretrained",
-            cache_dir=cache_dir,
-            allow_patterns=TOKENIZER_FILES,
-        )
         self.tokenizer = AutoTokenizer.from_pretrained(
-            tokenizer_source,
+            _tokenizer_source(model_path_hf, cache_dir),
             cache_dir=cache_dir,
         )
 
