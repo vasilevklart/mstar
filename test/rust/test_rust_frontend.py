@@ -399,13 +399,23 @@ def test_refused_ingest_is_a_400_not_a_hang(stack):
         "Hello world"
 
 
-def test_health_goes_red_when_the_bridge_dies(stack):
+def test_health_goes_red_when_the_bridge_dies(stack, monkeypatch):
+    """With the Python frontend's body: the reason under ``detail``."""
+    from fastapi.testclient import TestClient
+
+    from mstar.api_server import entrypoint
+
     port, _stub, bridge, _proc = stack
     bridge.stop()
     time.sleep(0.1)  # let the loop exit
     with pytest.raises(urllib.error.HTTPError) as e:
         urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=10)
     assert e.value.code == 503
+    rust = json.loads(e.value.read())
+    monkeypatch.setattr(entrypoint, "api_server", types.SimpleNamespace(fatal_error="the conductor exited"))
+    python = TestClient(entrypoint.app).get("/health")
+    assert python.status_code == 503
+    assert (rust, python.json()) == ({"detail": "backend bridge unreachable"}, {"detail": "the conductor exited"})
 
 
 def _get(port, path, headers=None):

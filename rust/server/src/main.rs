@@ -620,15 +620,12 @@ const BRIDGE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// Deep health: liveness of the whole serving path, not just this process.
 /// With a bridge configured, a ping must round-trip to the Python backend —
 /// so a dead bridge loop or conductor turns the LB check red instead of
-/// letting requests queue into the timeout. Mock mode stays shallow.
+/// letting requests queue into the timeout. Mock mode stays shallow. Red is a
+/// 503 with the reason under `detail`, as the Python frontend's.
 async fn health(State(st): State<AppState>) -> Response {
     if let Some(bridge) = &st.bridge {
         if !bridge.ping(BRIDGE_PROBE_TIMEOUT).await {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"status": "unhealthy", "reason": "backend bridge unreachable"})),
-            )
-                .into_response();
+            return detail_error(503, "backend bridge unreachable");
         }
     }
     Json(json!({"status": "healthy"})).into_response()
