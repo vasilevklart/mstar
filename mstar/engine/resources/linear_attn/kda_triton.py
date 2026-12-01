@@ -28,6 +28,8 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from mstar.platforms import current_platform
+
 try:
     import triton
     import triton.language as tl
@@ -134,11 +136,27 @@ def kda_decode(proj, conv_pool, conv_w, f_b, g_b, dt_bias, a_log, norm_w, state_
     return out
 
 
-def scan_stages_for(hip: bool) -> int:
-    """The scan's default pipeline depth. Three stages of its chunk loads take 120 KiB of
-    shared memory at BV 32 and 128 KiB at 64; a gfx942 CU has 64 KiB of LDS, where two fit
-    BV 32 only and one fits both (16 / 32 KiB, compiled for gfx942)."""
-    return 1 if hip else 3
+SCAN_STAGES_SMEM = 128 * 1024  # three scan stages' shared memory at BV 64 (120 KiB at 32)
+
+
+def scan_stages_for(rocm: bool, shared_mem: int) -> int:
+    """The scan's pipeline depth on a GPU with ``shared_mem`` bytes of shared memory a block:
+    three on NVIDIA, as tuned; on AMD three where they fit (gfx950's 160 KiB of LDS), else one
+    (16 / 32 KiB at BV 32 / 64), as on gfx942's 64 KiB, where two fit BV 32 only."""
+    return 3 if not rocm or shared_mem >= SCAN_STAGES_SMEM else 1
+
+
+def _shared_mem(index: int) -> int:
+    """Bytes of shared memory (LDS on AMD) a block can take on GPU ``index``."""
+    return triton.runtime.driver.active.utils.get_device_properties(index)["max_shared_mem"]
+
+
+@functools.cache
+def _scan_stages(device) -> int:
+    if not current_platform.is_rocm():
+        return 3
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return scan_stages_for(True, _shared_mem(index))
 
 
 @dataclass
@@ -156,7 +174,7 @@ class PrefillConfig:
     # programs on the serial path, and 64 above it
     scan_bv: int = 0
     scan_warps: int = 4
-    scan_stages: int = scan_stages_for(torch.version.hip is not None)
+    scan_stages: int = 0  # 0 picks by the GPU's shared memory (`scan_stages_for`)
     # tl.dot precision: "bf16" rounds the operands; "tf32" / "tf32x3" / "ieee" keep fp32.
     # bf16 everywhere is as accurate as tf32 here, and tf32 in the scan is much slower.
     solve_prec: str = "bf16"
@@ -245,6 +263,8 @@ if _HAS_TRITON:
         else:
             return tl.dot(a.to(tl.float32), b.to(tl.float32), input_precision=PREC)
 
+    # Which Triton backend compiles these, decided at import with no device to ask: the build's
+    # (current_platform needs a visible GPU, and says CPU without one).
     if torch.version.hip is not None:
 
         @triton.jit
@@ -570,7 +590,7 @@ def kda_prefill(proj, conv_pool, conv_w, f_b, g_b, dt_bias, a_log, norm_w, state
         w_s, u_s, qg_s, kg_s, aqk_s, glast_s, state_pool, state_pool.stride(0),
         proj, proj.stride(0), conv_pool, conv_pool.stride(0), o,
         varlen.starts, varlen.lens, varlen.slots, varlen.chunk_offsets, T,
-        H=H, D=D, C=C, BV=bv, PREC=cfg.scan_prec, STAGES=cfg.scan_stages,
+        H=H, D=D, C=C, BV=bv, PREC=cfg.scan_prec, STAGES=cfg.scan_stages or _scan_stages(dev),
         num_warps=cfg.scan_warps,
     )
     _kda_out_norm_kernel[(triton.cdiv(T, 64), H)](

@@ -180,15 +180,26 @@ def test_the_fused_kernels_carry_no_nvidia_ptx_on_a_hip_build():
     assert "inline_asm" not in source[hip:other]
 
 
-def test_a_hip_build_pipelines_the_scan_one_stage_deep():
-    """Three stages of the scan's chunk loads take 120-128 KiB of shared memory, past a gfx942
-    CU's 64 KiB of LDS: one on a HIP build, three on CUDA, the default for this build."""
+def test_the_scan_pipelines_as_deep_as_the_gpus_shared_memory_holds(monkeypatch):
+    """Three stages of the scan's chunk loads take 120-128 KiB of shared memory: NVIDIA keeps
+    its three; on AMD, three where they fit (gfx950's 160 KiB of LDS), one on gfx942's 64 KiB.
+    The default config leaves it to the device, at launch (cached per device)."""
+    from types import SimpleNamespace
+
     from mstar.engine.resources.linear_attn import kda_triton
 
-    assert kda_triton.scan_stages_for(hip=True) == 1
-    assert kda_triton.scan_stages_for(hip=False) == 3
-    expected = kda_triton.scan_stages_for(torch.version.hip is not None)
-    assert kda_triton.CONFIG.scan_stages == kda_triton.PrefillConfig().scan_stages == expected
+    kib = 1024
+    assert kda_triton.scan_stages_for(rocm=False, shared_mem=48 * kib) == 3
+    assert kda_triton.scan_stages_for(rocm=True, shared_mem=64 * kib) == 1
+    assert kda_triton.scan_stages_for(rocm=True, shared_mem=160 * kib) == 3
+    assert kda_triton.CONFIG.scan_stages == kda_triton.PrefillConfig().scan_stages == 0
+
+    for rocm, lds, stages in ((False, 64 * kib, 3), (True, 64 * kib, 1), (True, 160 * kib, 3)):
+        kda_triton._scan_stages.cache_clear()
+        monkeypatch.setattr(kda_triton, "current_platform", SimpleNamespace(is_rocm=lambda r=rocm: r))
+        monkeypatch.setattr(kda_triton, "_shared_mem", lambda index, b=lds: b)
+        assert kda_triton._scan_stages(torch.device("cuda", 0)) == stages
+    kda_triton._scan_stages.cache_clear()
 
 
 def test_what_the_fused_kernels_cant_run_is_refused_at_load(monkeypatch):
