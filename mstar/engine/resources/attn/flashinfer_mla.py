@@ -70,6 +70,8 @@ def _kv_lens(kv_indptr: torch.Tensor, last_page_len: torch.Tensor, page_size: in
 _FA_MAX_WORK_ITEMS = 16384
 
 _GRAPH_BUFFERS = ("_qo_indptr_buf", "_kv_indptr_buf", "_kv_indices_buf", "_kv_len_arr_buf")
+# A/B only (bench branch, never for landing): FlashInfer's full plan every step
+_AB_NO_DIRECT = __import__("os").environ.get("MSTAR_AB_MLA_NO_DIRECT") == "1"
 
 
 def _direct_mla_backend(wrapper, num_heads: int, buffers: tuple[torch.Tensor, ...]) -> object | None:
@@ -189,7 +191,7 @@ class FlashInferMLAWrapper:
         """Inputs may be CPU tensors (the KV plan builds them on the host)."""
         kv_len_arr = _kv_lens(paged_kv_indptr, paged_kv_last_page_len, self.page_size)
         key = (bool(causal), dtype, kv_dtype or dtype)
-        if self._planner_key == key and self._plan_direct(
+        if self._planner_key == key and not _AB_NO_DIRECT and self._plan_direct(
             qo_indptr, paged_kv_indptr, paged_kv_indices, kv_len_arr, key[0],
         ):
             return
