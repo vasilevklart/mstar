@@ -10,7 +10,7 @@ from typing import Optional
 
 import aiohttp
 
-from benchmark.base import Model, ModelType, RequestType
+from benchmark.base import Model, ModelType, RequestType, Status
 from benchmark.dataset import (
     BaseDataset,
     DROIDDataset,
@@ -236,7 +236,9 @@ class Benchmark:
         if output_dir is None:
             return
 
-        ok_metrics = [m for m in metrics if m.error is None and m.e2e_latency is not None]
+        # The rows aggregate_metrics counts: a request missing an expected
+        # output modality fails without an error message.
+        ok_metrics = [m for m in metrics if m.status == Status.SUCCESS]
         jcts_ms = sorted(m.e2e_latency * 1000.0 for m in ok_metrics)
 
         def _pct(values, p):
@@ -276,7 +278,7 @@ class Benchmark:
             "failed": len(metrics) - len(ok_metrics),
             "wall_time_s": wall_time,
             "jct_mean_ms": (sum(jcts_ms) / len(jcts_ms)) if jcts_ms else 0.0,
-            "jct_median_ms": jcts_ms[len(jcts_ms) // 2] if jcts_ms else 0.0,
+            "jct_median_ms": _pct(jcts_ms, 50),
             "jct_p90_ms": _pct(jcts_ms, 90),
             "jct_p95_ms": _pct(jcts_ms, 95),
             "jct_p99_ms": _pct(jcts_ms, 99),

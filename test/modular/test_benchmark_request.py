@@ -11,7 +11,7 @@ import pytest
 pytest.importorskip("aiohttp")
 
 from benchmark import asr_eval, runner  # noqa: E402
-from benchmark.base import Model, Orpheus, RequestType  # noqa: E402
+from benchmark.base import Model, Orpheus, RequestType, Status  # noqa: E402
 from benchmark.request import (  # noqa: E402
     OursOpenAI,
     RequestInput,
@@ -94,6 +94,39 @@ def test_a_failed_request_counts_in_no_figure():
     )
     assert (agg.ttft["text"].mean, agg.e2e_latency.mean) == (0.5, 1.0)
     assert (agg.total_text_tokens, agg.total_input_tokens, agg.text_token_throughput) == (10, 10, 10.0)
+
+
+def test_results_json_counts_the_requests_the_aggregate_counts(tmp_path):
+    """A request missing its expected output fails without an error message;
+    results.json counted it completed, with its latency in the JCT figures.
+    Its median is the interpolated p50, as the aggregate's and the robotics
+    baselines' are, not the upper of the two middle values."""
+
+    def finished(request_id, latency_s, modalities):
+        m = RequestMetrics(request_id=request_id, type=RequestType.T2S, expected_output_modalities=["audio"])
+        m.start_time = 0.0
+        for modality in modalities:
+            m.record_output_chunk(modality, base64.b64encode(b"\0\0").decode())
+        m.record_completion()
+        m.e2e_latency = latency_s
+        return m
+
+    metrics = [finished(i, s, ["audio"]) for i, s in enumerate((1.0, 2.0, 4.0, 13.0))]
+    metrics.append(finished(4, 0.1, ["text"]))
+    assert [m.status for m in metrics] == [Status.SUCCESS] * 4 + [Status.FAILED]
+    assert metrics[4].error is None
+    bench = runner.Benchmark.__new__(runner.Benchmark)
+    bench.config = runner.BenchmarkConfig(
+        url="http://x", model=Orpheus(), dataset=runner.DatasetType.TEXT, num_requests=5,
+        request_type=RequestType.T2S, local_cache_dir=".", output_dir=str(tmp_path),
+    )
+    agg = aggregate_metrics(metrics, wall_time=1.0)
+    bench._write_results_json(metrics, agg, wall_time=1.0)
+    results = json.loads((tmp_path / "results.json").read_text())
+    assert (results["completed"], results["failed"]) == (4, 1)
+    assert [r["request_id"] for r in results["per_request"]] == [0, 1, 2, 3]
+    assert results["jct_mean_ms"] == 5000.0
+    assert results["jct_median_ms"] == agg.e2e_latency.p50 * 1000.0 == 3000.0
 
 
 def test_an_audio_chunk_with_completion_tokens_zero_keeps_the_text_count():
