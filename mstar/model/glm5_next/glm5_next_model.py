@@ -157,6 +157,11 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             raise ValueError("mtp_num_draft_tokens needs the checkpoint's own trunk depth; with "
                              "num_hidden_layers set, trunk layers would load as the MTP layer")
         c = self.config
+        # the paged MLA cache needs a layer: a cut of KDA layers alone has none
+        first_mla = c.full_attn_layer_indices[0] if c.full_attn_layer_indices else n
+        if n <= first_mla:
+            raise ValueError(f"num_hidden_layers must reach the first MLA layer (layer {first_mla}): "
+                             f"at least {first_mla + 1}, got {n}")
         c.num_hidden_layers = n
         c.layer_types = c.layer_types[:n]
         c.mlp_layer_types = c.mlp_layer_types[:n]
