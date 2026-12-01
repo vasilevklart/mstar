@@ -13,7 +13,11 @@ from mstar.platforms import current_platform
 try:
     import triton
     import triton.language as tl
-    from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait, libdevice
+
+    # libdevice: the backend's (NVIDIA's, or ROCm's ocml), resolved when a kernel compiles;
+    # the PDL intrinsics run only where `_pdl` says the GPU has PDL (Hopper and newer)
+    from triton.language.extra import libdevice
+    from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
     _HAS_TRITON = True
 except ImportError:  # no triton, or one without CUDA extras: the torch reference serves
@@ -24,8 +28,10 @@ _ENABLED = True
 
 
 def fused_available(t: torch.Tensor) -> bool:
-    # the kernels use NVIDIA's libdevice and PDL intrinsics
-    return _ENABLED and _HAS_TRITON and t.is_cuda and not current_platform.is_rocm()
+    """On any GPU torch drives as ``"cuda"``, AMD's included: the PDL intrinsics only reach
+    a kernel launched as a programmatic dependent (`_pdl`), and the SwiGLU's exp and
+    division are the backend's."""
+    return _ENABLED and _HAS_TRITON and t.is_cuda
 
 
 if _HAS_TRITON:
@@ -246,7 +252,7 @@ if _HAS_TRITON:
         g = tl.minimum(tl.load(src, mask=live, other=0.0).to(tl.float32), limit)
         u = tl.load(src + I, mask=live, other=0.0).to(tl.float32)
         u = tl.minimum(tl.maximum(u, -limit), limit)
-        act = libdevice.div_rn(g, 1.0 + libdevice.exp(-g)).to(tl.bfloat16).to(tl.float32)
+        act = tl.div_rn(g, 1.0 + libdevice.exp(-g)).to(tl.bfloat16).to(tl.float32)
         tl.store(out + r.to(tl.int64)[:, None] * I + j[None, :], (act * u).to(out.dtype.element_ty),
                  mask=live)
 
@@ -304,6 +310,12 @@ def _pdl(t: torch.Tensor, tokens: int) -> bool:
     return _PDL[t.device]
 
 
+def _launch(pdl: bool) -> dict:
+    """The launch keyword for ``pdl``: ``launch_pdl`` is an option of NVIDIA's Triton backend
+    only, and a HIP build's JIT refuses it whatever its value (``_pdl`` is False there)."""
+    return {} if torch.version.hip is not None else {"launch_pdl": pdl}
+
+
 def hc_pre(streams, fn, hc_scale, hc_base, norm_w, *, rms_eps, hc_eps, iters, norm_eps, update=None):
     """One mHC site plus the norm that follows it, on ``streams (1, T, HC, HID)``.
 
@@ -337,7 +349,7 @@ def hc_pre(streams, fn, hc_scale, hc_base, norm_w, *, rms_eps, hc_eps, iters, no
             *args, EV_IN=ev_in, EV_KEEP=ev_keep, **kw)
     elif T:
         _hc_mix_partial_kernel[(triton.cdiv(T, bt), nsplit)](
-            *args, PDL=pdl, launch_pdl=pdl, **kw)
+            *args, PDL=pdl, **_launch(pdl), **kw)
     post = torch.empty(1, T, HC, dtype=torch.float32, device=x.device)
     comb = torch.empty(1, T, HC, HC, dtype=torch.float32, device=x.device)
     y = torch.empty(T, HID, dtype=streams.dtype, device=x.device)
@@ -346,7 +358,7 @@ def hc_pre(streams, fn, hc_scale, hc_base, norm_w, *, rms_eps, hc_eps, iters, no
             x_out, part, hc_scale, hc_base, norm_w, post, comb, y,
             float(rms_eps), float(hc_eps), float(norm_eps),
             HID=HID, HC=HC, MIX=mix, MIXP=mixp, NSPLIT=nsplit, ITERS=iters,
-            EV=ev_fin, PDL=pdl, num_warps=4, launch_pdl=pdl,
+            EV=ev_fin, PDL=pdl, num_warps=4, **_launch(pdl),
         )
     return post, comb, y, x_out.view(1, T, HC, HID)
 
@@ -361,7 +373,7 @@ def update_streams(residual, h, post, comb):
     if T:
         _update_streams_kernel[(T, HID // ch)](
             residual, h, post, comb, out, HID=HID, HC=HC, CH=ch,
-            FMA=prefill, PDL=pdl, num_warps=4, launch_pdl=pdl)
+            FMA=prefill, PDL=pdl, num_warps=4, **_launch(pdl))
     return out
 
 
