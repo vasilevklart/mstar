@@ -18,6 +18,7 @@ from mstar.platforms import current_platform
 from mstar.utils.fused_moe import align
 from mstar.utils.fused_moe.align import moe_align_block_size
 from mstar.utils.fused_moe.kernels import (
+    MAX_FP8_STAGES,
     act_and_mul_quant_fp8,
     act_and_mul_triton,
     get_config,
@@ -389,12 +390,12 @@ def _fused_experts_fp8_impl(
     # sweep-picked tiles instead (benchmark/glm52/bench_fused_moe_config.py).
     config_down = dict(config)
     if num_tokens <= 16:
-        config.update(BLOCK_SIZE_N=64, GROUP_SIZE_M=8, num_warps=4, num_stages=5)
-        config_down.update(BLOCK_SIZE_N=128, GROUP_SIZE_M=1, num_warps=4, num_stages=2)
+        config.update(BLOCK_SIZE_N=64, GROUP_SIZE_M=8, num_warps=4, num_stages=min(5, MAX_FP8_STAGES))
+        config_down.update(BLOCK_SIZE_N=128, GROUP_SIZE_M=1, num_warps=4, num_stages=min(2, MAX_FP8_STAGES))
     else:
         # The usual block-fp8 tile defaults. BLOCK_SIZE_M stays shape-picked: both
         # launches read the same alignment, so it must match across them.
-        config.update(BLOCK_SIZE_N=128, GROUP_SIZE_M=32, num_warps=4, num_stages=3)
+        config.update(BLOCK_SIZE_N=128, GROUP_SIZE_M=32, num_warps=4, num_stages=min(3, MAX_FP8_STAGES))
         config_down = dict(config)
     compute_type = tl_compute_type(hidden_states.dtype)
 

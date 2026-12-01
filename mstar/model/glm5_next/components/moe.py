@@ -1,6 +1,8 @@
 """GLM-5.3-Flash MLP/MoE: sigmoid-router sparse MoE + the SwiGLU clamp."""
 from __future__ import annotations
 
+import logging
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -19,6 +21,8 @@ from mstar.model.glm5_next import fused_decode
 from mstar.model.glm5_next.config import Glm5NextModelConfig
 from mstar.platforms import current_platform
 from mstar.utils.fp8_block import dequantize_fp8_block_weight
+
+logger = logging.getLogger(__name__)
 
 MOE_QUANT_KERNELS = ("reference", "triton", "auto")
 
@@ -79,6 +83,7 @@ class Glm5NextSparseMoeBlock(nn.Module):
         # set by process_weights_after_loading; without it (CPU tests) the reference path runs
         self._use_fused = False
         self._decode_kernels = False
+        self._align_native = True
 
         self.gate = NoAuxTcRouter(
             hidden_size=config.hidden_size,
@@ -341,9 +346,27 @@ class Glm5NextSparseMoeBlock(nn.Module):
         # every batch takes the grouped kernels, routed by torch.
         self._decode_kernels = self._use_fused and self._decode_chain_runs_on(dev)
         self.gate.finalize_weights(topk_kernel=self._decode_kernels)
+        # The grouped kernels capture only on the native align op: its torch fallback sizes its
+        # output on the device. Without it they still run, eager (`captures`).
+        self._align_native = not (self._use_fused and dev.type == "cuda") or _align_native()
+
+    @property
+    def captures(self) -> bool:
+        """Whether this block's dispatch can run inside a captured graph."""
+        return self._use_fused and self._align_native
 
     @staticmethod
     def _decode_chain_runs_on(dev: torch.device) -> bool:
         from mstar.utils.fused_moe import decode as moe_decode
 
         return moe_decode.runs_on(dev)
+
+
+def _align_native() -> bool:
+    from mstar.utils.fused_moe import align
+
+    native = align.native_op_available()
+    if not native:
+        logger.warning("glm5_next MoE: the MoE align op did not build, so its torch fallback runs "
+                       "and the fused experts run eager, uncaptured")
+    return native

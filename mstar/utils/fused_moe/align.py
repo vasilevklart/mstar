@@ -130,6 +130,13 @@ def _cuda_op_available() -> bool:
     return _build_cuda_op()
 
 
+def native_op_available() -> bool:
+    """Whether the vendored op (hipified on ROCm) built and loaded, building it on first call.
+    Without it GPU inputs take the torch fallback, whose output length is computed on the
+    device, so a graph capture can't hold it: a caller decides capture by this, at load."""
+    return _build_cuda_op()
+
+
 @functools.lru_cache(maxsize=1)
 def _build_cuda_op() -> bool:
     """JIT-compile and load the vendored CUDA op; return whether it worked.

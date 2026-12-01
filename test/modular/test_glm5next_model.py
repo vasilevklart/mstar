@@ -871,8 +871,11 @@ def test_moe_quant_kernel_resolution_and_clamp_guard(monkeypatch):
     fake = types.ModuleType("mstar.utils.fused_moe")
     fake.fused_experts_fp8 = lambda *args, **kwargs: None
     fake.decode = types.SimpleNamespace(runs_on=lambda device: False)
+    native = types.SimpleNamespace(value=True)
+    fake.align = types.SimpleNamespace(native_op_available=lambda: native.value)
     monkeypatch.setitem(sys.modules, "mstar.utils.fused_moe", fake)
     monkeypatch.setitem(sys.modules, "mstar.utils.fused_moe.decode", fake.decode)
+    monkeypatch.setitem(sys.modules, "mstar.utils.fused_moe.align", fake.align)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 4))
     dots = types.SimpleNamespace(value=False)
     monkeypatch.setattr(moe_mod, "current_platform", types.SimpleNamespace(
@@ -888,9 +891,14 @@ def test_moe_quant_kernel_resolution_and_clamp_guard(monkeypatch):
     dots.value = True
     blk_amd = Glm5NextSparseMoeBlock(cfg_auto)
     blk_amd.process_weights_after_loading("cuda")
-    assert blk_amd._use_fused is True and blk_amd._decode_kernels is False
+    assert blk_amd._use_fused is True and blk_amd._decode_kernels is False and blk_amd.captures
     assert blk_amd.gate._route_op is None and blk_amd.gate._topk_op is None
     assert not blk_amd._use_decode(torch.zeros(1, cfg_auto.hidden_size, dtype=torch.bfloat16))
+    # an align op that didn't build: the fused path still serves, eager
+    native.value = False
+    blk_eager = Glm5NextSparseMoeBlock(cfg_auto)
+    blk_eager.process_weights_after_loading("cuda")
+    assert blk_eager._use_fused is True and not blk_eager.captures
 
     cfg_bf16 = Glm5NextModelConfig.reduced()  # no quantization_config
     cfg_bf16.moe_quant_kernel = "auto"

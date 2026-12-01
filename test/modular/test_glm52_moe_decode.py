@@ -33,10 +33,15 @@ from mstar.model.components.moe import NoAuxTcRouter  # noqa: E402
 from mstar.model.glm52.components.moe import Glm52SparseMoeBlock  # noqa: E402
 from mstar.model.glm52.config import Glm52ModelConfig  # noqa: E402
 from mstar.model.glm52.glm52_model import _RETIRED_KWARGS, Glm52Model  # noqa: E402
+from mstar.platforms import current_platform  # noqa: E402
 from mstar.utils.fp8_block import Fp8BlockQuantConfig, dequantize_fp8_block_weight  # noqa: E402
 
 BLOCK = (128, 128)
-gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="moe_decode kernels need CUDA")
+# the moe_decode chain and router run on NVIDIA GPUs only (moe_decode.runs_on)
+gpu = pytest.mark.skipif(not (torch.cuda.is_available() and current_platform.is_cuda()),
+                         reason="the moe_decode kernels run on NVIDIA GPUs")
+# the prefill kernels run on any GPU with fp8 dots
+any_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
 @pytest.mark.parametrize("kwargs", [*({k: True} for k in _RETIRED_KWARGS), {"kernels": "triton"}],
@@ -322,7 +327,7 @@ def test_graph_replay_matches_unchained_path(rank_block, tokens):
             torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
-@gpu
+@any_gpu
 @pytest.mark.parametrize("tokens", [65, 300, 2048])
 def test_prefill_kernel_keeps_the_runner_bits(rank_block, tokens):
     """moe_prefill keeps fused_experts_fp8's tile rows and K order: the block's output is
