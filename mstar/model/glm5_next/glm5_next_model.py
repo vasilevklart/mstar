@@ -149,19 +149,15 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         """Serve the checkpoint's first ``value`` layers, as GLM-5.2's ``num_hidden_layers``
         does: a whole-stack check at production dims on one GPU (4 layers are 3 KDA layers and
         one MLA + MoE layer). The draft module sits past the trunk, so MTP is refused."""
-        n = value
-        if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= self.config.num_hidden_layers:
-            raise ValueError(
-                f"num_hidden_layers must be an integer from 1 to {self.config.num_hidden_layers}, got {n!r}")
+        c, n = self.config, value
+        # through the first MLA layer: the paged MLA cache needs one, and KDA layers alone have none
+        lo = c.full_attn_layer_indices[0] + 1 if c.full_attn_layer_indices else 1
+        if isinstance(n, bool) or not isinstance(n, int) or not lo <= n <= c.num_hidden_layers:
+            raise ValueError(f"num_hidden_layers must be an integer from {lo} (through the first MLA "
+                             f"layer) to {c.num_hidden_layers}, got {n!r}")
         if kwargs.get("mtp_num_draft_tokens"):
             raise ValueError("mtp_num_draft_tokens needs the checkpoint's own trunk depth; with "
                              "num_hidden_layers set, trunk layers would load as the MTP layer")
-        c = self.config
-        # the paged MLA cache needs a layer: a cut of KDA layers alone has none
-        first_mla = c.full_attn_layer_indices[0] if c.full_attn_layer_indices else n
-        if n <= first_mla:
-            raise ValueError(f"num_hidden_layers must reach the first MLA layer (layer {first_mla}): "
-                             f"at least {first_mla + 1}, got {n}")
         c.num_hidden_layers = n
         c.layer_types = c.layer_types[:n]
         c.mlp_layer_types = c.mlp_layer_types[:n]
