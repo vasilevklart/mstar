@@ -23,6 +23,7 @@ from mstar.engine.accelerator_graph_config import (
     BatchedAcceleratorGraphConfig,
     PackedAcceleratorGraphConfig,
 )
+from mstar.engine.accelerator_graph_runner import compile_level
 from mstar.engine.engine import ExecutingBatch
 from mstar.engine.state import (
     ArrayStep,
@@ -116,7 +117,8 @@ class WhisperEncoderSubmodule(NodeSubmodule):
     # serving concurrency the encoder is most of the GPU time (~6 ms a request
     # on an H200). Turbo, split+MPS, one H200: c=32 +9%, c=64 +20%, measured
     # when the default compile was max-autotune (now MSTAR_COMPILE_LEVEL=2);
-    # not yet measured at the default level 1.
+    # not measured against eager in the default mode it compiles in below -O2
+    # (`_encoder_compile_mode`).
     ENCODER_COMPILE = True
     # The engine's blanket torch.compile of ``forward_batched`` traces the
     # per-request Python around the tensor work and guards on request ids
@@ -167,8 +169,16 @@ class WhisperEncoderSubmodule(NodeSubmodule):
                 ),
                 capture_batch_sizes=self.ENCODER_CAPTURE_BATCH_SIZES,
                 compile=self.ENCODER_COMPILE,
+                compile_mode=self._encoder_compile_mode(),
             ),
         ]
+
+    @staticmethod
+    def _encoder_compile_mode() -> str | None:
+        """torch.compile's default mode below -O2 (mstar serve -O), the level's
+        own at -O2: coordinate descent (-O1) bought the encoder no throughput and
+        doubled its capture sizing on every cold start."""
+        return None if compile_level() >= 2 else "default"
 
     def prepare_inputs(
         self,

@@ -312,6 +312,32 @@ def test_encoder_submodule_batches_and_declares_one_capture_per_batch_size():
     assert torch.allclose(out["a"]["encoder_states"][0], single["encoder_states"][0], atol=1e-5)
 
 
+_DEFAULT_KWARGS = {"fullgraph": False, "dynamic": False}
+
+
+@pytest.mark.parametrize("level,kwargs", [
+    ("0", _DEFAULT_KWARGS), ("1", _DEFAULT_KWARGS), ("2", {**_DEFAULT_KWARGS, "mode": "max-autotune-no-cudagraphs"}),
+])
+def test_encoder_compiles_in_the_default_mode_below_O2(monkeypatch, level, kwargs):
+    """The encoder's captures compile in torch.compile's default mode at -O0 and
+    -O1 and with max-autotune at -O2; the decode captures take the level's own."""
+    from mstar.engine import accelerator_graph_runner
+
+    monkeypatch.setenv("MSTAR_COMPILE_LEVEL", level)
+    accelerator_graph_runner.compile_level.cache_clear()
+    try:
+        cfg = _tiny_config()
+        (encoder,) = WhisperEncoderSubmodule(WhisperEncoderModel(cfg), cfg).get_accelerator_graph_configs(
+            torch.device("cpu"))
+        decode, prompt = _decoder_submodule(cfg).get_accelerator_graph_configs(torch.device("cpu"))
+        assert accelerator_graph_runner.compile_kwargs(encoder.compile_mode, encoder.inductor_options) == kwargs
+        assert decode.capture_graph_walk == DECODE_WALK and decode.compile and not prompt.compile
+        assert accelerator_graph_runner.compile_kwargs(decode.compile_mode, decode.inductor_options) == \
+            accelerator_graph_runner.compile_kwargs(None)
+    finally:
+        accelerator_graph_runner.compile_level.cache_clear()
+
+
 # --------------------------------------------------------------------------
 # decoder submodule: step declaration
 # --------------------------------------------------------------------------

@@ -25,7 +25,11 @@ forward is captured once per batch size (1 to 32) and replayed. ``decoder``
 is the autoregressive text decoder on paged KV: the encoder output is
 projected once per request into a separate paged cross-attention cache
 (written at prefill, read by every later step), so decode steps of many
-requests batch together and are captured per batch size (1 to 64).
+requests batch together and are captured per batch size (1 to 64). The
+encoder's captures compile in torch.compile's default mode below ``-O2`` and
+with max-autotune at ``-O2``; the decode captures follow ``-O``. Coordinate
+descent (``-O1``) bought the encoder no throughput on an H200 and doubled its
+capture sizing on a cold start.
 
 **Walks.**
 
