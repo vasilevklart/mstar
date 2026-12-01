@@ -17,13 +17,14 @@ code serves the rest, and is what the kernels are tested against.
 import itertools
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 
 from mstar.engine.resources.base import CGSlotKey, EngineResourceInfo, Resource
 from mstar.engine.resources.dsa.config import DSAStep, PagedDSAConfig, PagedDSASpec
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutputs
 from mstar.engine.resources.step import StepContext
-from mstar.utils.h2d import to_device_nonblocking
+from mstar.utils.h2d import PinnedStager, to_device_nonblocking
 
 try:
     from mstar.engine.resources.dsa import paged_triton
@@ -161,6 +162,7 @@ class PagedDSAManager(Resource):
             self.keys = self.pooled = None
         self._plans: dict[str, _Plan] = {}
         self._static: dict[CGSlotKey, torch.Tensor] = {}
+        self._stager = PinnedStager(torch.long, numel=4096)
 
     def depends_on(self) -> set[str]:
         return {self.config.kv_cache}
@@ -176,6 +178,12 @@ class PagedDSAManager(Resource):
         captured = lease is not None and lease.bucket is not None
         self._plans = {}
         for label, kv_out in plan_outputs.items():
+            key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label) if captured else None
+            # a decode from a plan built from columns skips the views; any other step reads them
+            cols = getattr(kv_out, "columns", None)
+            if cols is not None and len(cols.kv_lens) and np.all(np.diff(cols.qo_indptr) == 1):
+                self._plans[label] = self._plan_decode(cols, captured, key)
+                continue
             spans, q_start = [], 0
             for view in kv_out.views:
                 spans.append(_Span(q_start=q_start, q_len=view.to_compute, ctx_start=view.length - view.to_compute,
@@ -197,9 +205,27 @@ class PagedDSAManager(Resource):
                 raise RuntimeError(f"PagedDSA over {self.config.kv_cache!r}: a captured step of more than one row "
                                    "per request")
             plan.max_runs = (self.max_len if captured else reach) // self.config.group if self.config.num_layers else 0
-            self._stage(plan, CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label) if captured else None)
+            self._stage(plan, key)
             self._plans[label] = plan
         return self._plans
+
+    def _plan_decode(self, cols, captured: bool, key: CGSlotKey | None) -> _Plan:
+        """A decode's plan straight from the pool plan's host columns (`PlanColumns`), with no views or lists: row
+        r's page table is its stretch of the flat ``indices`` from ``kv_indptr[r]``, its request's first token at slot
+        0 of the first page, and its position its length less one. Under a lease the tables sit in a buffer sized for
+        a full-width table per row, so every replay of the bucket reads one layout."""
+        n = len(cols.kv_lens)
+        reach = int(cols.kv_lens.max())
+        plan = _Plan(spans=[], needs_selection=captured or reach > self.config.topk, per_row=True, captured=captured)
+        plan.max_runs = (self.max_len if captured else reach) // self.config.group if self.config.num_layers else 0
+        pages = cols.indices
+        width = n * self.width if captured else len(pages)
+        host = np.zeros(width + 3 * n, dtype=np.int64)
+        host[:len(pages)] = pages
+        host[width:width + n] = cols.kv_indptr[:-1]
+        host[width + 2 * n:] = cols.kv_lens - 1
+        self._put(plan, host, width, n, key)
+        return plan
 
     def _stage(self, plan: _Plan, key: CGSlotKey | None) -> None:
         """Every layer of the step reads the same tables, so they go to the device once, here."""
@@ -217,7 +243,11 @@ class PagedDSAManager(Resource):
             offsets = [at for s, at in zip(plan.spans, table_at, strict=True) for _ in range(s.q_len)]
         starts = [s.page_start for s in plan.spans for _ in range(s.q_len)]
         positions = [p for s in plan.spans for p in range(s.ctx_start, s.ctx_start + s.q_len)]
-        host = pages + offsets + starts + positions
+        self._put(plan, np.asarray(pages + offsets + starts + positions, dtype=np.int64), len(pages), rows, key)
+
+    def _put(self, plan: _Plan, host: np.ndarray, n: int, rows: int, key: CGSlotKey | None) -> None:
+        """``host``, the ``n`` pages then each of ``rows``' table offset, first slot and position, on the device: a
+        fresh tensor, or under a lease the bucket's buffer, which the capture recorded."""
         if key is None:
             staged = to_device_nonblocking(host, self._device, dtype=torch.long)
         else:
@@ -226,10 +256,9 @@ class PagedDSAManager(Resource):
                 if staged is not None:
                     raise RuntimeError(f"PagedDSA: bucket {key} staged {staged.numel()} entries, now {len(host)}")
                 staged = self._static[key] = torch.zeros(len(host), dtype=torch.long, device=self._device)
-            # no double buffer needed (`force_double_buffer`): the source is a fresh pinned buffer, and the copy is a
-            # device-to-device one queued on the compute stream by this inline plan, after the previous replay
-            staged.copy_(to_device_nonblocking(host, self._device, dtype=torch.long), non_blocking=True)
-        n = len(pages)
+            # one H2D copy straight into the buffer, on the current stream, so after the previous replay of this
+            # slot: a lease's plan runs inline, and each slot has its own buffer
+            self._stager.copy_(staged, host)
         plan.pages = staged[:n]
         plan.row_page_offset = staged[n:n + rows]
         plan.row_start = staged[n + rows:n + 2 * rows]
