@@ -21,6 +21,7 @@ from mstar.engine.state import (
     Attend,
     Bidirectional,
     Block,
+    BlockWindow,
     Causal,
     CausalConv,
     Entry,
@@ -81,6 +82,8 @@ REFUSALS = {
     "host tuple of objects": (lambda: _value(entry=Entry({}, host={"ids": tuple[object, ...]})),
                               "Array 'gdn'.entry.host['ids']"),
     "window of zero": (lambda: _array(reads={"r": _read(mask=Window(0))}), "Array 'kv'.reads['r'].mask.size"),
+    "block window of zero": (lambda: _array(reads={"r": _read(mask=BlockWindow(0))}),
+                             "Array 'kv'.reads['r'].mask.size"),
     "q_heads of zero": (lambda: _array(reads={"r": _read(op=Attend(q_heads=0))}), "Array 'kv'.reads['r'].op.q_heads"),
     "empty read layers": (lambda: _array(reads={"r": _read(layers=set())}), "Array 'kv'.reads['r'].layers"),
     "empty read walks": (lambda: _array(reads={"r": _read(walks=set())}), "Array 'kv'.reads['r'].walks"),
@@ -208,7 +211,8 @@ def test_a_bad_mask_or_op_is_refused_when_the_read_is_built(build, where):
 
 
 @pytest.mark.parametrize("mask, uses_query_position, sees_step_whole", [
-    (Causal(), True, False), (Window(4), True, False), (Block(), False, True), (Bidirectional(), False, True),
+    (Causal(), True, False), (Window(4), True, False), (BlockWindow(4), True, True), (Block(), False, True),
+    (Bidirectional(), False, True),
 ])
 def test_each_mask_says_whether_it_uses_the_query_position_and_sees_a_step_whole(
     mask, uses_query_position, sees_step_whole,

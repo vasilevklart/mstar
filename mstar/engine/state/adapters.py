@@ -75,6 +75,7 @@ from mstar.engine.state.contract import (
     Attend,
     Bidirectional,
     Block,
+    BlockWindow,
     Causal,
     CausalConv,
     Entry,
@@ -677,14 +678,16 @@ class PagedAttend(OpBinding):
     kernel_settings = frozenset({"splits", "decode_fmha", "decode_tensor_cores"})
 
     def check(self, array: Array, key: str, read: Read) -> None:
-        if not isinstance(read.mask, Causal | Window | Bidirectional):
-            raise _no_layout(array, f"reads[{key!r}].mask must be Causal, Window or Bidirectional, the masks "
-                                    "AttentionConfig has")
+        if not isinstance(read.mask, Causal | Window | BlockWindow | Bidirectional):
+            raise _no_layout(array, f"reads[{key!r}].mask must be Causal, Window, BlockWindow or Bidirectional, the "
+                                    "masks AttentionConfig has")
         if not read.packed:
             raise _no_layout(array, f"reads[{key!r}].packed is False, and the paged kernels take packed queries")
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
-        windowed = isinstance(read.mask, Window)
+        # a BlockWindow's spec is its Window's, so the two share a resource where they read on different walks; its
+        # blocks ride each step (`steps`)
+        windowed = isinstance(read.mask, Window | BlockWindow)
         # AttentionConfig.layers counts among the pool's layers
         kv_layer = pool_layers(array)
         return [AttentionSpec(
@@ -698,7 +701,9 @@ class PagedAttend(OpBinding):
         )]
 
     def steps(self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any]) -> None:
-        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position)
+        # the step's blocks reach the kernel only through a read that sees them (`ArrayHandle._check_blocks`)
+        blocks = (declared.blocks or None) if isinstance(read.mask, BlockWindow) else None
+        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position, blocks=blocks)
 
     def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
         """The decode keys go through the spec's own YAML path and its checks, as they do under `resources:`."""
@@ -708,6 +713,10 @@ class PagedAttend(OpBinding):
             spec.apply_yaml_overrides(**decode)
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
+        if isinstance(handle.array.reads[key].mask, BlockWindow) and not getattr(run, "reads_blocks", False):
+            # the backend a deployment picks would attend each block causally
+            raise _no_layout(handle.array, f"reads[{key!r}] is a BlockWindow, whose blocks only FlashInfer's paged "
+                                           f"attention reads, and it runs on {type(run).__name__}")
         handle.reads[key] = run
 
 

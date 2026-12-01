@@ -1,7 +1,8 @@
 """Gemma 4's GPU-only paths, on CUDA: FlashInfer's paged prefill and decode at head dim 512 (the
 global layers'), on the kernel M* picks for it, against an fp32 reference at Gemma's scale 1,
-with and without its sliding window, over KV long enough to split; and the 26B-A4B's routed experts
-on the fused Triton MoE (gelu, fp32 routing weights) against the per-expert reference loop."""
+with and without its sliding window, over KV long enough to split; the sliding layers' image
+blocks, planned by the attention manager, against transformers' mask; and the 26B-A4B's routed
+experts on the fused Triton MoE (gelu, fp32 routing weights) against the per-expert reference loop."""
 import pytest
 import torch
 import torch.nn.functional as F
@@ -93,6 +94,78 @@ def test_paged_decode_at_gemmas_head_dims(head_dim, window, tensor_cores):
     out = wrapper.run(q, cache)
     for i, (k, v) in enumerate(zip(ks, vs, strict=True)):
         torch.testing.assert_close(out[i:i + 1].float(), _reference(q[i:i + 1], k, v, window), rtol=0, atol=ATOL)
+
+
+def _blocks_reference(q, k, v, before, blocks, window):
+    """transformers' sliding mask for an image prompt, AND(window, OR(causal, same image)), over ``q``, the
+    last of ``k``'s rows, which keep ``before`` keys ahead of them; ``blocks`` are (start, end) in the
+    queries."""
+    n = q.shape[0]
+    qpos = torch.arange(before, before + n, device=DEVICE)[:, None]
+    kpos = torch.arange(k.shape[0], device=DEVICE)[None, :]
+    block = torch.full((k.shape[0],), -1, device=DEVICE)
+    for i, (s, e) in enumerate(blocks):
+        block[before + s:before + e] = i
+    same = (block[before:, None] == block[None, :]) & (block[before:, None] >= 0)
+    mask = ((kpos <= qpos) | same) & (kpos > qpos - window)
+    qf, kf, vf = (x.float().transpose(0, 1) for x in (q, k, v))
+    kf, vf = kf.repeat_interleave(q.shape[1] // k.shape[1], 0), vf.repeat_interleave(q.shape[1] // k.shape[1], 0)
+    return F.scaled_dot_product_attention(qf, kf, vf, attn_mask=mask, scale=1.0).transpose(0, 1)
+
+
+@pytest.mark.parametrize("backend", ["auto", "fa2"])
+def test_image_blocks_on_the_sliding_layers_match_transformers_mask(backend):
+    """The attention manager plans a step's blocks (`AttentionStep.blocks`) as a second pass and runs
+    both: a fresh prompt with two images, one longer than the window; a row over kept keys whose block
+    starts past a window of whole pages, which the block pass leaves out; and a row without images."""
+    pytest.importorskip("flashinfer")
+    from mstar.engine.resources.attn.base import AttentionManager
+    from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
+    from mstar.engine.resources.base import EngineResourceInfo
+    from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
+    from mstar.engine.resources.kv.plan import KVPlanOutput, SequenceView, build_paged_indptrs
+    from mstar.engine.resources.spec import resolve_spec_dependencies
+    from mstar.engine.resources.step import Segment, StepContext
+
+    torch.manual_seed(0)
+    window, head_dim = 64, 256
+    # (keys kept before the step, the step's queries, its blocks)
+    rows = [(0, 300, ((5, 105), (150, 180))), (200, 120, ((10, 90),)), (0, 50, ())]
+    kv_lens = [before + n for before, n, _ in rows]
+    cache, ks, vs, kv_indptr, indices, last = _paged(kv_lens, head_dim)
+    kv = KVSpec(resource_key="kv", nodes={"LLM"}, config=PagedKVConfig(
+        num_layers=1, num_qo_heads=NQ, num_kv_heads=NKV, head_dim=head_dim, max_seq_len=4096, page_size=PAGE,
+        max_num_pages=cache.shape[0],
+    ))
+    spec = AttentionSpec(resource_key="attn", nodes={"LLM"}, config=AttentionConfig(
+        "kv", flashinfer_backend=backend, sliding_window=window, layers=(0,), sm_scale=1.0,
+    ))
+    resolve_spec_dependencies([kv, spec])
+    manager = AttentionManager.build(spec, EngineResourceInfo(
+        device=torch.device(DEVICE), dependencies={"kv": kv}, kv_dtype=torch.bfloat16,
+    ))
+    bounds = kv_indptr.tolist()
+    views = [
+        SequenceView(f"r{i}", "main", indices[bounds[i]:bounds[i + 1]].tolist(), before + n, n)
+        for i, (before, n, _) in enumerate(rows)
+    ]
+    blocks = {(f"r{i}", "main"): b for i, (_, _, b) in enumerate(rows) if b}
+    step = AttentionStep(segments=tuple(Segment(v.request_id, "main", v.to_compute) for v in views), blocks=blocks)
+    manager.plan(step, StepContext(
+        tuple(v.request_id for v in views), "prefill_vision", 0, False,
+        plan_results={"kv": {"main": KVPlanOutput(build_paged_indptrs(views, PAGE), views)}},
+    ))
+    qs = [torch.randn(n, NQ, head_dim, dtype=torch.bfloat16, device=DEVICE) for _, n, _ in rows]
+    q = torch.cat(qs)
+    out = manager.run(q, "main", cache)
+    start = 0
+    for (before, n, row_blocks), qr, k, v in zip(rows, qs, ks, vs, strict=True):
+        want = _blocks_reference(qr, k, v, before, row_blocks, window)
+        torch.testing.assert_close(out[start:start + n].float(), want, rtol=0, atol=ATOL)
+        start += n
+    # each row's last query is the rows' plan's
+    hidden = torch.arange(q.shape[0], device=DEVICE, dtype=torch.float32)[:, None]
+    assert manager.select_last_hidden(hidden).flatten().tolist() == [299, 419, 469]
 
 
 @pytest.mark.parametrize("tokens", [1, 16, 300])

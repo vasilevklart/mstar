@@ -25,6 +25,7 @@ from mstar.engine.state import (
     Attend,
     Bidirectional,
     Block,
+    BlockWindow,
     Causal,
     CausalConv,
     Entry,
@@ -376,7 +377,8 @@ def _chunked(*arrays, chunkable=True) -> _StubModel:
 @pytest.mark.parametrize("array, mask", [
     (_array(reads={"r": _read(mask=Bidirectional())}), "Bidirectional"),
     (_within("vision", reads={"r": _read(mask=Block())}), "Block"),
-], ids=["kept", "within_step"])
+    (_array(reads={"r": _read(mask=BlockWindow(4))}), "BlockWindow"),
+], ids=["kept", "within_step", "block_window"])
 def test_a_chunked_walk_cant_read_this_steps_adds_as_a_whole(array, mask):
     """Splitting a row's adds across steps changes what they see, with no error from any kernel."""
     problems = state_declaration_problems(_chunked(array))

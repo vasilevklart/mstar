@@ -106,6 +106,18 @@ class Window(Mask):
 
 
 @dataclass(frozen=True)
+class BlockWindow(Mask):
+    """`Window`, in which the entries of a block the step names on q's row (`ArrayStep.blocks`) also see one another:
+    for q in a block whose entries are [s, e), {k : q - size < k < e}; otherwise {k : q - size < k <= q}. A block is a
+    step's own, so splitting one across steps changes what its queries see."""
+
+    uses_query_position = True
+    sees_step_whole = True
+
+    size: int
+
+
+@dataclass(frozen=True)
 class Block(Mask):
     """Sees the entries of q's own segment in this step, on an array with ``max_len`` 0."""
 
@@ -351,7 +363,7 @@ class Array:
                 raise ValueError(f"{where}.{name} must be None or non-empty")
         if read.layers is not None and not read.layers <= self.layers:
             raise ValueError(f"{where}.layers has {sorted(read.layers - self.layers)}, outside the array's layers")
-        if isinstance(read.mask, Window) and not _is_positive(read.mask.size):
+        if isinstance(read.mask, Window | BlockWindow) and not _is_positive(read.mask.size):
             raise ValueError(f"{where}.mask.size must be a positive int, got {read.mask.size!r}")
         if read.queries is not None and read.mask.uses_query_position:
             raise ValueError(f"{where}.queries: a read of another array's queries takes a mask that uses no query "
@@ -499,6 +511,9 @@ class ArrayStep:
     advance: tuple[int, ...] | None = None         # positions per row; None: the span
     position_ids: torch.Tensor | None = None       # explicit ids, (tokens,) in segment order
     host: Mapping[tuple[int, str, int], Mapping[str, object]] = EMPTY    # (row, label, layer) -> fields, at commit
+    # (row, label) -> the row's blocks in this step, each (start, end) within its span, in order and apart: what a
+    # BlockWindow read sees whole
+    blocks: Mapping[tuple[int, str], tuple[tuple[int, int], ...]] = EMPTY
 
 
 @dataclass(frozen=True, kw_only=True)

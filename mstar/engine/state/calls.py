@@ -14,10 +14,12 @@ import torch
 
 from mstar.engine.resources.sampler.utils import FUSED_DRAW_MAX_VOCAB, FusedDrawArgs
 from mstar.engine.resources.step import Segment, StepHandle
+from mstar.engine.state.analysis import runs_on_walk
 from mstar.engine.state.contract import (
     EMPTY,
     Array,
     ArrayStep,
+    BlockWindow,
     CausalConv,
     GatedDeltaNet,
     Mamba2,
@@ -192,7 +194,27 @@ class ArrayHandle(StepHandle):
                                 f"{sorted(declared_labels)}")
         if declared.advance is not None or declared.position_ids is not None:
             _positions(self, "a step sets advance or position_ids, and the array declares no positions")
+        if declared.blocks:
+            self._check_blocks(declared.blocks, segments, ctx.graph_walk)
         self._check_storage(declared, segments, ctx)
+
+    def _check_blocks(self, blocks: Mapping, segments, walk: str) -> None:
+        """Refuse blocks that no read of the array sees on ``walk``, or that aren't in order, apart and within their
+        row's span."""
+        reads = self.array.reads.values()
+        if not any(isinstance(read.mask, BlockWindow) and runs_on_walk(read, walk) for read in reads):
+            raise self._refusal(f"a step names blocks on walk {walk!r}, where no read of the array is a BlockWindow")
+        spans = {(segment.request_id, segment.label): segment.span for segment in segments}
+        for row, row_blocks in blocks.items():
+            span = spans.get(row)
+            if span is None:
+                raise self._refusal(f"blocks name row {row}, which has no segment in the step")
+            end = 0
+            for start, stop in row_blocks:
+                if not end <= start < stop <= span:
+                    raise self._refusal(f"row {row}'s blocks {list(row_blocks)} aren't in order, apart and within "
+                                        f"its span of {span}")
+                end = stop
 
     def _check_labels(self, labels: set[str], segments) -> None:
         """Refuse a step over several ``labels`` unless this storage plans them as one."""

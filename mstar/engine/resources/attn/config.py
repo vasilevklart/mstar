@@ -336,6 +336,11 @@ class AttentionStep(ResourceStep):
     # ragged resource capture a kernel that bakes the layout into the graph; the
     # other attention resources ignore it.
     fixed_layout: bool = False
+    # (request id, label) -> the row's blocks, each (start, end) within the step's queries of
+    # the row: a block's queries also see the block's later keys, within the window (a
+    # `BlockWindow` read, Gemma 4's images). Only FlashInfer's manager reads it
+    # (`reads_blocks`); the binding refuses any other.
+    blocks: Mapping[tuple[object, str], tuple[tuple[int, int], ...]] | None = None
 
 
 def refuse_context_only(step: AttentionStep, manager: str) -> None:

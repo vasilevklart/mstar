@@ -731,16 +731,22 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   the one read declared for its layer and walk, and loading refuses two reads over one
   layer and walk. ``Causal()`` sees every entry up to the query's own, ``Window(size)`` the
   last ``size`` of them, its own included, and ``Bidirectional()`` every entry the row keeps and
-  every entry this step adds for it. On an array that keeps entries, reads of one attention
-  config share one resource, unless a walk reads through two of them with different masks, and
-  each step plans ``causal`` from the read its walk resolves to:
+  every entry this step adds for it. ``BlockWindow(size)`` is ``Window(size)`` in which each
+  block a step names on a row, ``ArrayStep(blocks={(row, label): ((start, end), ...)})`` with
+  offsets in the row's span of the step, also sees the block's later entries, still within the
+  window. Only FlashInfer's paged attention runs it (a second, eager pass over each block's
+  queries), and loading refuses it on any other. On an array that keeps entries, reads of one
+  attention config share one resource, unless a walk reads through two of them with different
+  masks, and each step plans ``causal`` from the read its walk resolves to:
   BAGEL reads ``kv`` through ``attn`` (``Causal()``) on ``prefill_text`` and ``decode``, and
-  through ``attn_image`` (``Bidirectional()``) on its image and denoise walks. Loading refuses
+  through ``attn_image`` (``Bidirectional()``) on its image and denoise walks; Gemma 4 reads its
+  sliding layers through ``Window(1024)`` on ``prefill_text`` and ``decode``, and through
+  ``BlockWindow(1024)`` on its image walk, each image's soft tokens a block. Loading refuses
   reads of two configs over one layer, since a layer reads through one resource on every walk.
   It also refuses a combined walk whose member walks read a layer with two masks, and a capture
   whose replay walks do, since a plan runs one mask. A piecewise region's step, which has no
   walk, can't list an array whose reads name walks, and a cross read takes no ``walks``.
-  A walk can't read through ``Bidirectional()`` or ``Block()``
+  A walk can't read through ``Bidirectional()``, ``Block()`` or ``BlockWindow()``
   on a node where a chunking policy splits it, a label's ``PrefixKeys`` key it, or a rebuild
   policy runs it again, since each regroups a row's adds across steps and would change what its
   tokens see. A keyed walk whose node doesn't take ``PrefixKeys.tensor``, as BAGEL's ``LLM`` on
@@ -2300,10 +2306,12 @@ step does to each array and sampler it touches. The engine expands ``state`` int
   branches through one attention call. Every ``ResourceStep`` gets the mapping, so the KV
   plan and a sequence shard read the same grouping; positions take their packing from the
   KV plan, and ``PositionStep`` keys its ``pos_ids`` by the combined label.
-- ``ArrayStep(segments=, keep=, forks=, placeholders=, eager_add=, fixed_layout=, advance=, position_ids=)``.
+- ``ArrayStep(segments=, keep=, forks=, placeholders=, eager_add=, fixed_layout=, advance=, position_ids=, blocks=)``.
   A step lists every array it touches, and a call on one it doesn't list raises. ``segments``
   gives one array its own spans, ``None`` being the step's. ``keep=False`` makes every add
-  this step scratch. ``advance`` moves each row's position counter by something other than
+  this step scratch. ``blocks`` names, per ``(row, label)``, the runs of the row's span a
+  ``BlockWindow`` read sees whole, in order and apart; a step on a walk with no such read
+  can't name any. ``advance`` moves each row's position counter by something other than
   its span, for a prompt whose grid covers fewer positions than tokens, and ``position_ids``
   passes explicit ids.
 - ``SampleStep(apply_penalty=, apply_filters=, prompt_tokens=, kept_rows=)``.

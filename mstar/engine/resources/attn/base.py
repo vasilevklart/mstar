@@ -744,6 +744,8 @@ class EagerSlotKey(NamedTuple):
     is_decode: bool = False
     # a ring step's (`RingAttentionWrapper`), beside the label's copied one
     ring: bool = False
+    # the second pass of a step with blocks (`AttentionStep.blocks`), beside the label's prefill
+    blocks: bool = False
 
 
 AttentionWrapper = FlashInferPrefillWrapper | FlashInferDecodeWrapper

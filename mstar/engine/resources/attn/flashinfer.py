@@ -30,7 +30,7 @@ from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.context_parallel import KeyRows, OwnTokensKernel, RingAttentionWrapper, SPPlacement
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.keys import fingerprint
-from mstar.engine.resources.kv.plan import KVPlanOutputs
+from mstar.engine.resources.kv.plan import HostLens, KVPlanOutputs
 from mstar.engine.resources.resident_hooks import ANY_REPEATS
 from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.resources.step import SlotLease, StepContext
@@ -48,6 +48,8 @@ if TYPE_CHECKING:
 class FlashInferManager(PlacedAttention):
     supports_split_steps = True
     supports_drop = True
+    # it runs an eager step's `AttentionStep.blocks` (`_plan_blocks`), which a `BlockWindow` read needs
+    reads_blocks = True
 
     def __init__(
         self,
@@ -399,6 +401,12 @@ class FlashInferManager(PlacedAttention):
         refuse_context_only(step, type(self).__name__)
         if self._window_left >= 0 and not step.causal:
             raise ValueError("sliding_window requires causal attention")
+        if step.blocks and (ctx.slot_lease is not None or self._placement is not None or self._shard is not None):
+            # `_plan_blocks` plans a second eager pass over whole rows of this rank's pages
+            raise ValueError(
+                f"attention over KV {self._kv_cache_name!r}: a step with blocks plans eagerly, over a pool no "
+                "placement stripes and on a node whose steps don't split; don't capture its walk"
+            )
         self.reset_default_cursors()
         lease = ctx.slot_lease
         assert not ctx.is_preplan or lease is not None, (
@@ -480,9 +488,68 @@ class FlashInferManager(PlacedAttention):
                 **kwargs,
             )
             laps.lap("wrapper_plan")
+            if step.blocks:
+                wrapper = self._plan_blocks(label, ctx.slot, wrapper, kv_out, step.blocks)
+                laps.lap("blocks_plan")
             plan_states[label] = wrapper
 
         self._preplanned = ctx.is_preplan
+
+    def _plan_blocks(
+        self, label: str, slot: int, rows_wrapper: AttentionWrapper, kv_out, blocks,
+    ) -> "AttentionWrapper | _BlockRows":
+        """The label's plan with its rows' blocks (`AttentionStep.blocks`): each block's queries again, as a row of
+        their own over the row's keys up to the block's end, not causal, the window still bounding them. That pass
+        gives a block query what a `BlockWindow` sees, the keys in (q - window, block end), and its output replaces
+        the first pass's for those queries. Whole pages before a block's first query's window are left out of its
+        row, which shifts its queries and keys alike. The two passes run one after the other on the step's stream, so
+        they share the slot's workspace, which holds only a run's partial outputs."""
+        indptrs = kv_out.cpu_indptrs
+        qo = indptrs.qo_indptr.numpy().astype(np.int64)
+        kv_indptr = indptrs.paged_kv_indptr.numpy().astype(np.int64)
+        indices = indptrs.paged_kv_indices.numpy()
+        page = self._group.page_size
+        if indptrs.kv_lens is not None:
+            lens = np.asarray(indptrs.kv_lens.numpy(), dtype=np.int64)
+        else:
+            pages = np.diff(kv_indptr)
+            lens = np.where(pages > 0, (pages - 1) * page + indptrs.paged_kv_last_page_len.numpy(), 0)
+        rows = kv_out.rows if kv_out.rows is not None else kv_out.views
+        reach = self._window_left
+        block_qo, block_kv, block_pages, block_last, block_lens, queries = [0], [0], [], [], [], []
+        for r, row in enumerate(rows):
+            row_blocks = blocks.get((row.request_id, row.label))
+            if not row_blocks:
+                continue
+            # the keys the row kept before this step's queries
+            before = int(lens[r] - (qo[r + 1] - qo[r]))
+            row_pages = indices[kv_indptr[r]:kv_indptr[r + 1]]
+            for start, end in row_blocks:
+                stop = before + end
+                first = 0 if reach < 0 else max(0, before + start - reach) // page
+                count = -(-stop // page) - first
+                block_qo.append(block_qo[-1] + end - start)
+                block_kv.append(block_kv[-1] + count)
+                block_pages.append(row_pages[first:first + count])
+                block_lens.append(stop - first * page)
+                block_last.append(stop - (first + count - 1) * page)
+                queries.append(np.arange(qo[r] + start, qo[r] + end))
+        if not queries:
+            return rows_wrapper
+        wrapper = self._eager_plan_states.get(key := EagerSlotKey(label=label, slot=slot, blocks=True))
+        if wrapper is None:
+            wrapper = self._eager_plan_states[key] = FlashInferPrefillWrapper(
+                workspace_buffer=self._workspaces.get(label, slot), **self._wrapper_kv_kwargs,
+            )
+        i32 = lambda values: torch.from_numpy(np.asarray(values, dtype=np.int32))  # noqa: E731
+        wrapper.plan(
+            qo_indptr=i32(block_qo), paged_kv_indptr=i32(block_kv),
+            paged_kv_indices=i32(np.concatenate(block_pages)), paged_kv_last_page_len=i32(block_last),
+            kv_lens=i32(block_lens).as_subclass(HostLens), causal=False, dtype=self._dtype,
+            window_left=self._window_left,
+        )
+        rows_index = to_device_nonblocking(torch.from_numpy(np.concatenate(queries)), self._device)
+        return _BlockRows(rows_wrapper, wrapper, rows_index)
 
     ### Submodule-level functionality
     @torch.compiler.disable
@@ -554,6 +621,23 @@ class FlashInferManager(PlacedAttention):
         if o.dtype != q.dtype:
             o = o.to(q.dtype)
         return o
+
+
+class _BlockRows:
+    """A label's plan with blocks (`FlashInferManager._plan_blocks`): every query on the rows' plan, then the blocks'
+    queries, gathered, on the blocks' plan, whose output overwrites theirs."""
+
+    def __init__(self, rows: AttentionWrapper, blocks: FlashInferPrefillWrapper, queries: torch.Tensor):
+        self._rows, self._blocks, self._queries = rows, blocks, queries
+
+    @property
+    def _qo_indptr_buf(self) -> torch.Tensor | None:
+        # each row's last query, which `select_last_hidden` reads, is the rows' plan's
+        return getattr(self._rows, "_qo_indptr_buf", None)
+
+    def run(self, q: torch.Tensor, kv_cache_layer: torch.Tensor) -> torch.Tensor:
+        out = self._rows.run(q, kv_cache_layer)
+        return out.index_copy_(0, self._queries, self._blocks.run(q.index_select(0, self._queries), kv_cache_layer))
 
 
 class _WholeRows(OwnTokensKernel):
