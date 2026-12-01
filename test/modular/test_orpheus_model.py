@@ -147,11 +147,97 @@ def test_no_checkpoint_download_fetches_the_training_state(monkeypatch):
     def fetched(name, call):
         return any(fnmatch(name, p) for p in call["allow_patterns"] or ["*"])
 
-    assert len(calls) == 3
+    # the tokenizer looks in the served checkpoint first ("/snap" has no tokenizer.json, so the
+    # pretrained repo's follows), then checkpoint_path and the LLM load
+    assert [call["repo_id"] for call in calls] == [
+        "canopylabs/orpheus-3b-0.1-ft", orpheus_model.PRETRAINED_TOKENIZER,
+        "canopylabs/orpheus-3b-0.1-ft", "canopylabs/orpheus-3b-0.1-ft",
+    ]
     for call in calls:
         skipped = ["optimizer.bin", "pytorch_model_fsdp.bin", "rng_state_0.pth", "scheduler.pt", "training_args.bin"]
         assert not any(fetched(f, call) for f in skipped), call
         assert fetched("tokenizer.json", call), call
-    for call in calls[1:]:
+    for call in calls[2:]:
         assert all(fetched(f, call) for f in ["config.json", "model.safetensors.index.json",
                                                "model-00001-of-00004.safetensors"]), call
+
+
+def _tokenizer_dir_for(monkeypatch, tmp_path, model_path_hf, hub):
+    """The directory ``OrpheusModel(model_path_hf)`` reads its tokenizer from, and the repos it
+    asked the Hub for. ``hub`` maps a repo id to the snapshot its download returns (a directory
+    under ``tmp_path``) or the exception it raises."""
+    import huggingface_hub
+
+    from mstar.model.orpheus import orpheus_model
+
+    asked, read = [], []
+
+    def snapshot_download(repo_id, **kw):
+        asked.append(repo_id)
+        got = hub[repo_id]
+        if isinstance(got, Exception):
+            raise got
+        return str(got)
+
+    def gated(*a, **kw):
+        raise OSError("401 gated")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", gated)
+    monkeypatch.setattr(orpheus_model.AutoTokenizer, "from_pretrained", lambda src, **k: read.append(src))
+    OrpheusModel(model_path_hf)
+    return read[0], asked
+
+
+def _snapshot(tmp_path, name, tokenizer=True):
+    d = tmp_path / name
+    d.mkdir()
+    if tokenizer:
+        (d / "tokenizer.json").write_text("{}")
+    return d
+
+
+def test_the_tokenizer_comes_from_the_served_checkpoint_when_it_ships_one(monkeypatch, tmp_path):
+    """A checkpoint that ships tokenizer files (the Orpheus fine-tunes ship the pretrained repo's,
+    byte for byte) is the tokenizer's source, so a mirror needs no access to the gated pretrained
+    repo."""
+    from mstar.model.orpheus import orpheus_model
+
+    mirror = _snapshot(tmp_path, "mirror-snapshot")
+    read, asked = _tokenizer_dir_for(monkeypatch, tmp_path, "org/mirror", {"org/mirror": mirror})
+    assert read == str(mirror)
+    assert orpheus_model.PRETRAINED_TOKENIZER not in asked
+
+
+def test_a_local_checkpoint_is_read_in_place(monkeypatch, tmp_path):
+    """A local directory is the tokenizer's source without asking the Hub, also when its relative
+    path is also a Hub repo id."""
+    (tmp_path / "org").mkdir()
+    _snapshot(tmp_path / "org", "repo")
+    monkeypatch.chdir(tmp_path)
+    read, asked = _tokenizer_dir_for(monkeypatch, tmp_path, "org/repo", {})
+    assert read == "org/repo"
+    assert asked == []
+
+
+def test_the_pretrained_tokenizer_serves_a_checkpoint_without_one(monkeypatch, tmp_path):
+    """A checkpoint without tokenizer files, or one the Hub won't give (gated, offline), falls
+    back to the pretrained repo's tokenizer."""
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    from mstar.model.orpheus import orpheus_model
+
+    pretrained = _snapshot(tmp_path, "pretrained-snapshot")
+    weights_only = _snapshot(tmp_path, "weights-only", tokenizer=False)
+    for served, answer in (("org/weights-only", weights_only), ("org/gated", LocalEntryNotFoundError("gated"))):
+        read, asked = _tokenizer_dir_for(
+            monkeypatch, tmp_path, served, {served: answer, orpheus_model.PRETRAINED_TOKENIZER: pretrained})
+        assert read == str(pretrained)
+        assert asked == [served, orpheus_model.PRETRAINED_TOKENIZER]
+
+
+def test_a_local_error_is_not_sent_to_another_repo(monkeypatch, tmp_path):
+    """A cache that can't be written is the served checkpoint's error, not a 401 from the
+    pretrained repo."""
+    with pytest.raises(PermissionError):
+        _tokenizer_dir_for(monkeypatch, tmp_path, "org/mirror", {"org/mirror": PermissionError("read-only cache")})
