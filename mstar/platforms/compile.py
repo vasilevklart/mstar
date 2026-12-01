@@ -178,6 +178,14 @@ class PerShapeInductor:
     def __init__(self, mode: str | None = None, options: dict[str, Any] | None = None):
         self._inductor = torch._TorchCompileInductorWrapper(mode, options, None)
 
+    # Dynamo shares a frame's compiled entries between equal backends, as it does between torch.compile's own
+    # Inductor backends of one config: a frame several capture configs run is traced once for all of them.
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, PerShapeInductor) and self._inductor == other._inductor
+
+    def __hash__(self) -> int:
+        return hash(tuple(sorted((key, repr(value)) for key, value in self._inductor.config.items())))
+
     def __call__(self, gm: torch.fx.GraphModule, example_inputs: list[Any]) -> Callable[..., Any]:
         sizes = [i for i, value in enumerate(example_inputs) if isinstance(value, torch.SymInt)]
         if not sizes or not _sizes_cover_shapes(example_inputs):
