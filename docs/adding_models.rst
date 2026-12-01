@@ -2035,7 +2035,7 @@ methods are:
    ``marks_dynamic_dims = True`` and compiles as any other submodule. A captured forward is
    traced once with its sizes symbolic and compiled per bucket with them constant, so
    Dynamo traces it again only where its Python reads a bucket's size or a per-request
-   list (a length, a branch, a loop). The engine raises
+   list (a length, a branch, a loop). For frames that do, the engine raises
    the recompile limit around a node's compiled calls, past ``MSTAR_RECOMPILE_LIMIT``, to
    hold an entry per bucket its compiled captures take (each batch size and token count);
    a submodule whose frames keep several entries per bucket (GLM-5.2's decoder layers are

@@ -145,18 +145,22 @@ def compiled(fn: Callable[..., Any], dynamic_args: tuple[int, ...] = ()) -> Call
 
     ``dynamic_args`` are the positional tensor args whose dim 0 (a step's token
     count) is marked dynamic on every call, so ``fn`` compiles once for every
-    count with its other dims static. Marked per call, since a call inside a
-    captured forward inherits the runner's ``dynamic=False``, which would
-    otherwise compile it once per bucket."""
+    count with its other dims static. ``dynamic=False`` pinned and the marks set
+    per call, since a call inside a captured forward would otherwise take the
+    runner's dynamic shapes (`compile_per_shape`) and compile with every dim
+    symbolic."""
     options = deterministic_inductor_options()
-    run = with_inductor_overrides(torch.compile(fn, options=options or None))
+    run = with_inductor_overrides(torch.compile(fn, dynamic=False, options=options or None))
     if not dynamic_args:
         return run
+    from torch.fx.experimental import _config as fx_config
 
     def call(*args):
         for i in dynamic_args:
             torch._dynamo.maybe_mark_dynamic(args[i], 0)
-        return run(*args)
+        # torch's default, which `compile_per_shape` turns off around the forward that calls this
+        with fx_config.patch(use_duck_shape=True):
+            return run(*args)
 
     return call
 
@@ -172,7 +176,12 @@ def compile_per_shape(
     capture can't do. Without duck shapes for the same reason: dims equal at the first trace would share a symbol, and
     a shape where they differ would trace the frame again. Floats and modules' ints stay constants, as a static
     compile has them: an unspecialized float reaches an op as a tensor's item, which an op taking a float can't
-    guard on, and a module's sizes symbolic would only slow every trace.
+    guard on, and a module's sizes symbolic would only slow every trace. A ``torch.compile`` the forward calls inside
+    an eager region inherits all of this, so it pins its own (`compiled`).
+
+    A frame traced again for a later shape (a guard on a size the first trace specialized) can take an earlier
+    shape from the trace that compiled it; a capture of that shape is then refused, as a recompile is, and the
+    bucket runs eagerly.
     """
     from torch.fx.experimental import _config as fx_config
 
@@ -218,7 +227,10 @@ class PerShapeInductor:
 
     def __call__(self, gm: torch.fx.GraphModule, example_inputs: list[Any]) -> Callable[..., Any]:
         sizes = [i for i, value in enumerate(example_inputs) if isinstance(value, torch.SymInt)]
-        if not sizes or not _sizes_cover_shapes(example_inputs):
+        if not sizes:
+            return self._inductor(gm, example_inputs)
+        if not _sizes_cover_shapes(example_inputs):
+            logger.warning("a graph's shapes use symbols it takes no input for; compiled with symbolic sizes")
             return self._inductor(gm, example_inputs)
         compiled: dict[tuple[int, ...], Callable[..., Any]] = {}
 
@@ -241,8 +253,8 @@ class PerShapeInductor:
 
         if torch._dynamo.eval_frame._stance.stance == "fail_on_recompile":
             raise RuntimeError(
-                "a compiled forward met a new shape where recompiling is refused (inside an accelerator graph "
-                "capture); its warm-up should have compiled it"
+                "a compiled forward met a shape its trace has not compiled where recompiling is refused (inside an "
+                "accelerator graph capture): its warm-up didn't run it, or a later trace of the frame took it"
             )
         with torch._guards.tracing(torch._guards.TracingContext(FakeTensorMode(shape_env=ShapeEnv()))):
             # compile_fx may mutate the graph it is given

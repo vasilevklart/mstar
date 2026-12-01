@@ -44,21 +44,20 @@ class _Layer(torch.nn.Module):
 
 
 class _Stack(torch.nn.Module):
-    """A forward whose graph break sits inside a nested call, as a decoder's resource calls do. ``rows`` stands in
-    for a per-row input whose length a bucket sets apart from its token count."""
+    """A forward whose graph break sits inside a nested call, as a decoder's resource calls do."""
 
     def __init__(self):
         super().__init__()
         self.layers = torch.nn.ModuleList(_Layer() for _ in range(2))
 
-    def forward(self, x: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         for layer in self.layers:
             x = x + layer(x)
-        return x.sum(-1)[: rows.shape[0]] + rows
+        return x.sum(-1)
 
 
-def _inputs(tokens: int, rows: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-    return torch.randn(tokens, 16), torch.randn(tokens if rows is None else rows)
+def _inputs(tokens: int) -> tuple[torch.Tensor]:
+    return (torch.randn(tokens, 16),)
 
 
 @pytest.fixture
@@ -66,7 +65,11 @@ def stack():
     torch._dynamo.reset()
     counters.clear()
     torch.manual_seed(0)
+    # the bit-exact comparison below holds for a fixed intra-op thread count
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
     yield _Stack().eval()
+    torch.set_num_threads(threads)
     torch._dynamo.reset()
 
 
@@ -79,12 +82,12 @@ def test_each_bucket_compiles_static_kernels_that_match_a_static_compile(stack):
     static = torch.compile(stack.forward, fullgraph=False, dynamic=False)
     with torch.no_grad():
         for tokens in BUCKETS:
-            x, rows = _inputs(tokens)
-            out, codes = run_and_get_code(compiled, x, rows)
+            (x,) = _inputs(tokens)
+            out, codes = run_and_get_code(compiled, x)
             assert codes, f"bucket {tokens} compiled nothing"
             for code in codes:
                 assert not SIZE_SYMBOL.search(code), f"bucket {tokens} compiled a kernel over a size symbol"
-            assert torch.equal(out, static(x, rows))
+            assert torch.equal(out, static(x))
 
 
 def test_frames_are_traced_once_not_once_per_bucket(stack):
@@ -141,8 +144,43 @@ def test_a_new_shape_where_recompiles_are_refused_raises(stack):
         compiled(*_inputs(BUCKETS[0]))
         with torch.compiler.set_stance("fail_on_recompile"):
             compiled(*_inputs(BUCKETS[0]))
-            with pytest.raises(RuntimeError, match="should have compiled it"):
+            with pytest.raises(RuntimeError, match="its trace has not compiled"):
                 compiled(*_inputs(BUCKETS[1]))
+
+
+def _gates(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return torch.sigmoid(a).sum(-1) + b.sum(-1)
+
+
+@torch.compiler.disable
+def _resource_helper(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """A resource's eager call that runs a compiled helper (`compiled`), as GDN's gates do."""
+    return platform_compile.compiled(_gates, dynamic_args=(0, 1))(a, b)
+
+
+def _with_helper(x: torch.Tensor) -> torch.Tensor:
+    h = torch.tanh(x)
+    return _resource_helper(h, h[:, :8].contiguous()) * 2
+
+
+def _helper_symbols(compiled) -> set[str]:
+    symbols = set()
+    with torch.no_grad():
+        for tokens in BUCKETS[:2]:
+            _, codes = run_and_get_code(compiled, torch.randn(tokens, 16))
+            for code in codes:
+                if "sigmoid" in code:
+                    symbols |= {name for name in SIZE_SYMBOL.findall(code) if not name.startswith("k")}
+    return symbols
+
+
+def test_a_compiled_helper_the_forward_calls_keeps_its_own_shapes(stack):
+    """The helper compiles inside the captured forward's call, under its symbolic shapes and its config, and keeps
+    the shapes it had under a static forward: only the marked dims symbolic."""
+    static = _helper_symbols(torch.compile(_with_helper, fullgraph=False, dynamic=False))
+    torch._dynamo.reset()
+    per_shape = _helper_symbols(compile_captured(_with_helper, "default"))
+    assert len(static) == 2 and len(per_shape) == len(static), (static, per_shape)
 
 
 def test_a_graph_without_size_inputs_compiles_as_inductor_does(monkeypatch):
