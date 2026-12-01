@@ -31,7 +31,7 @@ def _sms(device: torch.device) -> int:
 
 
 # how a program finds its picks' slots: given in `slots`, from positions a selection names, or a window's positions
-_SLOTS, _PICKS, _WINDOW = 0, 1, 2
+_SLOTS, _PICKS, _WINDOW = tl.constexpr(0), tl.constexpr(1), tl.constexpr(2)
 
 
 @triton.jit
