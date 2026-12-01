@@ -172,10 +172,16 @@ class PagedKVConfig(KVConfig):
         A page of either group is the same bytes, so both draw from one arena: with F full and
         S sliding layers, a page holds ``tokens_per_page`` tokens of the full layers or
         ``tokens_per_page·F/S`` of the sliding ones. Derived, it is (S/g)·k, g = gcd(F, S), for
-        the smallest k that puts at least MIN_GROUP_PAGE tokens in a page of either group."""
+        the smallest k that puts at least MIN_GROUP_PAGE tokens in a page of either group.
+
+        Where ``layers`` is every layer the pool has one group, the window's, in pages of
+        ``tokens_per_page``: its retention (`keeps_window`) releases what falls out of the
+        window at each commit, as a later group's does."""
         full = tuple(i for i in range(self.num_layers) if i not in layers)
         if layers and not full:
-            raise ValueError("every layer keeps a window; a pool keeps one only beside layers that keep every token")
+            page = DEFAULT_PAGE_SIZE if self.page_size is None else self.page_size
+            self.groups = self._kept_groups = (KVGroup(tuple(layers), page, _window_retention(window, page)),)
+            return
         if self.page_size is not None:
             tokens = self.page_size
         elif layers:
@@ -193,9 +199,14 @@ class PagedKVConfig(KVConfig):
                     f"pages; use a multiple of {step}"
                 )
             page = tokens * len(full) // len(layers)
-            # the window in whole pages: a stream releases its front pages past it at commit
-            groups += (KVGroup(tuple(layers), page, RetentionPolicy(context_budget=-(-window // page) * page)),)
+            groups += (KVGroup(tuple(layers), page, _window_retention(window, page)),)
         self.groups = self._kept_groups = groups
+
+    @property
+    def keeps_window(self) -> bool:
+        """Whether a group of the pool keeps only a window (`keep_window`): beside a group that
+        keeps every token, or as the pool's one group."""
+        return any(group.retention is not None for group in self.groups)
 
     @property
     def tokens_per_page(self) -> int:
@@ -281,6 +292,11 @@ class PagedKVConfig(KVConfig):
         tokens; its retention (whole unplaced pages) still keeps the window. From the groups
         ``keep_window`` derived, so it can run again."""
         kept = self._kept_groups
+        if kept[0].retention is not None:
+            raise ValueError(
+                f"KV {pool!r}: context_parallel stripes the pool's first group over its partners, and every "
+                "layer of this pool keeps a window, which a stripe of it can't attend; turn context_parallel off"
+            )
         for group in kept[1:]:
             if group.page_size % size:
                 raise ValueError(
@@ -324,11 +340,9 @@ class PagedKVConfig(KVConfig):
 
     def stream_pages(self, layout: "StreamLayout", caps: Mapping[str, int]) -> int:
         """The most arena pages a stream laid out as ``layout`` holds at ``caps``: its pages in
-        every group, each window group's under that group's retention."""
-        first, *later = self.groups
-        return layout.pages(caps, first.page_size) + sum(
-            layout.pages(caps, group.page_size, group.retention) for group in later
-        )
+        every group, each window group's under that group's retention. A first group without
+        one counts under the layout's own."""
+        return sum(layout.pages(caps, group.page_size, group.retention) for group in self.groups)
 
     def capacity_problem(
         self, spec: "KVSpec", requests: int, request: "KVReqConfig | None",
@@ -963,12 +977,22 @@ class RetentionPolicy:
 
     def max_pages(self, page_size: int, step: int = 0) -> int:
         """The most pages of ``page_size`` a stream under this policy holds, with a step of
-        ``step`` tokens past its prefix. `KVManager._apply_retention` leaves less than a page over
-        the budget, so the window peaks at the protected prefix plus the budget, or at the prefix
-        rounded up to a page if that is larger, plus a page of overrun and the step."""
+        ``step`` tokens past its prefix: what it `holds` after a commit, and the step."""
+        return -(-(self.holds(page_size) + step) // page_size)
+
+    def holds(self, page_size: int) -> int:
+        """The most tokens, in pages of ``page_size``, a stream under this policy holds after a
+        commit. `KVManager._apply_retention` leaves less than a page over the budget, so the
+        window peaks at the protected prefix plus the budget, or at the prefix rounded up to a
+        page if that is larger, plus a page of overrun."""
         prefix = self.protected_prefix
-        window = max(prefix + self.context_budget, -(-prefix // page_size) * page_size)
-        return -(-(window + page_size - 1 + step) // page_size)
+        return max(prefix + self.context_budget, -(-prefix // page_size) * page_size) + page_size - 1
+
+
+def _window_retention(window: int, page_size: int) -> RetentionPolicy:
+    """A window group's retention (`PagedKVConfig.keep_window`): the window in whole pages, so a
+    stream releases the pages wholly before it at each commit and keeps every key it reads."""
+    return RetentionPolicy(context_budget=-(-window // page_size) * page_size)
 
 
 @dataclass(frozen=True)
@@ -1020,29 +1044,44 @@ class StreamLayout:
         self, caps: Mapping[str, int], page_size: int, retention: "RetentionPolicy | None" = None,
     ) -> int:
         """The most pages the stream can hold, where ``caps`` gives each growth loop's iterations;
-        under ``retention`` (the layout's own where None), its window with the largest step past
-        the prefix."""
+        under ``retention`` (the layout's own where None), the most any one step holds: what the
+        stream held when it began, at most what retention `holds` after a commit, and the step.
+
+        A growth loop may run before a span, so a step's start counts every grown slot, except
+        the first step's: the stream holds nothing before its first write."""
         if retention is None:
             retention = self.retention
-        peak, end = self.slots(caps) + self.scratch, 0
+        total = self.slots(caps)
+        peak, end = total + self.scratch, 0
         for span in self.spans:
             peak = max(peak, end + span.scratch)
             end += span.length
         pages = -(-peak // page_size)
         if retention is None:
             return pages
-        prefix = retention.protected_prefix
-        step, start, end, scratch = self.scratch, 0, 0, 0
-        for span in self.spans:
+        holds, grown = retention.holds(page_size), total - end
+        need, start, end, scratch, held = self._past_spans(total, grown, holds), 0, 0, 0, 0
+        for i, span in enumerate(self.spans):
             # One step writes a span that opens a step and every span after it that doesn't.
-            if span.opens_step:
-                start, scratch = end, 0
+            if span.opens_step and i:
+                start, scratch, held = end, 0, min(end + grown, holds)
             scratch = max(scratch, end - start + span.scratch)
             end += span.length
-            if max(end, start + scratch) > prefix:
-                step = max(step, end - start, scratch)
-        step = max([step, *(slots for _, slots in self.growth)])
-        return min(pages, retention.max_pages(page_size, step))
+            need = max(need, held + max(end - start, scratch))
+        return min(pages, -(-need // page_size))
+
+    def pages_past_spans(self, caps: Mapping[str, int], page_size: int, retention: "RetentionPolicy") -> int:
+        """The most pages a step after the spans holds under ``retention``: a growth loop's, or a
+        non-committing step's scratch, each on what retention `holds` after a commit."""
+        total = self.slots(caps)
+        grown = total - sum(span.length for span in self.spans)
+        return -(-self._past_spans(total, grown, retention.holds(page_size)) // page_size)
+
+    def _past_spans(self, total: int, grown: int, holds: int) -> int:
+        need = min(total, holds) + self.scratch
+        for _, slots in self.growth if grown else ():
+            need = max(need, min(total - slots, holds) + slots)
+        return need
 
 
 @dataclass(frozen=True)

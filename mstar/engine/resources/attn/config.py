@@ -178,8 +178,9 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
     """Pool ``name``'s groups (`PagedKVConfig.keep_window`), from the attentions over it whose
     ``sliding_window`` is shorter than its ``max_seq_len`` (a longer one keeps every token),
     and what about them no pool can serve, before anything builds or sizes from it; a pool
-    with a problem keeps every token. A pool that keeps a window doesn't prefix cache yet, so
-    its ``prefix_cache`` goes off. Run by `KVSpec.derive`."""
+    with a problem keeps every token. The window's layers may be some of the pool's, beside
+    layers another attention reads whole, or all of them. A pool that keeps a window doesn't
+    prefix cache yet, so its ``prefix_cache`` goes off. Run by `KVSpec.derive`."""
     readers = {key: spec for key, spec in specs.items()
                if isinstance(spec, (AttentionSpec, CrossAttentionSpec)) and spec.config.kv_cache == name}
     paged = isinstance(cfg, PagedKVConfig) and cfg.layout == KVLayout.NHD
@@ -211,6 +212,15 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
             problems.append(f"keeps one window, not the {windows} its attentions declare")
         if not reads_full and len(window_of) < cfg.num_layers:
             problems.append("keeps every token of the layers outside its window, which no attention reads")
+        if len(window_of) == cfg.num_layers:
+            # the pool's one group keeps the window (`keep_window`)
+            if reads_full:
+                problems.append("keeps a window of every layer, and an attention over it reads every token")
+            if getattr(cfg, "context_parallel", False):
+                problems.append(
+                    "keeps a window of every layer, which context_parallel would stripe over its partners; "
+                    "turn context_parallel off"
+                )
         for key, reader in readers.items():
             if isinstance(reader, CrossAttentionSpec):
                 problems.append(f"keeps a window, whose pages cross attention {key!r} doesn't read")

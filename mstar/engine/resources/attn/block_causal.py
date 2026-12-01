@@ -192,7 +192,7 @@ class BlockCausalAttentionManager:
     @classmethod
     def build(cls, spec, info):
         kv_config = info.dependency(spec.config.kv_cache).config
-        if not isinstance(kv_config, PagedKVConfig) or len(kv_config.groups) > 1:
+        if not isinstance(kv_config, PagedKVConfig) or kv_config.keeps_window:
             raise TypeError(f"block-causal attention needs a plain paged KV, not {spec.config.kv_cache!r}'s config")
         kv_config.shard(info.head_shards)
         return FlashInferBlockCausalManager(

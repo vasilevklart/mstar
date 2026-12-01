@@ -24,14 +24,18 @@ from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.arena import new_page_arena
 from mstar.engine.resources.kv.cache import KVCache
 from mstar.engine.resources.kv.config import (
+    KVGroup,
+    KVReqConfig,
     KVSpec,
     KVStep,
     PagedKVConfig,
+    PrefixSpan,
     RetentionPolicy,
+    StreamLayout,
     opening_prefix_caches,
 )
 from mstar.engine.resources.kv.cpu_page_pool import CPUPagePool
-from mstar.engine.resources.kv.manager import KVManager
+from mstar.engine.resources.kv.manager import KVManager, RoomMark
 from mstar.engine.resources.kv.plan import SINK_PAGE
 from mstar.engine.resources.kv.prefix_index import PrefixIndex
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
@@ -577,3 +581,151 @@ def test_window_pool_refusals_and_tp_offload(monkeypatch) -> None:
         joint_comm_group=SimpleNamespace(rank=0, world_size=2),
         config=dict(num_qo_heads=2, prefix_cache_tp=True, cpu_offload_pages=4),
     )
+
+
+# --- every layer slides: the pool's one group keeps the window --------------
+
+
+def _window_only_manager(max_num_pages: int = 32, **kw) -> KVManager:
+    """Three layers, every one read through a window of WINDOW: one group, in pages of PS."""
+    cfg = PagedKVConfig(num_layers=3, num_kv_heads=1, head_dim=4, max_seq_len=4096,
+                        max_num_pages=max_num_pages, page_size=PS)
+    resolve_spec_dependencies([
+        KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg),
+        AttentionSpec(resource_key="local", nodes={"LLM"},
+                      config=AttentionConfig("kv", sliding_window=WINDOW, layers=(0, 1, 2))),
+    ])
+    return KVManager(
+        cfg=cfg, name="kv", joint_comm_group=None,
+        transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
+        device=torch.device("cpu"), dtype=torch.float32, **kw,
+    )
+
+
+def test_a_pool_whose_every_layer_slides_keeps_only_the_window() -> None:
+    """Every layer of the pool reads through the window (Gemma 4's sliding pool, beside its
+    global layers' own pool): its one group keeps about the window, the newest tokens, and
+    what falls out goes back to the pool at each commit."""
+    m = _window_only_manager()
+    assert m.config.groups == (KVGroup((0, 1, 2), PS, RetentionPolicy(context_budget=2 * PS)),)
+    assert m.config.keeps_window and not m.config.prefix_cache
+    free = m._arena.num_free
+    m.ingest_request("r")
+    total = 50
+    _grow_writing(m, "r", 0, total)
+    for _ in range(30):
+        _grow_writing(m, "r", total, 1)
+        total += 1
+        st = _stream(m, "r")
+        assert 2 * PS <= st.stored_len < 3 * PS
+        assert st.released + st.stored_len == total
+        assert len(st.page_indices) == -(-st.stored_len // PS)
+        m.assert_pages_conserved()
+    for layer in range(3):
+        assert _held_positions(m, st, layer, PS) == list(range(st.released, total))
+    m.remove_request("r")
+    assert m._arena.num_free == free
+
+
+def test_a_window_releases_alike_on_the_arena_path_and_the_row_path(monkeypatch) -> None:
+    """A step with nothing to index or check commits its rows in one arena call
+    (`PageArena.commit_rows`), and a window over every layer then releases on those rows as the
+    per-row path does; a padding row holds nothing and releases nothing."""
+    def run(debug: bool) -> list:
+        monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", debug)
+        m = _window_only_manager(max_num_pages=64)
+        rids = ("a", "b", "c")
+        for rid in rids:
+            m.ingest_request(rid)
+        seen = []
+        for i in range(40):
+            # prompts of 50, 7 and 30 in chunks of up to 20, then one token a step
+            spans = [min(20, max(1, n - 20 * i)) for n in (50, 7, 30)]
+            step = KVStep(segments=(*(Segment(r, "main", n) for r, n in zip(rids, spans, strict=True)),
+                                    Segment("pad", "main", 3)))
+            ctx = _ctx(*rids)
+            ctx.set_padded_rids((*rids, "pad"))
+            assert m.admit(step, ctx).ok
+            m.plan(step, ctx)
+            m.commit(step, ctx)
+            seen.append([(st.stored_len, st.released, st.page_indices.tolist())
+                         for st in (_stream(m, r) for r in rids)])
+        m.assert_pages_conserved()
+        return seen
+
+    assert run(debug=False) == run(debug=True)
+
+
+def test_a_window_over_every_layer_survives_offload_and_reload() -> None:
+    m = _window_only_manager()
+    m._cpu_pool = _CopyingPool()
+    m.ingest_request("r")
+    _grow_writing(m, "r", 0, 50)
+    st = _stream(m, "r")
+    kept, held = (st.stored_len, st.released), len(st.pages())
+    expected = [_held_positions(m, st, layer, PS) for layer in range(3)]
+    assert m.offload("r") == held
+    m.kv_cache.tensor.fill_(-1)
+    assert m.reload("r")
+    assert (st.stored_len, st.released) == kept
+    assert [_held_positions(m, st, layer, PS) for layer in range(3)] == expected
+    # and the window goes on releasing from where it was
+    for total in range(50, 60):
+        _grow_writing(m, "r", total, 1)
+    assert st.released + st.stored_len == 60 and st.stored_len < 3 * PS
+    assert _held_positions(m, st, 2, PS) == list(range(st.released, 60))
+    m.assert_pages_conserved()
+
+
+def test_a_window_over_every_layer_refuses_what_it_cant_keep() -> None:
+    with pytest.raises(ValueError, match="reads this pool"):
+        _window_only_manager(needs_remote_transfer=True)
+    m = _window_only_manager()
+    m.ingest_request("r")
+    _grow(m, "r", "main", 4)
+    free = m._arena.num_free
+    for step in (
+        KVStep(segments=(Segment("r", "main", 4),), pre_forks=(("main", "other"),)),
+        # a step's own retention would release the same pages by another budget
+        KVStep(segments=(Segment("r", "main", 4),), retention={("r", "main"): RetentionPolicy(PS)}),
+    ):
+        outcome = m.admit(step, _ctx("r"))
+        assert not outcome.ok and outcome.reason.terminal
+        assert m._arena.num_free == free
+    # a rewind past a commit's release would leave the window short
+    with pytest.raises(NotImplementedError):
+        m.correct_len("r", "main", -1)
+    assert m.resident_refusal() is not None
+    # a placement by position would stripe the window's one group
+    with pytest.raises(ValueError, match="context_parallel"):
+        m.config.placed_groups("kv", 2)
+
+
+@pytest.mark.parametrize("every_layer", [True, False])
+def test_a_guaranteed_window_keeps_room_for_its_cycle(every_layer) -> None:
+    """Past its prompt a window's allotment drops to what it holds, but not below what its growth
+    cycles through: a page more than it holds right after a release, until the next commit frees
+    one. Dropped to what it held, a guaranteed request then took that page from the room, which
+    another request could have taken, at the first decode step that crossed a page."""
+    m = _window_only_manager(max_num_pages=40) if every_layer else _window_manager(max_num_pages=40)
+    m.local_loops = frozenset({"loop"})
+    # no moves, so `a` lends nothing of what it hasn't written
+    m.moves = False
+    prompt = StreamLayout(spans=(PrefixSpan(64, 64, "walk"),), growth=(("loop", 1),))
+    # no host pool and no rebuild: `a` reserves what it grows into
+    m.ingest_request("a", KVReqConfig(kv_layout={"main": prompt}, loop_caps={"loop": 40}, rebuildable=False))
+    assert m.ask("a", "LLM", "walk") is not None and "a" in m._guaranteed
+    assert m.reserve("a", "LLM", "walk", None) is None
+    allotment = m._allotments["a"]
+    for i, span in enumerate((64, *[1] * 40)):
+        _grow(m, "a", "main", span)
+        assert len(_stream(m, "a").pages()) <= allotment.pages, "a guaranteed request held more than its allotment"
+        m.assert_pages_conserved()
+        if every_layer and not i:
+            # so a request asking for every free page waits, rather than take the page `a` cycles through
+            pages = m._arena.num_free
+            other = StreamLayout(spans=(PrefixSpan(pages * PS, pages * PS, "walk"),), growth=(("loop", 1),))
+            m.ingest_request("b", KVReqConfig(kv_layout={"main": other}, loop_caps={"loop": 1}))
+            m.ask("b", "LLM", "walk")
+            assert isinstance(m.reserve("b", "LLM", "walk", None), RoomMark)
+    assert _stream(m, "a").group(m._layer_group[2]).released > 0

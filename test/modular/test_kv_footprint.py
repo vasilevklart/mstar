@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import random
+
 import torch
 
 from mstar.communication.tensors import LocalTransferEngine
+from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec
 from mstar.engine.resources.kv.config import (
+    KVSpec,
     KVStep,
     PagedKVConfig,
     PrefixSpan,
@@ -14,19 +18,27 @@ from mstar.engine.resources.kv.config import (
 )
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
+from mstar.engine.resources.spec import resolve_spec_dependencies
 from mstar.engine.resources.step import Segment, StepContext
 from mstar.engine.windowing import WindowSchedule
 
 PS = 8
 
 
-def _manager() -> KVManager:
+def _manager(window: int | None = None) -> KVManager:
+    """One layer; with ``window``, read through it, so the pool's one group keeps it."""
+    cfg = PagedKVConfig(
+        num_layers=1, num_kv_heads=1, head_dim=4, max_seq_len=512 * PS,
+        max_num_pages=512, page_size=PS,
+    )
+    if window is not None:
+        resolve_spec_dependencies([
+            KVSpec(resource_key="kv", nodes={"w"}, config=cfg),
+            AttentionSpec(resource_key="attn", nodes={"w"},
+                          config=AttentionConfig("kv", sliding_window=window, layers=(0,))),
+        ])
     return KVManager(
-        cfg=PagedKVConfig(
-            num_layers=1, num_kv_heads=1, head_dim=4, max_seq_len=512 * PS,
-            max_num_pages=512, page_size=PS,
-        ),
-        name="kv", joint_comm_group=None,
+        cfg=cfg, name="kv", joint_comm_group=None,
         transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
         device=torch.device("cpu"), dtype=torch.float32,
     )
@@ -124,6 +136,52 @@ def test_a_window_holds_every_span_its_one_step_writes():
     split = StreamLayout(spans=spans, growth=(("decode_loop", 1),))
     whole = StreamLayout(spans=_spans(sum(lengths)), growth=(("decode_loop", 1),))
 
-    assert split.pages(caps, 16, policy) == whole.pages(caps, 16, policy) == 197, (
+    # the step's 191 pages, on none, since it is the stream's first
+    assert split.pages(caps, 16, policy) == whole.pages(caps, 16, policy) == 191, (
         "the window group would hold fewer pages than the step that writes the prompt"
     )
+
+
+def test_a_window_group_never_outgrows_its_footprint():
+    """A pool whose layers all keep a window releases at every commit, so a step holds what it
+    writes on top of what the last commit kept, however a prompt's steps are chunked."""
+    rng = random.Random(0)
+    for case in range(300):
+        window = rng.choice((3, 8, 13, 24, 40))
+        kv = _manager(window)
+        retention = kv.config.groups[0].retention
+        kv.ingest_request("r")
+        lengths = [rng.randint(1, 60) for _ in range(rng.randint(1, 4))]
+        spans = tuple(PrefixSpan(n, n, "w", opens_step=not i or rng.random() < 0.5) for i, n in enumerate(lengths))
+        slots, cap = rng.choice((1, 2)), rng.randint(0, 30)
+        layout = StreamLayout(spans=spans, growth=(("loop", slots),))
+        peak = 0
+        for step in layout.steps():
+            left = sum(span.length for span in step)
+            while left:
+                chunk = rng.randint(1, left)
+                peak = max(peak, _grow(kv, "r", chunk))
+                left -= chunk
+        for _ in range(cap):
+            peak = max(peak, _grow(kv, "r", slots))
+        footprint = layout.pages({"loop": cap}, PS, retention)
+        assert peak <= footprint, f"case {case}: {layout} at cap {cap} held {peak} pages, past {footprint}"
+
+
+def test_a_window_group_counts_its_prompt_on_nothing():
+    """The stream's first step starts on no tokens, so a prompt about as long as the window is
+    counted at what it writes, not at the window plus it: Gemma 4's 1,040-token prompt and 256
+    decode steps hold 9 pages of 128 under a 1,024-token window, not the 11 every token takes."""
+    layout = StreamLayout(spans=_spans(1040), growth=(("decode_loop", 1),))
+    window = RetentionPolicy(context_budget=1024)
+    assert layout.pages({"decode_loop": 256}, 128) == 11
+    assert layout.pages({"decode_loop": 256}, 128, window) == 9
+    # and a page past its peak at most, run through a pool that keeps the window
+    kv = _manager(24)
+    retention = kv.config.groups[0].retention
+    kv.ingest_request("r")
+    peak = _grow(kv, "r", 30)
+    for _ in range(40):
+        peak = max(peak, _grow(kv, "r", 1))
+    layout = StreamLayout(spans=_spans(30), growth=(("decode_loop", 1),))
+    assert 0 <= layout.pages({"decode_loop": 40}, PS, retention) - peak <= 1

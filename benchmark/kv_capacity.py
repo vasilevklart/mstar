@@ -61,9 +61,9 @@ def kv_configs(config, model_path=None):
         kwargs["model_path_hf"] = model_path
     specs = serving_resources(get_model_class(serving["model"])(**kwargs), serving)
     sliding = [s for s in specs if isinstance(s, KVSpec) and isinstance(s.config, PagedKVConfig)
-               and len(s.config.groups) > 1]
+               and s.config.keeps_window]
     if len(sliding) != 1:
-        raise ValueError(f"{config} declares {len(sliding)} paged KV pools with full and sliding layers, not one")
+        raise ValueError(f"{config} declares {len(sliding)} paged KV pools with sliding layers, not one")
     (spec,) = sliding
     cfg = spec.config
     # A copy declares what the pool did and keeps every token, since the pool derives its window

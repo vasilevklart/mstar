@@ -113,7 +113,7 @@ def aiter_paged_refusal(spec: AttentionSpec, kv_config: KVConfig, info: EngineRe
     (``supports_split_steps``, ``sp_split_ranks``), or an ``sm_scale``. ``AUTO`` on ROCm is
     FlashInfer for these, so only a config naming ``aiter`` meets the engine's refusal."""
     paged = isinstance(kv_config, PagedKVConfig)
-    if spec.config.sliding_window is not None or (paged and len(kv_config.groups) > 1):
+    if spec.config.sliding_window is not None or (paged and kv_config.keeps_window):
         return "a sliding window"
     if paged and kv_config.context_parallel:
         return "a context-parallel pool"
@@ -333,7 +333,7 @@ class AttentionManager(AttentionResource):
         # the KV resource's own config, not a copy; per-rank head counts, and
         # `shard` is idempotent so both builders can call it
         kv_config = info.dependency(spec.config.kv_cache).config
-        windowed = isinstance(kv_config, PagedKVConfig) and len(kv_config.groups) > 1
+        windowed = isinstance(kv_config, PagedKVConfig) and kv_config.keeps_window
         # AUTO on ROCm picks by the cache's page size and by what AITER can't serve, once, so a
         # declared window or scale resolves to FlashInfer before `_refuse_unread` reads it
         flashinfer_for = None

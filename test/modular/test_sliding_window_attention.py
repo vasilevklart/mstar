@@ -282,8 +282,8 @@ class SlidingWindowTests(unittest.TestCase):
         layout = StreamLayout(spans=(PrefixSpan(48, 48, "walk"),), growth=(("loop", 1),))
         self.assertEqual(cfg.request_pages, 17)
         self.assertEqual(KVReqConfig(kv_layout={"main": layout}).pages(None, {"loop": 0}, cfg), 9)
-        # the window's pages peak at its budget plus the prompt's step, while the full layer's grow
-        self.assertEqual(KVReqConfig(kv_layout={"main": layout}).pages(None, {"loop": 32}, cfg), 5 + 8)
+        # the window's pages peak at the prompt's step, which starts on none, while the full layer's grow
+        self.assertEqual(KVReqConfig(kv_layout={"main": layout}).pages(None, {"loop": 32}, cfg), 5 + 6)
         self.enterContext(patch.object(manager_mod, "_DEBUG_ASSERTS", True))
         kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None,
                        transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
@@ -382,7 +382,10 @@ class SlidingWindowTests(unittest.TestCase):
             ("a layer declared twice", [local, full, attn("other", sliding_window=WINDOW, layers=(2,))], {}),
             ("a layer past the pool", [attn("local", sliding_window=WINDOW, layers=(1, 3)), full], {}),
             ("two windows", [local, full, attn("other", sliding_window=16, layers=(0,))], {}),
-            ("a window of every layer", [attn("local", sliding_window=WINDOW, layers=(0, 1, 2)), full], {}),
+            ("a window of every layer beside a full reader",
+             [attn("local", sliding_window=WINDOW, layers=(0, 1, 2)), full], {}),
+            ("a window of every layer, placed by position",
+             [attn("local", sliding_window=WINDOW, layers=(0, 1, 2))], dict(context_parallel=True)),
             ("a window without layers", [attn("local", sliding_window=WINDOW), full], {}),
             ("full layers no attention reads", [local], {}),
             ("another backend", [local, attn("full", backend=AttnBackend.DENSE)], {}),
@@ -398,6 +401,37 @@ class SlidingWindowTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertTrue(derive_kv_groups("kv", cfg, specs))
                 self.assertEqual(len(cfg.groups), 1)
+
+    def test_a_window_over_every_layer_keeps_only_the_window(self):
+        """A pool whose every layer is read through the window (Gemma 4's sliding pool, beside its
+        global layers' own pool), by one attention or several: its one group keeps the window, in
+        pages of its page size, and the attentions build over it and capture rows of a window each."""
+        from mstar.engine.resources.attn.base import captured_page_capacity
+        from mstar.engine.resources.kv.config import RetentionPolicy
+
+        def pool():
+            return PagedKVConfig(num_layers=3, num_qo_heads=4, num_kv_heads=2, head_dim=128,
+                                 max_seq_len=64, page_size=16, max_num_pages=6)
+
+        def attn(key, layers):
+            return AttentionSpec(resource_key=key, nodes={"LLM"},
+                                 config=AttentionConfig("kv", sliding_window=WINDOW, layers=layers))
+
+        for readers in ((attn("local", (0, 1, 2)),), (attn("a", (0,)), attn("b", (2, 1)))):
+            cfg = pool()
+            specs = {"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg)} | {r.resource_key: r for r in readers}
+            with self.subTest(readers=[r.config.layers for r in readers]):
+                self.assertEqual([], derive_kv_groups("kv", cfg, specs))
+                self.assertEqual(cfg.groups, (KVGroup((0, 1, 2), 16, RetentionPolicy(context_budget=16)),))
+                self.assertTrue(cfg.keeps_window)
+                self.assertFalse(cfg.prefix_cache)
+                for reader in readers:
+                    manager = build_manager(WINDOW, kv_config=cfg, layers=reader.config.layers)
+                    self.assertEqual((manager._group_idx, manager._window_left), (0, WINDOW - 1))
+                    self.assertEqual(manager._wrapper_kv_kwargs["page_size"], 16)
+        # a captured decode row names the window's pages, a page past it, and its share of the step
+        self.assertEqual(captured_page_capacity(2, 2, cfg), 2 * (2 + 1) + 1)
+        self.assertEqual(captured_page_capacity(2, 2, pool()), 2 * 6)
 
     def test_a_window_as_long_as_the_context_keeps_every_token(self):
         cfg = PagedKVConfig(num_layers=3, num_kv_heads=2, head_dim=128, max_seq_len=1024)
@@ -602,6 +636,8 @@ POOLS = {
     "184/64": Pool(num_layers=31, page_size=184, sliding=tuple(range(8, 31))),
     # Muse Spark's shape at head_dim 64, with a window of whole 64-token sliding pages
     "184/64 hd64 w128": Pool(num_layers=31, page_size=184, sliding=tuple(range(8, 31)), head_dim=64, window=128),
+    # every layer slides (Gemma 4's sliding pool): the pool's one group keeps the window
+    "64 every layer": Pool(num_layers=3, page_size=64, sliding=(0, 1, 2), max_num_pages=32),
 }
 
 
@@ -661,9 +697,13 @@ class _Stack:
             out.append(attn.run(q[layer], "main", self.kv.layer_view(layer), layer_idx=layer))
         return torch.stack(out)
 
+    def window(self, rid):
+        """``rid``'s pages in the group of the sliding layers."""
+        return self.kv._streams[rid]["main"].group(self.kv._layer_group[self.pool.sliding[0]])
+
     def released(self):
         """Per request, the tokens its window has released so far."""
-        return [self.kv._streams[rid]["main"].groups[1].released for rid in self.rids]
+        return [self.window(rid).released for rid in self.rids]
 
 
 class WindowPoolGPU(unittest.TestCase):
@@ -733,7 +773,7 @@ class WindowPoolGPU(unittest.TestCase):
                 kept = grouped.kv.config.groups[-1]
                 for rid in grouped.rids:
                     stream = grouped.kv._streams[rid]["main"]
-                    held = stream.groups[1]
+                    held = grouped.window(rid)
                     self.assertEqual(stream.stored_len + stream.released, held.stored_len + held.released)
                     self.assertGreater(held.released, 0)
                     self.assertLess(held.stored_len, kept.retention.context_budget + kept.page_size)
@@ -865,6 +905,90 @@ class WindowPoolGPU(unittest.TestCase):
         for after, before in zip(stack.released(), prefilled, strict=True):
             self.assertGreater(after, before)
         return outputs, tensors
+
+
+class GreedyOverAWindowGPU(unittest.TestCase):
+    """A small decoder whose every layer slides, with RoPE at each token's position, generating
+    greedily over a pool that keeps only the window: the tokens a pool keeping every token picks
+    (its attention masks to the window), while the window's pages go back to the pool."""
+
+    POOL = Pool(num_layers=3, page_size=64, sliding=(0, 1, 2), max_num_pages=64)
+    PROMPTS = (700, 450)
+    NEW = 200
+    HIDDEN, VOCAB = 256, 512
+
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available() or importlib.util.find_spec("flashinfer") is None:
+            raise unittest.SkipTest("CUDA and FlashInfer are required")
+
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"MSTAR_WORKSPACE_BUFFER_MB": "128"}))
+        generator = torch.Generator(device="cuda").manual_seed(5)
+
+        def weight(*shape):
+            return (torch.randn(*shape, generator=generator, device="cuda") * shape[0] ** -0.5).to(torch.bfloat16)
+        layers = self.POOL.num_layers
+        self.qkv = [weight(self.HIDDEN, 8 * 128) for _ in range(layers)]
+        self.out = [weight(4 * 128, self.HIDDEN) for _ in range(layers)]
+        self.embed = torch.randn(self.VOCAB, self.HIDDEN, generator=generator, device="cuda").to(torch.bfloat16)
+        # logits a few units apart, so bf16 rounding in the attention can't flip a pick
+        self.head = (weight(self.HIDDEN, self.VOCAB).float() * 8).to(torch.bfloat16)
+        self.prompts = [torch.randint(0, self.VOCAB, (n,), generator=generator, device="cuda") for n in self.PROMPTS]
+
+    @staticmethod
+    def rope(t, positions):
+        inv = 1e4 ** -(torch.arange(0, 64, device="cuda", dtype=torch.float32) / 64)
+        angle = (positions[:, None].float() * inv)[:, None]
+        a, b = t[..., :64].float(), t[..., 64:].float()
+        return torch.cat((a * angle.cos() - b * angle.sin(), a * angle.sin() + b * angle.cos()), -1).to(t.dtype)
+
+    def forward(self, stack, ids, positions):
+        x = self.embed[ids]
+        for layer in range(self.POOL.num_layers):
+            h = torch.nn.functional.rms_norm(x.float(), (self.HIDDEN,)).to(torch.bfloat16)
+            qkv = (h @ self.qkv[layer]).view(-1, 8, 128)
+            q, k, v = self.rope(qkv[:, :4], positions), self.rope(qkv[:, 4:6], positions), qkv[:, 6:].contiguous()
+            stack.kv.write_kv(k, v, layer_idx=layer, label="main")
+            o = stack.attn[self.POOL.window].run(q, "main", stack.kv.layer_view(layer), layer_idx=layer)
+            x = x + o.reshape(-1, 4 * 128) @ self.out[layer]
+        return torch.nn.functional.rms_norm(x.float(), (self.HIDDEN,)) @ self.head.float()
+
+    def generate(self, grouped, forced=None):
+        """Greedy picks and their logits; with ``forced``, each step feeds those tokens instead."""
+        stack = _Stack(self.POOL, grouped)
+        tokens, starts, spans = list(self.prompts), [0, 0], list(self.PROMPTS)
+        picks, logits = [[], []], []
+        for i in range(self.NEW):
+            ids = torch.cat([t[s:s + n] for t, s, n in zip(tokens, starts, spans, strict=True)])
+            positions = torch.cat([torch.arange(s, s + n, device="cuda") for s, n in zip(starts, spans, strict=True)])
+            step, ctx = stack.plan(spans)
+            last = self.forward(stack, ids, positions)[torch.tensor(spans, device="cuda").cumsum(0) - 1]
+            stack.kv.commit(step, ctx)
+            logits.append(last)
+            for r, pick in enumerate(last.argmax(-1).tolist()):
+                picks[r].append(pick)
+                fed = pick if forced is None else forced[r][i]
+                tokens[r] = torch.cat((tokens[r], torch.tensor([fed], device="cuda")))
+            starts, spans = [s + n for s, n in zip(starts, spans, strict=True)], [1, 1]
+        return stack, picks, torch.stack(logits)
+
+    def test_greedy_tokens_match_keeping_every_token(self):
+        windowed, got, got_logits = self.generate(grouped=True)
+        # the pool keeping every token, fed the same tokens, picks the same ones
+        whole, want, want_logits = self.generate(grouped=False, forced=got)
+        self.assertEqual(got, want)
+        torch.testing.assert_close(got_logits, want_logits, atol=0.1, rtol=0)
+        (group,) = windowed.kv.config.groups
+        budget, page = group.retention.context_budget, group.page_size
+        for rid, prompt in zip(windowed.rids, self.PROMPTS, strict=True):
+            held, every = windowed.kv._streams[rid]["main"], whole.kv._streams[rid]["main"]
+            total = prompt + self.NEW - 1
+            self.assertEqual(held.stored_len + held.released, total)
+            self.assertLess(held.stored_len, budget + page)
+            self.assertLessEqual(len(held.page_indices), -(-(budget + page) // page))
+            self.assertEqual(len(every.page_indices), -(-total // page))
+        windowed.kv.assert_pages_conserved()
 
 
 if __name__ == "__main__":
