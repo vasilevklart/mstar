@@ -258,6 +258,15 @@ def test_triton_mla_named_for_a_cpu_resource_is_refused():
         AttentionManager.build(mla_spec(AttnBackend.TRITON_MLA), info(mla_config()))
 
 
+def test_triton_mla_builds_for_a_gpu_resource(monkeypatch):
+    """The builder's path to the manager: the pool's dtype and the spec's scale reach it (the
+    constructor allocates nothing, so a GPU-less host builds it)."""
+    monkeypatch.setattr(triton_mla, "_cu_count", lambda device: 1)
+    m = AttentionManager.build(mla_spec(AttnBackend.TRITON_MLA), info(mla_config(), torch.device("cuda")))
+    assert type(m) is TritonMLAManager
+    assert (m._dtype, m._scale, m._device) == (torch.bfloat16, 0.125, torch.device("cuda"))
+
+
 def test_a_row_with_no_pages_attends_nothing():
     """kernel_rows gives a page-less row one key (the sink's); MLA gives it none."""
     m = manager()

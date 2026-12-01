@@ -63,7 +63,8 @@ _BLOCK_M = 16
 _MAX_BLOCK_H = 16
 _MAX_SEGMENTS = 32
 _DTYPES = (torch.bfloat16, torch.float16)
-# a SINK_PAGE column past each row's pages, for a row with none (it reads one key there)
+# a SINK_PAGE column past each row's pages, never read (a row reads only its own pages, and a
+# row with none, length 0, reads nothing): the table keeps a column for a page-less row
 _PAD_COLS = 1
 
 
