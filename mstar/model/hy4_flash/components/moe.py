@@ -144,7 +144,8 @@ class LatentMoE(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         topk_weights, topk_ids, _ = self.gate(x)
         routed = self.experts(self.routed_expert_down_proj(x), topk_weights, topk_ids, reference=self.reference)
-        partial = self.routed_expert_up_proj(routed) + self.shared_experts(x)
+        # post's GEMM adds the shared expert's output in its epilogue
+        partial = torch.addmm(self.shared_experts(x), routed, self.routed_expert_up_proj.weight.t())
         return self.combine_output_norm(partial, self.comm_group if self.world > 1 else None)
 
 
