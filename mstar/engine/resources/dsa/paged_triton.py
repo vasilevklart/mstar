@@ -99,34 +99,46 @@ def _order_key(s):
 @triton.jit
 def _top_runs_kernel(
     scores_ptr, pos_ptr, out_ptr, R, B, s_s_t, s_o_t,
-    COUNT: tl.constexpr, COUNTP: tl.constexpr, G: tl.constexpr, BLOCK: tl.constexpr,
+    COUNT: tl.constexpr, COUNTP: tl.constexpr, G: tl.constexpr, BLOCK: tl.constexpr, ONE: tl.constexpr,
 ):
     """Row t's B best live runs (score above -inf), ties to the earlier run, as the stable descending sort picks
     them: the B-th best key by a binary search over the key bits, then every run above it and the earliest of those
     equal to it, written in run order as positions; -1 up to the row's own run, which fills the last G entries."""
     t = tl.program_id(0).to(tl.int64)
     row = scores_ptr + t * s_s_t
-    live_n = tl.zeros([], tl.int32)
-    for c0 in range(0, R, BLOCK):
-        j = c0 + tl.arange(0, BLOCK)
-        s = tl.load(row + j, mask=j < R, other=float("-inf"))
-        live_n += tl.sum((s > float("-inf")).to(tl.int32), 0)
-    target = tl.minimum(live_n, B)
-    # the largest key k with at least `target` live keys >= k: the target-th best
     best = tl.zeros([], tl.int64)
-    for bit in tl.static_range(31, -1, -1):
-        cand = best | (1 << bit)
-        n = tl.zeros([], tl.int32)
+    if ONE:
+        # the row in one block, kept in registers across the search
+        j = tl.arange(0, BLOCK)
+        s = tl.load(row + j, mask=j < R, other=float("-inf"))
+        live = s > float("-inf")
+        key = _order_key(s)
+        target = tl.minimum(tl.sum(live.to(tl.int32), 0), B)
+        for bit in tl.static_range(31, -1, -1):
+            cand = best | (1 << bit)
+            best = tl.where(tl.sum(((key >= cand) & live).to(tl.int32), 0) >= target, cand, best)
+        above = tl.sum(((key > best) & live).to(tl.int32), 0)
+    else:
+        live_n = tl.zeros([], tl.int32)
         for c0 in range(0, R, BLOCK):
             j = c0 + tl.arange(0, BLOCK)
             s = tl.load(row + j, mask=j < R, other=float("-inf"))
-            n += tl.sum(((_order_key(s) >= cand) & (s > float("-inf"))).to(tl.int32), 0)
-        best = tl.where(n >= target, cand, best)
-    above = tl.zeros([], tl.int32)
-    for c0 in range(0, R, BLOCK):
-        j = c0 + tl.arange(0, BLOCK)
-        s = tl.load(row + j, mask=j < R, other=float("-inf"))
-        above += tl.sum(((_order_key(s) > best) & (s > float("-inf"))).to(tl.int32), 0)
+            live_n += tl.sum((s > float("-inf")).to(tl.int32), 0)
+        target = tl.minimum(live_n, B)
+        # the largest key k with at least `target` live keys >= k: the target-th best
+        for bit in tl.static_range(31, -1, -1):
+            cand = best | (1 << bit)
+            n = tl.zeros([], tl.int32)
+            for c0 in range(0, R, BLOCK):
+                j = c0 + tl.arange(0, BLOCK)
+                s = tl.load(row + j, mask=j < R, other=float("-inf"))
+                n += tl.sum(((_order_key(s) >= cand) & (s > float("-inf"))).to(tl.int32), 0)
+            best = tl.where(n >= target, cand, best)
+        above = tl.zeros([], tl.int32)
+        for c0 in range(0, R, BLOCK):
+            j = c0 + tl.arange(0, BLOCK)
+            s = tl.load(row + j, mask=j < R, other=float("-inf"))
+            above += tl.sum(((_order_key(s) > best) & (s > float("-inf"))).to(tl.int32), 0)
     ties = target - above
     o = tl.arange(0, G)
     tied = tl.zeros([], tl.int32)
@@ -193,7 +205,9 @@ def select_runs(q: torch.Tensor, weights: torch.Tensor, pooled: torch.Tensor, pa
         q, weights, pooled, pages, row_table, row_first, row_position, scores,
         H, runs, q.stride(0), q.stride(1), weights.stride(0), scores.stride(0),
         HP=max(16, triton.next_power_of_2(H)), D=D, G=group, PAGE=page_size, BLOCK_R=block, num_warps=4)
+    # a row of up to 8192 runs sits in one block's registers through the search; a longer one is read per pass
+    block = min(8192, triton.next_power_of_2(runs))
     _top_runs_kernel[(T,)](scores, row_position, out, runs, count // group - 1, scores.stride(0), out.stride(0),
-                           COUNT=count, COUNTP=triton.next_power_of_2(count), G=group,
-                           BLOCK=min(1024, triton.next_power_of_2(runs)), num_warps=4)
+                           COUNT=count, COUNTP=triton.next_power_of_2(count), G=group, BLOCK=block,
+                           ONE=runs <= block, num_warps=8 if block >= 2048 else 4)
     return out
