@@ -27,7 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
-from mstar.engine.resources.sampler.ngram import NGramRows, ban_ngrams, extend_sequence, unban_ngrams
+from mstar.engine.resources.sampler.ngram import NGramRows, address_of, ban_ngrams, extend_sequence, unban_ngrams
 from mstar.platforms.dispatch import PlatformDispatch
 from mstar.utils.device import DeviceCapability
 from mstar.utils.h2d import H2DMirror, PinnedStager, to_device_nonblocking
@@ -981,28 +981,20 @@ class _Slots:
     device writes it implies (growing the rows, resetting a new request's) are
     deferred to the GPU thread (``_drain``), so they are ordered behind the
     commits of the request that held the slot before. Slot 0 is scratch:
-    padding rows read it, and no request owns it. ``grows`` False keeps the
-    rows where captured graphs found them: ``has_room`` says when they're full."""
+    padding rows read it, and no request owns it."""
 
-    def __init__(self, capacity: int, grows: bool = True):
+    def __init__(self, capacity: int):
         self._lock = threading.Lock()
         self._rid_to_slot: dict[Any, int] = {}
         self._capacity = capacity
-        self._grows = grows
         self._free = list(range(capacity - 1, 0, -1))
         self._pending_reset: set[int] = set()
-
-    def has_room(self, rid) -> bool:
-        with self._lock:
-            return self._grows or rid in self._rid_to_slot or bool(self._free)
 
     def register(self, rid) -> None:
         with self._lock:
             if rid in self._rid_to_slot:
                 return
             if not self._free:
-                if not self._grows:
-                    raise RuntimeError(f"all {self._capacity - 1} rows are taken; check has_room first")
                 old = self._capacity
                 self._capacity *= 2
                 self._free = list(range(self._capacity - 1, old - 1, -1))
@@ -1131,23 +1123,25 @@ class TokenHistory(_Slots):
     its length so far. The prompt joins on the host's side (``extend``); a draw
     joins in the draw, eager or captured (``unban_ngrams``).
 
-    The rows never move, so a captured step reads and appends to them in place,
-    through an index row the host uploads before it (``stage``): one small copy
-    a step, where gathering rows out and scattering them back would be two more
-    calls on the GPU thread. That fixes how many requests ban at once: past
-    ``capacity`` one is refused (``has_room``).
+    A step reads and appends to the rows in place, eager or captured, through
+    an index row the host uploads before it (``stage``): one small copy a step,
+    where gathering rows out and scattering them back would be two more calls
+    on the GPU thread. The kernels find the rows through ``base``, their address
+    on the device, so the rows can grow under graphs captured before: growing
+    rewrites the address, and a replay reads it when it runs.
 
     Slots are `_Slots'`. A request that doesn't ban takes none, and the index
     sends its rows, padding and the draws a step drops to the scratch row 0,
     which bans nothing and to which nothing is appended."""
 
     def __init__(self, history: int, device: torch.device, capacity: int = 64):
-        super().__init__(capacity + 1, grows=False)
+        super().__init__(capacity + 1)
         self.history = history
         self.device = device
         self._blank = torch.full((1, history + 1), -1, dtype=torch.int32, device=device)
         self._blank[:, history] = 0
         self.rows = self._blank.expand(capacity + 1, -1).clone()
+        self.base = address_of(self.rows)
         self._index_stager = PinnedStager(torch.long)
         self._prompt_stager = PinnedStager(torch.int32, numel=history)
         # the graph path's index row, allocated by ``allocate_step_buffers``
@@ -1155,8 +1149,17 @@ class TokenHistory(_Slots):
         self._views: dict[int, torch.Tensor] = {}
 
     def _sync_device(self) -> None:
-        """Reset the rows of new requests. GPU thread only."""
-        _, resets = self._drain()
+        """Grow the rows, and reset new requests'. GPU thread only, so both are
+        ordered behind the steps already queued, which read the old rows."""
+        capacity, resets = self._drain()
+        if capacity > self.rows.shape[0]:
+            rows = self._blank.expand(capacity, -1).clone()
+            rows[:self.rows.shape[0]].copy_(self.rows)
+            if self.rows.is_cuda:
+                # freed for reuse only once those steps are done with it
+                self.rows.record_stream(torch.cuda.current_stream(self.device))
+            self.rows = rows
+            self.base.fill_(rows.data_ptr())
         for slot in resets:
             self.rows[slot:slot + 1].copy_(self._blank)
 
@@ -1217,6 +1220,7 @@ class TokenHistory(_Slots):
 
     def sequence(self, rid) -> list[int]:
         """``rid``'s last ``history`` tokens, oldest first (a sync: tests and debugging)."""
+        self._sync_device()
         row = self.rows[self._rid_to_slot.get(rid, 0)].tolist()
         count = row[self.history]
         return [row[p % self.history] for p in range(max(0, count - self.history), count)]
@@ -1762,7 +1766,10 @@ class Sampler(BaseSampler):
             [c.no_repeat_ngram_size for c in configs],
             [c.no_repeat_ngram_window_size for c in configs],
         ]).to(torch.int32)
-        return NGramRows(seqs=self.ngram.rows, index=index, size=dev[0], window=dev[1], exempt=self.ngram_exempt)
+        return NGramRows(
+            base=self.ngram.base, history=self.ngram.history, index=index, size=dev[0], window=dev[1],
+            exempt=self.ngram_exempt,
+        )
 
     def _gather_filter(self, configs: list[SamplingConfig]) -> "FilterOrder | None":
         """This batch's ``FilterOrder``; ``None`` when the node lacks it or no
@@ -3028,8 +3035,8 @@ class SamplerBuffers:
             ),
             "ngram": (
                 NGramRows(
-                    seqs=self.ngram.rows, index=self.ngram.step_index[:bs], size=scalar("ngram_size"),
-                    window=scalar("ngram_window"), exempt=self.ngram_exempt,
+                    base=self.ngram.base, history=self.ngram.history, index=self.ngram.step_index[:bs],
+                    size=scalar("ngram_size"), window=scalar("ngram_window"), exempt=self.ngram_exempt,
                 ) if self.ngram is not None else None
             ),
             "last_token_buf": self.last_token.slot_view(cg_slot, bs),

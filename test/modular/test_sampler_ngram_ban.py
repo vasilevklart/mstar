@@ -29,7 +29,7 @@ from mstar.engine.resources import (  # noqa: E402
 )
 from mstar.engine.resources.base import CachedPrefix  # noqa: E402
 from mstar.engine.resources.sampler.config import SamplerSpec  # noqa: E402
-from mstar.engine.resources.sampler.ngram import NGramRows, ban_ngrams, unban_ngrams  # noqa: E402
+from mstar.engine.resources.sampler.ngram import NGramRows, address_of, ban_ngrams, unban_ngrams  # noqa: E402
 from mstar.engine.resources.sampler.resource import SamplerResource  # noqa: E402
 from mstar.engine.resources.sampler.utils import SamplerBuffers, SamplingConfig, TokenHistory  # noqa: E402
 
@@ -63,22 +63,23 @@ def reference_banned(seq, n, window, history, exempt=()) -> set[int]:
     return windowed_banned(seq, n, min(window or history, history), exempt)
 
 
-def _rows(seqs, sizes, windows, history, device, exempt=None) -> NGramRows:
-    """``NGramRows`` holding ``seqs`` as `TokenHistory` rows (a ring, then the
-    length) at slots 1.., behind a blank scratch row 0."""
-    rows = torch.full((len(seqs) + 1, history + 1), -1, dtype=torch.int32)
-    rows[0, history] = 0
+def _rows(seqs, sizes, windows, history, device, exempt=None) -> tuple[NGramRows, torch.Tensor]:
+    """``NGramRows`` over ``seqs`` as `TokenHistory` rows (a ring, then the
+    length) at slots 1.., behind a blank scratch row 0; and those rows."""
+    table = torch.full((len(seqs) + 1, history + 1), -1, dtype=torch.int32)
+    table[0, history] = 0
     for r, seq in enumerate(seqs, start=1):
         for p in range(max(0, len(seq) - history), len(seq)):
-            rows[r, p % history] = seq[p]
-        rows[r, history] = len(seq)
+            table[r, p % history] = seq[p]
+        table[r, history] = len(seq)
+    table = table.to(device)
     return NGramRows(
-        seqs=rows.to(device),
+        base=address_of(table), history=history,
         index=torch.arange(1, len(seqs) + 1, device=device),
         size=torch.tensor(sizes, dtype=torch.int32, device=device),
         window=torch.tensor(windows, dtype=torch.int32, device=device),
         exempt=None if exempt is None else torch.tensor(exempt, dtype=torch.long, device=device),
-    )
+    ), table
 
 
 def _ring_sequence(row: torch.Tensor) -> list[int]:
@@ -157,7 +158,7 @@ def test_the_scalar_rows_carry_n_and_the_window():
     assert (bufs.ngram_size.master[1], bufs.ngram_window.master[1]) == (3, 8)
     assert (bufs.ngram_size.master[0], bufs.ngram_window.master[0]) == (0, 0)  # the trash row bans nothing
     rows = bufs.slice_for_bs(2)["ngram"]
-    assert rows.seqs.shape == (65, 17) and rows.index.shape == (2,) and rows.history == 16
+    assert rows.history == 16 and rows.index.shape == (2,) and int(rows.base) == bufs.ngram.rows.data_ptr()
 
 
 def test_a_sequence_keeps_its_last_tokens_in_order():
@@ -170,13 +171,12 @@ def test_a_sequence_keeps_its_last_tokens_in_order():
     assert hist.length("a") == 15 and hist.sequence("a") == [15, 16, 17, 18]
     hist.extend("nobody", torch.tensor([1]))  # an unregistered request keeps nothing
     hist.register("c")
-    # the rows never move: a third request has none until one is freed
-    assert not hist.has_room("d") and hist.has_room("c")
-    with pytest.raises(RuntimeError, match="rows are taken"):
-        hist.register("d")
+    hist.register("d")  # grows past the initial capacity, keeping a's row
+    assert hist.sequence("a") == [15, 16, 17, 18] and hist.rows.shape[0] > 3
+    assert int(hist.base) == hist.rows.data_ptr()  # where the kernels look next
     hist.unregister("a")
     hist.register("b")  # a's slot, from an empty sequence
-    assert hist._rid_to_slot["b"] == 1 and _lengths(hist, ["b", "c"]) == [0, 0]
+    assert hist._rid_to_slot["b"] == 1 and _lengths(hist, ["b", "c", "d"]) == [0, 0, 0]
     assert 0 not in hist._rid_to_slot.values() and hist.length("nobody") == 0  # the scratch row
 
 
@@ -193,18 +193,6 @@ def test_a_step_index_sends_dropped_draws_and_padding_to_scratch():
     hist.stage(["a", "b"], padded_bs=4)
     assert hist.step_index[:4].tolist() == [a, b, 0, 0]
     assert hist.index_for(["b", "a"], kept=frozenset({"b"})).tolist() == [b, 0]
-
-
-def test_a_full_ban_refuses_the_next_banning_request():
-    res = _banning()
-    res._ngram = TokenHistory(16, CPU, capacity=1)
-    res.ingest_request("a", SamplingReqConfig(no_repeat_ngram_size=3))
-    res.ingest_request("plain", SamplingReqConfig())  # takes no row
-    with pytest.raises(ValueError, match="every row of the node's n-gram ban is taken"):
-        res.ingest_request("b", SamplingReqConfig(no_repeat_ngram_size=3))
-    assert "b" not in res._ngram_rids and "b" not in res._sampler._sampling_config
-    res.remove_request("a")
-    res.ingest_request("b", SamplingReqConfig(no_repeat_ngram_size=3))
 
 
 def _banning(**spec) -> SamplerResource:
@@ -290,7 +278,7 @@ def test_the_kernel_bans_what_transformers_bans(dtype, exempt):
             seqs.append([rng.randrange(alphabet) * 37 % vocab for _ in range(rng.randint(0, 150))])
             sizes.append(rng.choice([0, 1, 2, 3, 4, 6]))
             windows.append(rng.choice([0, 0, 5, 8, 20, history]))
-        rows = _rows(seqs, sizes, windows, history, dev, exempt)
+        rows, table = _rows(seqs, sizes, windows, history, dev, exempt)
         logits = torch.randn(len(seqs), vocab, device=dev).to(dtype)
         before = logits.clone()
         ban = ban_ngrams(logits, rows)
@@ -308,7 +296,7 @@ def test_the_kernel_bans_what_transformers_bans(dtype, exempt):
         assert torch.equal(logits, before)
         for r, seq in enumerate(seqs):
             # a row that bans takes its draw; one that doesn't takes none
-            row = rows.seqs[r + 1].cpu()
+            row = table[r + 1].cpu()
             grew = sizes[r] > 0
             assert int(row[-1]) == len(seq) + grew
             if grew:
@@ -317,7 +305,7 @@ def test_the_kernel_bans_what_transformers_bans(dtype, exempt):
         rows.index[0], rows.size[0] = 0, 3
         ban = ban_ngrams(logits, rows)
         unban_ngrams(logits, ban, rows, drawn)
-        assert int(rows.seqs[0, -1]) == 0 and torch.equal(logits, before)
+        assert int(table[0, -1]) == 0 and torch.equal(logits, before)
     assert checked_hf > 20
 
 
@@ -328,7 +316,7 @@ def test_a_long_ngram_over_the_ocr_window():
     dev, vocab, history = torch.device("cuda"), 1000, 1024
     loop = list(range(500, 512))
     seq = list(range(200, 260)) + loop * 15
-    rows = _rows([seq, seq], [35, 35], [128, 0], history, dev)
+    rows, _table = _rows([seq, seq], [35, 35], [128, 0], history, dev)
     logits = torch.zeros(2, vocab, device=dev)
     ban_ngrams(logits, rows)
     want = windowed_banned(seq, 35, 128)
@@ -358,7 +346,7 @@ def test_a_prompt_id_past_the_logits_bans_nothing():
     """A placeholder id the head doesn't score (an image pad past a sliced vocabulary)."""
     dev, vocab = torch.device("cuda"), 1000
     seq = [7, 5000, 7, 5000, 7]
-    rows = _rows([seq], [2], [0], 64, dev)
+    rows, _table = _rows([seq], [2], [0], 64, dev)
     logits = torch.zeros(1, vocab, device=dev)
     ban = ban_ngrams(logits, rows)
     assert not torch.isinf(logits).any() and int(ban.ends[0]) == 4
@@ -513,7 +501,8 @@ def test_captured_steps_ban_what_transformers_bans(lean):
     """Buckets of 8 holding 4-5 real rows, double-buffered over two slots, each
     step pre-planned and promoted as the async worker runs it; with ``lean`` the
     all-greedy argmax step. A row is swapped mid-run for a fresh request, which
-    must start from its own prompt in the reused slot."""
+    must start from its own prompt in the reused slot, while enough requests
+    queue to grow the rows the graphs were captured over."""
     pytest.importorskip("flashinfer")
     dev, vocab, bs = torch.device("cuda"), 32000, 8
     res = _resource_on(dev)
@@ -552,8 +541,12 @@ def test_captured_steps_ban_what_transformers_bans(lean):
             res.remove_request("pair")
             rows["fresh"] = _Row(3, 0, [*CYCLE, *CYCLE[:2]])
             res.ingest_request("fresh", rows["fresh"].config())
+            captured_over = res._ngram.rows.data_ptr()
+            for k in range(64):
+                res.ingest_request(f"queued{k}", SamplingReqConfig(no_repeat_ngram_size=3))
             live[live.index("pair")] = "fresh"
             _prefill(res, rows, ["fresh"], vocab, dev)
+            assert res._ngram.rows.data_ptr() != captured_over  # grown; the replays follow
             continue
         i = n % 2
         res.plan(step, _ctx(live, leases[i], lean=leanset, is_preplan=True))
@@ -574,6 +567,18 @@ def test_captured_steps_ban_what_transformers_bans(lean):
     assert _lengths(res._ngram, banning) == [len(rows[r].seq) for r in banning]
     assert res._ngram.length("free") == 0  # the scratch row: padding and the free row left it be
     assert _cycles(rows["free"].seq[-14:]) and not _cycles(rows["hf"].seq[-14:])
+    # a step none of whose rows ban stages no index row: the last one's slots
+    # stay in it, and the rows' n of 0 keeps them from banning or appending
+    res.plan(step, _ctx(["free"], leases[0], lean=leanset, is_preplan=True))
+    res.plan(step, _ctx(["free"], leases[0], lean=leanset))
+    assert not res._ngram_this_step
+    logits = _toy_logits([rows["free"].seq], vocab, dev)
+    static.zero_()
+    static[:1].copy_(logits)
+    graphs[0].replay()
+    res.commit(step, _ctx(["free"], leases[0], lean=leanset))
+    assert int(outs[0][0]) == int(logits[0].argmax())
+    assert _lengths(res._ngram, banning) == [len(rows[r].seq) for r in banning]
 
 
 @needs_cuda

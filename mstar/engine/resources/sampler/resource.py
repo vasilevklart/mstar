@@ -31,7 +31,7 @@ from mstar.engine.resources.sampler.utils import (
 from mstar.engine.resources.step import ASKS, AdmitOutcome, SlotLease, StepContext
 from mstar.utils.device import DeviceCapability
 from mstar.utils.h2d import PinnedStager
-from mstar.utils.knobs import device_loopback_enabled, sampler_ingraph_scatter, sampler_slots
+from mstar.utils.knobs import device_loopback_enabled, sampler_ingraph_scatter
 from mstar.utils.profiler import PhaseLaps
 
 logger = logging.getLogger(__name__)
@@ -97,12 +97,11 @@ class SamplerResource(Resource):
         if no_repeat_ngram_history < 0:
             raise ValueError(f"no_repeat_ngram_history={no_repeat_ngram_history} must be >= 0")
         # The n-gram ban's sequences, built only when the spec enables the ban:
-        # a fixed row for each of as many banning requests as the sampler's
-        # in-graph rows (MSTAR_SAMPLER_SLOTS), which captured steps address in place.
+        # a row for each banning request, which captured steps address in place.
         self._ngram: TokenHistory | None = None
         self._ngram_exempt: torch.Tensor | None = None
         if no_repeat_ngram_history:
-            self._ngram = TokenHistory(no_repeat_ngram_history, device, capacity=sampler_slots())
+            self._ngram = TokenHistory(no_repeat_ngram_history, device)
             if no_repeat_ngram_exempt_ids:
                 self._ngram_exempt = torch.tensor(
                     sorted(set(no_repeat_ngram_exempt_ids)), dtype=torch.long, device=device,
@@ -188,7 +187,8 @@ class SamplerResource(Resource):
         # rid -> the prompt tokens a cache hit kept out of each walk's inputs. Keyed by the
         # position after them, so a repeated probe replaces its own entry.
         self._cached_prefix: dict[str, dict[int, torch.Tensor]] = {}
-        # this step's `SamplerStep.kept_rids`, for the eager draw and the in-graph scatter index
+        # this step's `SamplerStep.kept_rids`, for the eager draw, the in-graph
+        # scatter index and the n-gram ban's index row
         self._kept_rids: frozenset[int] | None = None
         # row indices for `overwrite_rows`, H2D from a ring of pinned buffers
         self._row_stager: PinnedStager | None = None
@@ -301,11 +301,6 @@ class SamplerResource(Resource):
                 "SamplerSpec has enable_min_p=False"
             )
         problem = self._generation_controls_problem(resolved)
-        if problem is None and resolved.no_repeat_ngram_size > 0 and not self._ngram.has_room(rid):
-            problem = (
-                "asks for no_repeat_ngram_size but every row of the node's n-gram ban is taken "
-                "(MSTAR_SAMPLER_SLOTS banning requests at once)"
-            )
         if problem is not None:
             self._sampler.remove_request(rid)
             raise ValueError(f"request {rid!r} {problem}")
@@ -531,7 +526,9 @@ class SamplerResource(Resource):
     def max_repeats(self, step, ctx) -> int:
         """One for a step whose draws read or update state outside the graph
         (a penalty, a history window, an RNG offset scattered on the host) or
-        with a row that wants log-probs or doesn't keep its draw. The rule state
+        with a row that wants log-probs or doesn't keep its draw, or that bans
+        n-grams: its appends land in place, so they would follow repeats, but
+        no test repeats such a step yet. The rule state
         a forward stores (``loopback_writes``) is overwritten each replay, and
         commit persists the last one, so it doesn't count."""
         bufs = self._cg_buffers
@@ -738,8 +735,9 @@ class SamplerResource(Resource):
 
     def _gather_dynamic(self, ctx: StepContext, lease: SlotLease):
         """Gather the per-step RNG offset + seen-token mask (and the
-        generation history, if any) into this step's slot, inline so they
-        reflect the previous step's committed tokens.
+        generation history, if any) into this step's slot, and stage the
+        n-gram ban's index row, inline so they reflect the previous step's
+        committed tokens.
 
         The mask half is the expensive half and is skipped whenever the penalty
         is inert this step — see the flags in `__init__`. The RNG offset is
