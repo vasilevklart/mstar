@@ -137,7 +137,6 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
             at = f"language_model.model.layers.{i}"
             for name in ("mlp_out",) if fused else ("attn_in", "mlp_in", "mlp_out"):
                 regions[f"{at}.{name}"] = []
-            regions[f"{at}.self_attn.gated"] = []
             if hasattr(layer.mlp, "gate"):
                 regions[f"{at}.mlp.gate"] = []
             if layer.engram_layer is not None:
