@@ -386,7 +386,7 @@ def _window_request(req, language: str | None, carry_over: str | None, *, timest
         update["language"] = language
     if carry_over is not None:
         update["prompt"] = carry_over
-    if timestamps and not req.timestamp_granularities and req.response_format not in _TIMED_FORMATS:
+    if timestamps and not req.timestamp_granularities and (req.response_format or "").lower() not in _TIMED_FORMATS:
         update["timestamp_granularities"] = ["segment"]
     return req.model_copy(update=update) if update else req
 

@@ -1332,7 +1332,8 @@ def _transcription_kwargs(req: TranscriptionRequest) -> dict:
     granularities = set(req.timestamp_granularities or ())
     if "word" in granularities:
         mk.setdefault("timestamps", "word")
-    elif granularities or req.response_format in ("verbose_json", "srt", "vtt"):
+    # the format lowercased, as the route reads it: "VTT" picks the vtt writer
+    elif granularities or (req.response_format or "").lower() in ("verbose_json", "srt", "vtt"):
         mk.setdefault("timestamps", "segment")
     # checked here too, so a bad knob is a 400 before a stream commits to a 200
     return normalize_generation_kwargs(mk)

@@ -294,8 +294,7 @@ pub async fn audio_transcriptions(State(st): State<AppState>, req: axum::extract
 
 /// `create_transcription`'s checks, in its order, before the upload is planned.
 fn check(adapter: &dyn crate::adapters::OpenAIAdapter, req: &TranscriptionRequest) -> Result<(String, &'static str, Option<f64>), String> {
-    // an empty field is json, as `(req.response_format or "json")` reads it; the
-    // timestamp checks read the field as sent
+    // an empty field is json, as `(req.response_format or "json")` reads it
     let fmt = if req.response_format.is_empty() { "json".to_string() } else { req.response_format.to_lowercase() };
     if !RESPONSE_FORMATS.contains(&fmt.as_str()) {
         return Err(format!(

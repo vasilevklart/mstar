@@ -437,7 +437,7 @@ fn window_request(req: &TranscriptionRequest, language: Option<&str>, carry: Opt
     }
     if timestamps
         && req.timestamp_granularities.as_ref().is_none_or(Vec::is_empty)
-        && !TIMED_FORMATS.contains(&req.response_format.as_str())
+        && !TIMED_FORMATS.contains(&req.response_format.to_lowercase().as_str())
     {
         out.timestamp_granularities = Some(vec!["segment".to_string()]);
     }

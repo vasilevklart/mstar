@@ -84,9 +84,12 @@ fn transcription_kwargs(req: &TranscriptionRequest) -> Result<Kwargs, String> {
         gk::set_default(&mut mk, "seed", gk::int(seed));
     }
     let granularities = req.timestamp_granularities.as_deref().unwrap_or(&[]);
+    // the format lowercased, as the route reads it: "VTT" picks the vtt writer
     if granularities.iter().any(|g| g == "word") {
         gk::set_default(&mut mk, "timestamps", s("word"));
-    } else if !granularities.is_empty() || ["verbose_json", "srt", "vtt"].contains(&req.response_format.as_str()) {
+    } else if !granularities.is_empty()
+        || ["verbose_json", "srt", "vtt"].contains(&req.response_format.to_lowercase().as_str())
+    {
         gk::set_default(&mut mk, "timestamps", s("segment"));
     }
     gk::normalize(mk)

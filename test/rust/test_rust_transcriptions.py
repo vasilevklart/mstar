@@ -283,7 +283,7 @@ WHISPER_CASES = {
     "extra-kwargs": [("top_k", "5"), ("beam", '{"n": 2}'), ("note", "plain text")],
     # declared text fields stay text, however they would parse as JSON
     "text-fields-as-sent": [("prompt", "2024"), ("language", "null")],
-    # an empty field is json; the timestamp checks read it as sent
+    # an empty field is json
     "empty-format": [("response_format", "")],
     "empty-format-words": [("response_format", ""), ("timestamp_granularities[]", "word")],
     "stream": [("stream", "true")],
@@ -296,6 +296,20 @@ WHISPER_CASES = {
 def test_whisper_answers_as_the_python_route(stacks, monkeypatch, case, audio):
     file = ("speech.wav", {"short": SHORT, "long": LONG, "long-stereo": LONG_STEREO}[audio])
     _assert_same(*_both(stacks, monkeypatch, "whisper_large", WHISPER_CASES[case], file, _whisper()))
+
+
+@pytest.mark.parametrize("fmt", ["srt", "vtt", "verbose_json"])
+@pytest.mark.parametrize("audio", ["short", "long"])
+def test_a_format_in_capitals_reads_as_the_lowercase_one(stacks, monkeypatch, fmt, audio):
+    """The route picks its writer from the lowercased format, and the model is
+    asked for the timestamps that writer reads: cues at the segments Whisper
+    timed, not one cue a window long."""
+    file = ("speech.wav", {"short": SHORT, "long": LONG}[audio])
+    lower = _both(stacks, monkeypatch, "whisper_large", [("response_format", fmt)], file, _whisper())
+    upper = _both(stacks, monkeypatch, "whisper_large", [("response_format", fmt.upper())], file, _whisper())
+    _assert_same(*upper)
+    assert upper == lower
+    assert all(submit["mk"].get("timestamps") == "segment" for submit in upper[0][1])
 
 
 @pytest.mark.parametrize("fields", [
