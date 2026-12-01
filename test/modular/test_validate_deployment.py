@@ -801,6 +801,20 @@ def test_parallel_ranks_out_of_order_are_refused(tmp_path, ranks, refused):
         _validate(_Model(tp_enabled_nodes=["llm"]), cfg)
 
 
+def test_a_rank_repeated_in_a_lockstep_instance_is_refused(tmp_path):
+    cfg = _cfg(tmp_path, [{"node_names": ["llm"], "ranks": [0, 0], "tp_size": 2}])
+    _refused(_Model(tp_enabled_nodes=["llm"]), cfg, r"repeats a rank in the lockstep instance \[0, 0\]")
+
+
+@pytest.mark.parametrize(("ranks", "tp", "repeat"), [([0, 0, 2, 1], 2, [0, 0]), ([0, 2, 1, 1], 4, [0, 2, 1, 1])])
+def test_a_repeat_and_an_order_problem_are_both_reported(tmp_path, ranks, tp, repeat):
+    cfg = _cfg(tmp_path, [{"node_names": ["llm"], "ranks": ranks, "tp_size": tp}])
+    problems = _problems(_Model(tp_enabled_nodes=["llm"]), cfg)
+    assert len(problems) == 2, problems
+    assert any(f"repeats a rank in the lockstep instance {repeat}" in p for p in problems), problems
+    assert any(f"lists its ranks {ranks} out of order" in p for p in problems), problems
+
+
 def test_an_unused_rank_above_the_parallel_ones_is_accepted(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path, [
         {"node_names": ["a"], "ranks": [0, 1], "tp_size": 2},

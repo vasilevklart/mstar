@@ -214,6 +214,14 @@ def _node_group_shapes(model: Model, node_groups: list[dict]) -> Iterator[str]:
                 f"divisible by its instance size ({sizes}: {instance})."
             )
         blocks = [ranks[base:base + instance] for base in range(0, len(ranks), instance)]
+        for block in blocks:
+            if len(set(block)) < len(block):
+                # a worker starts per distinct rank, while the instance's
+                # groups are built from the list as written
+                yield (
+                    f"node_groups[{i}] (nodes {names}) repeats a rank in the lockstep instance "
+                    f"{block}; each of its {instance} ranks must be a different rank."
+                )
         if instance > 1 and any(block != sorted(block) for block in blocks):
             # torch orders a process group by global rank, the mesh by this
             # list: out of order, a gather would come back in another order
