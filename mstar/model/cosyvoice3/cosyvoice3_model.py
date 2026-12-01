@@ -128,6 +128,7 @@ from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import check_kv_pools_fit
 from mstar.streaming.chunk_policy import ScheduledLeftContextChunkPolicy
 from mstar.streaming.topology import Connection, PartitionTopology, StreamingGraphEdge
+from mstar.utils.hf_snapshot import TOKENIZER_PATTERNS
 
 logger = logging.getLogger(__name__)
 
@@ -278,7 +279,11 @@ class CosyVoice3Model(Model):
                 f"stream_hop_tokens must be a multiple of the flow's {cfg.flow.chunk_tokens}-token attention chunk"
             )
         self.voices_dir = Path(voices_dir) if voices_dir else None
-        self.local_dir = resolve_snapshot(model_path_hf, cache_dir)
+        # the weights and encoders, and what the text tokenizer may read in its folder
+        self.local_dir = resolve_snapshot(
+            model_path_hf, cache_dir, files=cfg.snapshot_files(),
+            patterns=[f"{cfg.text_tokenizer_dir}/{pattern}" for pattern in TOKENIZER_PATTERNS],
+        )
         self.tokenizer = self._build_text_tokenizer()
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
         self._shared: dict[str, Any] = {}

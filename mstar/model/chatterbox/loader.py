@@ -11,8 +11,10 @@ a renamed key fails at load time rather than as silence at serve time.
 
 from __future__ import annotations
 
+import glob
 import logging
-from collections.abc import Callable, Iterable, Iterator
+import os
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 
 import torch
@@ -36,19 +38,53 @@ DEFAULT_SKIP_FRAGMENTS: tuple[str, ...] = (
 )
 
 
-def resolve_snapshot(model_path_hf: str, cache_dir: str | None = None) -> str:
+def resolve_snapshot(
+    model_path_hf: str, cache_dir: str | None = None,
+    files: Sequence[str] | None = None, patterns: Sequence[str] = (),
+) -> str:
     """Local directory holding the checkpoint: a path as given, else the HF
-    cache snapshot (offline first, so a worker without egress still starts)."""
+    cache snapshot (offline first, so a worker without egress still starts).
+
+    ``files`` are the snapshot's files the variant opens, by path relative to
+    it, and ``patterns`` globs of more it may read (a tokenizer's); None takes
+    the whole repo. The repos ship several variants' weights side by side,
+    each in two formats. A cached snapshot that lacks one of ``files``
+    (another variant filled it) is completed at its own revision; offline, it
+    is used as it is, and a node fails on the file it opens."""
     if Path(model_path_hf).is_dir():
         return model_path_hf
     from huggingface_hub import snapshot_download
 
+    allow = None if files is None else [*patterns, *(glob.escape(os.path.normpath(f)) for f in files)]
+    try:
+        local = snapshot_download(
+            repo_id=model_path_hf, cache_dir=cache_dir, local_files_only=True, allow_patterns=allow,
+        )
+    except Exception as e:
+        # huggingface_hub 2.x names the cached snapshot it found incomplete
+        local = getattr(e, "snapshot_path", None)
+    else:
+        if not _missing(local, files):
+            return local
+    # a snapshot's folder is named for its commit: completing it there keeps a variant cached beside it
+    # on that revision
     try:
         return snapshot_download(
-            repo_id=model_path_hf, cache_dir=cache_dir, local_files_only=True
+            repo_id=model_path_hf, cache_dir=cache_dir, allow_patterns=allow,
+            revision=None if local is None else Path(local).name,
         )
-    except Exception:
-        return snapshot_download(repo_id=model_path_hf, cache_dir=cache_dir)
+    except Exception as e:
+        if local is None:
+            raise
+        logger.warning(
+            "%s: could not complete the cached snapshot %s, which lacks %s: %s",
+            model_path_hf, local, ", ".join(_missing(local, files)), e,
+        )
+        return local
+
+
+def _missing(snapshot: str, files: Sequence[str] | None) -> list[str]:
+    return [f for f in files or () if not (Path(snapshot) / f).is_file()]
 
 
 def iter_weights(

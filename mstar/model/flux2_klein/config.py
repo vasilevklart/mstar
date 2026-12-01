@@ -31,6 +31,17 @@ DENOISE_LOOP = "denoise_loop"
 FLUX2_KLEIN_4B = "black-forest-labs/FLUX.2-klein-4B"
 FLUX2_KLEIN_9B = "black-forest-labs/FLUX.2-klein-9B"
 
+# The pipeline's components, which are what the model reads, and every JSON file (indexes,
+# configs, a quantization config beside a shard). The repos also ship the transformer again
+# as one file at the root (7.8 GB on 4B, 18.2 GB on 9B) and sample images.
+SNAPSHOT_PATTERNS = ["*.json", "scheduler/*", "transformer/*", "vae/*", "text_encoder/*", "tokenizer/*"]
+# The components' weight indexes, whose shards come too wherever they are
+SNAPSHOT_INDEXES = [
+    "transformer/diffusion_pytorch_model.safetensors.index.json",
+    "vae/diffusion_pytorch_model.safetensors.index.json",
+    "text_encoder/model.safetensors.index.json",
+]
+
 
 @dataclass(frozen=True)
 class Flux2TransformerConfig:

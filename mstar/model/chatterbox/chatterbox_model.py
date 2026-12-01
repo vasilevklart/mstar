@@ -82,6 +82,7 @@ from mstar.model.utils import check_kv_pools_fit
 from mstar.streaming.chunk_policy import FixedChunkPolicy, ScheduledLeftContextChunkPolicy
 from mstar.streaming.topology import Connection, PartitionTopology, StreamingGraphEdge
 from mstar.utils.device import DeviceCapability
+from mstar.utils.hf_snapshot import TOKENIZER_PATTERNS
 
 logger = logging.getLogger(__name__)
 
@@ -250,7 +251,10 @@ class ChatterboxModel(Model):
                 # would be a capture of its own
                 self.config.s3gen_frame_bucket = 64
         self.voices_dir = Path(voices_dir) if voices_dir else None
-        self.local_dir = resolve_snapshot(model_path_hf, cache_dir)
+        # the files the variant opens, and the ones a tokenizer may read beside them
+        self.local_dir = resolve_snapshot(
+            model_path_hf, cache_dir, files=self.config.snapshot_files(), patterns=TOKENIZER_PATTERNS,
+        )
         self.tokenizer = self._build_text_tokenizer()
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
         self._shared: dict[str, Any] = {}

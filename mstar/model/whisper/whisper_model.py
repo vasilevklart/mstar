@@ -74,6 +74,7 @@ from mstar.model.components.request_kwargs import (
     sampling_config,
     sampling_defaults,
 )
+from mstar.model.loader.iterators import SAFETENSORS_INDEX, SAFETENSORS_PATTERNS
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import ByteLevelDetokenizer, TextOutput, check_kv_pools_fit, kv_pages
 from mstar.model.whisper.components import alignment
@@ -98,11 +99,17 @@ from mstar.model.whisper.config import (
     WORDS_MARKER,
     WhisperModelConfig,
 )
+from mstar.utils.hf_snapshot import TOKENIZER_PATTERNS, fetch_index_shards
 
 logger = logging.getLogger(__name__)
 
 # greedy, as openai-whisper decodes; the checkpoint's generation_config.json overrides
 DEFAULT_SAMPLING = GREEDY_SAMPLING
+
+
+# The configs and tokenizer files, and the safetensors weights. openai/whisper-large-v3 also
+# ships fp32 shards, .bin copies and a flax copy: 24.7 GB in all for 3.1 GB.
+SNAPSHOT_PATTERNS = [*TOKENIZER_PATTERNS, *SAFETENSORS_PATTERNS]
 
 
 def _resolve_local_hf_snapshot(repo_id: str, cache_dir: str | None = None) -> str:
@@ -113,7 +120,9 @@ def _resolve_local_hf_snapshot(repo_id: str, cache_dir: str | None = None) -> st
             repo_id=repo_id,
             cache_dir=cache_dir,
             local_files_only=False,
+            allow_patterns=SNAPSHOT_PATTERNS,
         )
+        fetch_index_shards(repo_id, local_dir, cache_dir, [SAFETENSORS_INDEX])
     except Exception as e:
         logger.warning("Error downloading from HuggingFace: %s", str(e))
         return repo_id

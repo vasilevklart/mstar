@@ -65,6 +65,8 @@ from mstar.model.flux2_klein.config import (
     DIT_ATTN,
     FLUX2_KLEIN_4B,
     JOINT_TOKENS,
+    SNAPSHOT_INDEXES,
+    SNAPSHOT_PATTERNS,
     Flux2KleinConfig,
 )
 from mstar.model.flux2_klein.submodules import (
@@ -168,7 +170,9 @@ class Flux2KleinModel(Model):
     @property
     def snapshot(self):
         if self._snapshot is None:
-            self._snapshot = resolve_snapshot_dir(self.model_path_hf, self.cache_dir)
+            self._snapshot = resolve_snapshot_dir(
+                self.model_path_hf, self.cache_dir, allow_patterns=SNAPSHOT_PATTERNS, indexes=SNAPSHOT_INDEXES,
+            )
         return self._snapshot
 
     @property

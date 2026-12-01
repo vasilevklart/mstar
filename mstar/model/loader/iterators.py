@@ -251,6 +251,14 @@ def iter_safetensors_file(
     yield from _iter_files([Path(path)], device, prefix, keys, slice_spec)
 
 
+# What `iter_safetensors_shards` reads, as ``snapshot_download`` patterns: the index and its
+# shards under Hugging Face's names (`mstar.utils.hf_snapshot.fetch_index_shards` gets any
+# other the index names), or the one file. A repo's other copies of the weights (fp32 shards,
+# ``.bin``, flax) stay on the hub.
+SAFETENSORS_INDEX = "model.safetensors.index.json"
+SAFETENSORS_PATTERNS = (SAFETENSORS_INDEX, "model-*-of-*.safetensors", "model.safetensors")
+
+
 def iter_safetensors_shards(
     repo_dir: str | Path, device: torch.device | str = "cpu",
     prefix: str | None = None,

@@ -227,7 +227,7 @@ def test_conv_position_with_tails_equals_one_whole_convolution():
 
 
 def _model(tmp_path, monkeypatch, **kwargs) -> CosyVoice3Model:
-    monkeypatch.setattr("mstar.model.cosyvoice3.cosyvoice3_model.resolve_snapshot", lambda *a: str(tmp_path))
+    monkeypatch.setattr("mstar.model.cosyvoice3.cosyvoice3_model.resolve_snapshot", lambda *a, **k: str(tmp_path))
     monkeypatch.setattr(CosyVoice3Model, "_build_text_tokenizer", lambda self: None)
     return CosyVoice3Model("x", **kwargs)
 

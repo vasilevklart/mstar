@@ -491,6 +491,14 @@ class ChatterboxConfig:
     def is_multilingual(self) -> bool:
         return self.variant == "multilingual"
 
+    def snapshot_files(self) -> list[str]:
+        """The checkpoint files this variant opens: its weights, its built-in voice and
+        its own text tokenizer's tables (turbo's GPT-2 tokenizer reads whichever files
+        the snapshot holds). The repos also hold the other variants' weights and ``.pt``
+        copies: 13.9 GB for chatterbox, which reads 3.2."""
+        tables = [name for name in (self.text_tokenizer_file, self.cangjie_file) if name]
+        return [self.t3_weights, self.s3gen_weights, self.voice_encoder_weights, self.builtin_voice_file, *tables]
+
     @classmethod
     def chatterbox(cls) -> "ChatterboxConfig":
         # A 15-token first chunk carries 0.32 s of audio, and at 4 to 8

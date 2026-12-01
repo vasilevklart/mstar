@@ -274,6 +274,14 @@ class CosyVoice3Config:
     )
     flow_new_batch_sizes: tuple[int, ...] = (1, 2, 4, 8)
 
+    def snapshot_files(self) -> list[str]:
+        """The checkpoint files the model opens: the three ``.pt`` weights and the two
+        ONNX encoders (the text tokenizer reads whichever files its folder holds). The
+        repo also ships ``llm.rl.pt``, an fp32 ONNX flow estimator, a batch ONNX speech
+        tokenizer and the BlankEN LM's safetensors, none of which is read by default:
+        9.7 GB for 4.4."""
+        return [self.llm_weights, self.flow_weights, self.hift_weights, self.speech_tokenizer_onnx, self.campplus_onnx]
+
     @property
     def hift_captured(self) -> bool:
         return self.hift_context_frames > 0 and bool(self.hift_capture_frame_buckets)

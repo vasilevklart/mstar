@@ -37,7 +37,9 @@ from mstar.model.loader import (
     iter_safetensors_shards,
     load_hf_weights,
 )
+from mstar.model.loader.iterators import SAFETENSORS_INDEX, SAFETENSORS_PATTERNS
 from mstar.utils.cache_home import user_cache_dir
+from mstar.utils.hf_snapshot import fetch_index_shards
 
 logger = logging.getLogger(__name__)
 
@@ -119,10 +121,14 @@ def load_vjepa2_hf_weights(
 
 def download_vjepa2_snapshot(model_path_hf: str, cache_dir: str | None = None) -> Path:
     """Resolve the local directory for an HF V-JEPA 2 snapshot, downloading
-    if absent.  Thin wrapper over :func:`huggingface_hub.snapshot_download`."""
+    if absent: its configs and safetensors weights, not the upstream
+    ``original/model.pth`` (5.1 GB on vitl) the HF repos also ship."""
     from huggingface_hub import snapshot_download
 
-    local = snapshot_download(repo_id=model_path_hf, cache_dir=cache_dir)
+    local = snapshot_download(
+        repo_id=model_path_hf, cache_dir=cache_dir, allow_patterns=["*.json", *SAFETENSORS_PATTERNS],
+    )
+    fetch_index_shards(model_path_hf, local, cache_dir, [SAFETENSORS_INDEX])
     return Path(local)
 
 
