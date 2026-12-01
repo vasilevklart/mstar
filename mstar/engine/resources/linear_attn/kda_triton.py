@@ -134,6 +134,13 @@ def kda_decode(proj, conv_pool, conv_w, f_b, g_b, dt_bias, a_log, norm_w, state_
     return out
 
 
+def scan_stages_for(hip: bool) -> int:
+    """The scan's default pipeline depth. Three stages of its chunk loads take 120 KiB of
+    shared memory at BV 32 and 128 KiB at 64; a gfx942 CU has 64 KiB of LDS, where two fit
+    BV 32 only and one fits both (16 / 32 KiB, compiled for gfx942)."""
+    return 1 if hip else 3
+
+
 @dataclass
 class PrefillConfig:
     """Tile and precision choices; the defaults are tuned on H200 for 8 heads of 128 (one
@@ -149,10 +156,7 @@ class PrefillConfig:
     # programs on the serial path, and 64 above it
     scan_bv: int = 0
     scan_warps: int = 4
-    # The scan pipelines its chunk loads 3 deep: 120 KiB of shared memory at BV 32, 128 KiB
-    # at 64. A gfx942 CU has 64 KiB of LDS, where 2 stages fit BV 32 only and 1 fits both
-    # (16 / 32 KiB, compiled for gfx942).
-    scan_stages: int = 1 if torch.version.hip is not None else 3
+    scan_stages: int = scan_stages_for(torch.version.hip is not None)
     # tl.dot precision: "bf16" rounds the operands; "tf32" / "tf32x3" / "ieee" keep fp32.
     # bf16 everywhere is as accurate as tf32 here, and tf32 in the scan is much slower.
     solve_prec: str = "bf16"

@@ -173,24 +173,22 @@ def test_the_fused_kernels_carry_no_nvidia_ptx_on_a_hip_build():
 
     source = inspect.getsource(kda_triton)
     assert source.count("inline_asm_elementwise") == 1
-    assert "torch.version.hip is not None" in source
+    # the PTX sits in the else branch of the HIP check that picks _sigmoid
+    hip = source.index("    if torch.version.hip is not None:\n\n        @triton.jit\n        def _sigmoid(")
+    other = source.index("    else:\n\n        @triton.jit\n        def _sigmoid(", hip)
+    assert hip < other < source.index("inline_asm_elementwise")
+    assert "inline_asm" not in source[hip:other]
 
 
 def test_a_hip_build_pipelines_the_scan_one_stage_deep():
     """Three stages of the scan's chunk loads take 120-128 KiB of shared memory, past a gfx942
-    CU's 64 KiB of LDS; a HIP build's default is one (a fresh process, as the default is read
-    at import)."""
-    import subprocess
-    import sys
-
-    code = ("import torch; torch.version.hip = '7.2.0'; "
-            "from mstar.engine.resources.linear_attn.kda_triton import CONFIG, PrefillConfig; "
-            "assert CONFIG.scan_stages == PrefillConfig().scan_stages == 1, CONFIG")
-    subprocess.run([sys.executable, "-c", code], check=True, timeout=300)
+    CU's 64 KiB of LDS: one on a HIP build, three on CUDA, the default for this build."""
     from mstar.engine.resources.linear_attn import kda_triton
 
-    if torch.version.hip is None:
-        assert kda_triton.CONFIG.scan_stages == 3
+    assert kda_triton.scan_stages_for(hip=True) == 1
+    assert kda_triton.scan_stages_for(hip=False) == 3
+    expected = kda_triton.scan_stages_for(torch.version.hip is not None)
+    assert kda_triton.CONFIG.scan_stages == kda_triton.PrefillConfig().scan_stages == expected
 
 
 def test_what_the_fused_kernels_cant_run_is_refused_at_load(monkeypatch):
