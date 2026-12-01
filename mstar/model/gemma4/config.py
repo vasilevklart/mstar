@@ -14,11 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mstar.model.components.gemma4 import Gemma4TextConfig
-from mstar.model.keys import KV_CACHE, SAMPLER  # noqa: F401 (re-exported)
+from mstar.model.keys import KV_CACHE, SAMPLER, VISION_ATTN  # noqa: F401 (re-exported)
 
 GLOBAL_KV = "kv_global"
 SLIDING_ATTN = "attn_sliding"
 GLOBAL_ATTN = "attn_global"
+# the vision tower's within-image attention (`Gemma4VisionTower`), not served yet
+VISION_TOKENS = "vision_tokens"
 
 
 @dataclass(frozen=True)
