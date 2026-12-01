@@ -9,11 +9,14 @@ from mstar.utils.threads import Thread
 
 # Third-party libraries that log at INFO on essentially every operation and
 # drown out mstar's own INFO logs. huggingface_hub fetches weights/configs
-# through httpx (over httpcore/urllib3), which emits a line per HTTP request.
+# through httpx (over httpcore/urllib3), which emits a line per HTTP request;
+# huggingface_hub 2.x does it through httpx2 and httpcore2.
 # These are kept at WARNING so the global level can stay INFO without the noise.
 _NOISY_LOGGERS = (
     "httpx",
+    "httpx2",
     "httpcore",
+    "httpcore2",
     "urllib3",
     "huggingface_hub",
     "filelock",
