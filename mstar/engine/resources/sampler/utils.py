@@ -1166,8 +1166,9 @@ class TokenHistory(_Slots):
     def extend(self, rid, tokens: torch.Tensor) -> None:
         """Append ``tokens``, a span of ``rid``'s prompt, to its sequence. GPU
         thread, in the plan of the step they are the prompt of."""
-        self._sync_device()
+        # the slot before the sync, which grows the rows to hold every slot taken so far
         slot = self._rid_to_slot.get(rid)
+        self._sync_device()
         n = tokens.numel()
         if slot is None or n == 0:
             return
@@ -1193,9 +1194,10 @@ class TokenHistory(_Slots):
 
     def index_for(self, request_ids, kept=None) -> torch.Tensor:
         """An eager step's index row."""
+        slots = self._index(request_ids, len(request_ids), kept)  # before the sync, as in `extend`
         self._sync_device()
         index = torch.empty(len(request_ids), dtype=torch.long, device=self.device)
-        self._index_stager.copy_(index, self._index(request_ids, len(request_ids), kept))
+        self._index_stager.copy_(index, slots)
         return index
 
     def allocate_step_buffers(self, max_bs: int) -> None:
@@ -1207,11 +1209,12 @@ class TokenHistory(_Slots):
     def stage(self, request_ids, padded_bs: int, kept=None) -> None:
         """A captured step's index row. Inline on the GPU thread, so the copy is
         ordered behind the step before, which reads the same row."""
+        slots = self._index(request_ids, padded_bs, kept)  # before the sync, as in `extend`
         self._sync_device()
         index = self._views.get(padded_bs)
         if index is None:
             index = self._views[padded_bs] = self.step_index[:padded_bs]
-        self._index_stager.copy_(index, self._index(request_ids, padded_bs, kept))
+        self._index_stager.copy_(index, slots)
 
     def length(self, rid) -> int:
         """``rid``'s tokens so far, read back (a sync: tests and debugging)."""

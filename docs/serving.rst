@@ -572,8 +572,9 @@ its last ``N`` tokens, its prompt's included, a request's window is at most ``N`
 request without one looks back ``N`` tokens, which is transformers' whole sequence while
 the sequence is shorter. Where a model takes the ban's default from its checkpoint's
 ``generation_config.json``, its sampler has the ban already, with ``N`` at least 1024. Each
-banning request holds ``4 * (N + 1)`` bytes on the device. A step none of whose requests ban
-runs no host work for it.
+banning request holds a row of ``4 * (N + 1)`` bytes on the device from its arrival, queued or
+not; the rows double when they run out, outside the memory the KV cache was sized against,
+and aren't given back. A step none of whose requests ban runs no host work for it.
 
 ``prefix_cache: false`` turns cross-request prefix reuse off for that cache, and
 ``prefix_cache_salt`` keeps two otherwise identical deployments off each other's

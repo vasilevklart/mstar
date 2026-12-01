@@ -556,6 +556,12 @@ def test_captured_steps_ban_what_transformers_bans(lean):
         static.zero_()
         static[:len(live)].copy_(logits)
         graphs[i].replay()
+        if n == 25:  # more queue while the replay is in flight: the rows grow behind it
+            grown_from = res._ngram.rows.data_ptr()
+            for k in range(64, 192):
+                res.ingest_request(f"queued{k}", SamplingReqConfig(no_repeat_ngram_size=3))
+            res._ngram._sync_device()  # as the next step's `stage` would, before this one's read
+            assert res._ngram.rows.data_ptr() != grown_from
         tokens = outs[i][:len(live)].tolist()
         res.commit(step, _ctx(live, leases[i], lean=leanset))
         _check(rows, live, logits, tokens, n)

@@ -5,13 +5,12 @@ A request's state is its sequence so far, prompt included, as one int32 row: a
 ring of its last ``H`` tokens, then its length (``TokenHistory``), which a step
 reads and appends to in place through its index row. The kernels find the rows
 through their address, held on the device, so a captured step follows them
-when they grow. Each step ``ban_ngrams``
-sets to -inf, in place, every logit that would complete an n-gram already
-inside the row's window, and keeps what it overwrote; after the draw
-``unban_ngrams`` puts those logits back, so the caller's logits (and the raw
-log-probs read off them) are unchanged, and appends the drawn token. Two
-launches a step, fixed shapes, no host sync: the same code runs eagerly and
-inside a captured graph.
+when they grow. Each step ``ban_ngrams`` sets to -inf, in place, every logit
+that would complete an n-gram already inside the row's window, and keeps what
+it overwrote; after the draw ``unban_ngrams`` puts those logits back, so the
+caller's logits (and the raw log-probs read off them) are unchanged, and
+appends the drawn token. Two launches a step, fixed shapes, no host sync: the
+same code runs eagerly and inside a captured graph.
 """
 
 from dataclasses import dataclass
@@ -40,6 +39,7 @@ class NGramRows:
 
 def address_of(seqs: torch.Tensor) -> torch.Tensor:
     """``NGramRows.base`` for ``seqs``, which must outlive the kernels that read it."""
+    assert seqs.is_contiguous(), "the kernels step rows by H + 1"
     return torch.tensor([seqs.data_ptr()], dtype=torch.int64, device=seqs.device)
 
 

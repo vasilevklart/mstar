@@ -527,8 +527,8 @@ class SamplerResource(Resource):
         """One for a step whose draws read or update state outside the graph
         (a penalty, a history window, an RNG offset scattered on the host) or
         with a row that wants log-probs or doesn't keep its draw, or that bans
-        n-grams: its appends land in place, so they would follow repeats, but
-        no test repeats such a step yet. The rule state
+        n-grams (each repeat would read the last one's append in place;
+        untested). The rule state
         a forward stores (``loopback_writes``) is overwritten each replay, and
         commit persists the last one, so it doesn't count."""
         bufs = self._cg_buffers
@@ -735,9 +735,10 @@ class SamplerResource(Resource):
 
     def _gather_dynamic(self, ctx: StepContext, lease: SlotLease):
         """Gather the per-step RNG offset + seen-token mask (and the
-        generation history, if any) into this step's slot, and stage the
-        n-gram ban's index row, inline so they reflect the previous step's
-        committed tokens.
+        generation history, if any) into this step's slot, inline so they
+        reflect the previous step's committed tokens; and stage the n-gram
+        ban's index row, inline because there is one, which the step before
+        reads.
 
         The mask half is the expensive half and is skipped whenever the penalty
         is inert this step — see the flags in `__init__`. The RNG offset is
