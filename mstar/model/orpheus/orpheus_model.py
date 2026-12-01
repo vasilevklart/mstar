@@ -118,17 +118,23 @@ PRETRAINED_TOKENIZER = "canopylabs/orpheus-3b-0.1-pretrained"
 
 def _checkpoint_tokenizer_dir(model_path_hf: str, cache_dir: str | None) -> Path | None:
     """The served checkpoint's tokenizer files on disk: the directory itself when it is local, else
-    its snapshot, or None when the Hub won't give them (gated, missing, offline). Other errors, a
-    cache that can't be written for one, are raised rather than sent to another repo."""
+    its snapshot, or None when the Hub won't give them (gated, missing, offline, or a path that is
+    neither a directory here nor a repo id). Other errors, a cache that can't be written for one,
+    are raised rather than sent to another repo."""
     if Path(model_path_hf).is_dir():
         return Path(model_path_hf)
     from huggingface_hub import snapshot_download
-    from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError, OfflineModeIsEnabled
+    from huggingface_hub.errors import (
+        HfHubHTTPError,
+        HFValidationError,
+        LocalEntryNotFoundError,
+        OfflineModeIsEnabled,
+    )
 
     try:
         return Path(snapshot_download(repo_id=model_path_hf, cache_dir=cache_dir, allow_patterns=TOKENIZER_FILES))
-    except (HfHubHTTPError, LocalEntryNotFoundError, OfflineModeIsEnabled) as e:
-        logger.info("No tokenizer from %s (%s); reading %s's", model_path_hf, e, PRETRAINED_TOKENIZER)
+    except (HfHubHTTPError, HFValidationError, LocalEntryNotFoundError, OfflineModeIsEnabled) as e:
+        logger.warning("No tokenizer from %s (%s); reading %s's", model_path_hf, e, PRETRAINED_TOKENIZER)
         return None
 
 
