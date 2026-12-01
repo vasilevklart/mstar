@@ -98,6 +98,8 @@ def test_enabled_capture_keeps_existing_recipes(monkeypatch, device_type):
     ]
     assert [config.additional_key_info for config in configs] == [False, True, False]
     assert all(config.compile for config in configs)
+    # each compiles at the compile level (mstar serve -O), not a mode of its own
+    assert [config.compile_mode for config in configs] == [None, None, None]
     assert [config.capture_batch_sizes for config in configs] == [
         None, None, [1, 2, 4, 8, 16, 32, 64],
     ]
