@@ -279,6 +279,16 @@ The GPU model families depend on:
   Pinned to the version the attention wrappers' direct planner calls were checked against
   (``DIRECT_PLAN_FLASHINFER_VERSIONS`` in ``mstar/engine/resources/attn/wrappers.py``); on any
   other version they fall back to FlashInfer's own ``plan()``.
+- **flashinfer-jit-cache** (optional) — FlashInfer's kernels prebuilt. Without it FlashInfer
+  compiles each module it uses on a machine's first start and caches it under
+  ``~/.cache/flashinfer``; gpt-oss's MoE module alone is about 250 CUDA units, most of an hour
+  on 16 cores (set ``MAX_JOBS``, or ninja runs one compile per core plus two). Install the
+  version that matches ``flashinfer-python``, from the index for your torch's CUDA (checked:
+  ``pip install flashinfer-jit-cache==0.7.2 --index-url https://flashinfer.ai/whl/cu129`` next
+  to a CUDA 12.8 torch). Install it with its dependencies: it is a meta-package, and the
+  modules are in the per-architecture package it pulls in (``flashinfer-jit-cache-sm90a`` on
+  Hopper). With ``--no-deps`` it is a 28 KB stub, and FlashInfer compiles from source as if it
+  weren't there; ``pip show flashinfer-jit-cache-sm90a`` tells.
 - **flash-attn** — used by LingBot-World's ``reference_numerics`` mode. **Not installed by any extra**; install it separately
   (see `flash-attn (LingBot-World)`_).
 - **flash-attn-4** — Waypoint's flex-attention ``FLASH`` backend. **Not installed by any
@@ -296,7 +306,7 @@ The GPU model families depend on:
   (``+cu130``) swap in its CUDA 13 build, as the Docker images do (see
   :ref:`mooncake-cuda13`).
 
-Apart from ``flash-attn`` and ``flash-attn-4``, these are installed by the extras above. Your
+Apart from ``flashinfer-jit-cache``, ``flash-attn`` and ``flash-attn-4``, these are installed by the extras above. Your
 installed ``torch`` must match your system CUDA toolkit — ``--torch-backend=auto`` handles
 that for you (next section).
 
