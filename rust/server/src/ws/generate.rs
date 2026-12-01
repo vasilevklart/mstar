@@ -271,8 +271,8 @@ type PathsByModality = BTreeMap<String, Vec<String>>;
 /// Dropped before then (a refusal, or the socket closing while the message
 /// waits or decodes), they are removed, as Python's `finally` clauses and
 /// `_decode_ws_files_off_loop` remove them. While an append's round trip may
-/// have handed them over (`in_flight`), they go after the delay
-/// `schedule_upload_cleanup` gives the preprocess worker to read them.
+/// have handed them over (`in_flight`), they go after `UPLOAD_CLEANUP_DELAY`,
+/// which gives the preprocess worker time to read them.
 struct Uploads {
     dir: PathBuf,
     paths: PathsByModality,
@@ -294,7 +294,7 @@ impl Drop for Uploads {
         if let (true, Ok(runtime)) = (self.in_flight, tokio::runtime::Handle::try_current()) {
             let (dir, paths) = (self.dir.clone(), std::mem::take(&mut self.paths));
             runtime.spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                tokio::time::sleep(crate::UPLOAD_CLEANUP_DELAY).await;
                 crate::remove_uploads(&dir, &paths);
             });
             return;
@@ -523,7 +523,8 @@ async fn serve_one(
     } else {
         crate::serving::try_result_stream(&sock.st, &args, &rid, true).map(|s| (s, None))
     };
-    crate::schedule_upload_cleanup(&upload_dir, &args);
+    // until the message's replies are done, as the Python route's `finally` schedules it
+    let _uploads_held = crate::DeferredCleanup::hold(&sock.st, &args);
     uploads.hand_over();
     let mut stream: OutStream = match submitted {
         Ok((stream, sub)) => {

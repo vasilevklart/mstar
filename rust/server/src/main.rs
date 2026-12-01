@@ -170,6 +170,7 @@ async fn main() {
         allow_remote,
         sample_rate,
         request_timeout,
+        upload_cleanup_delay: UPLOAD_CLEANUP_DELAY,
         max_images_per_request,
         tok,
         bridge,
@@ -571,26 +572,42 @@ fn resolve_message(st: &AppState, surface: Surface) -> Result<&'static dyn OpenA
     Ok(adapter)
 }
 
+/// How long a request's uploads stay once nothing waits on them: the Python
+/// frontend's `media_io.UPLOAD_CLEANUP_DELAY_S`.
+const UPLOAD_CLEANUP_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// A request's uploads, scheduled for removal ([`schedule_upload_cleanup`])
 /// when this drops: when whatever it moved into is done with them.
 struct DeferredCleanup {
     upload_dir: PathBuf,
-    args: SubmitArgs,
+    file_paths: BTreeMap<String, Vec<String>>,
+    delay: std::time::Duration,
+}
+
+impl DeferredCleanup {
+    /// What a route holds until its first result is in, or its response is
+    /// done, as the Python routes schedule the cleanup in a `finally` after
+    /// `open_result_stream` or `collect_results`: media that waits in the
+    /// preprocess queue is still there when it is read.
+    fn hold(st: &AppState, args: &SubmitArgs) -> Self {
+        Self { upload_dir: st.upload_dir.clone(), file_paths: args.file_paths.clone(), delay: st.upload_cleanup_delay }
+    }
 }
 
 impl Drop for DeferredCleanup {
     fn drop(&mut self) {
         if tokio::runtime::Handle::try_current().is_ok() {
-            schedule_upload_cleanup(&self.upload_dir, &self.args);
+            schedule_upload_cleanup(&self.upload_dir, &self.file_paths, self.delay);
         }
     }
 }
 
-/// Delete a request's persisted media 60 s after translation, matching
-/// mstar's deferred upload cleanup. Only files under `upload_dir` are deleted.
-fn schedule_upload_cleanup(upload_dir: &std::path::Path, args: &SubmitArgs) {
-    let files: Vec<PathBuf> = args
-        .file_paths
+/// Delete a request's persisted media after `delay`, matching mstar's
+/// deferred upload cleanup. Only files under `upload_dir` are deleted.
+fn schedule_upload_cleanup(
+    upload_dir: &std::path::Path, file_paths: &BTreeMap<String, Vec<String>>, delay: std::time::Duration,
+) {
+    let files: Vec<PathBuf> = file_paths
         .values()
         .flatten()
         .map(PathBuf::from)
@@ -600,7 +617,7 @@ fn schedule_upload_cleanup(upload_dir: &std::path::Path, args: &SubmitArgs) {
         return;
     }
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        tokio::time::sleep(delay).await;
         for f in files {
             let _ = std::fs::remove_file(f);
         }
@@ -731,7 +748,7 @@ async fn chat_completions(
         }
     }
     args.report_usage = true;
-    schedule_upload_cleanup(&st.upload_dir, &args);
+    let _uploads = DeferredCleanup::hold(&st, &args);
     let request_id = rid("chatcmpl");
 
     if req.stream.unwrap_or(false) {
@@ -1159,7 +1176,7 @@ async fn audio_speech(
     }
     // Every piece reads the reference clip, and a stream submits the later ones
     // while it plays, so the clip goes when the last piece is done with it.
-    let uploads = DeferredCleanup { upload_dir: st.upload_dir.clone(), args: args.clone() };
+    let uploads = DeferredCleanup::hold(&st, &args);
     // The model's own loader judges the clip, before any piece is submitted.
     if let (Some(check), Some(bridge)) = (&ref_audio, &st.bridge) {
         if let Err((status, e)) = bridge.check_ref_audio(check, st.request_timeout).await {
@@ -1421,7 +1438,7 @@ async fn videos_generations(
         Ok(a) => a,
         Err(e) => return error(400, &e, "invalid_request_error"),
     };
-    schedule_upload_cleanup(&st.upload_dir, &args);
+    let _uploads = DeferredCleanup::hold(&st, &args);
     if let Err(r) = select_lora(&st, model.as_deref(), &mut args) {
         return r;
     }
@@ -1610,7 +1627,7 @@ async fn images_edits(State(st): State<AppState>, mut mp: Multipart) -> Response
             return error(400, &e, "invalid_request_error");
         }
     };
-    schedule_upload_cleanup(&st.upload_dir, &args);
+    let _uploads = DeferredCleanup::hold(&st, &args);
     if let Err(r) = select_lora(&st, requested_model.as_deref(), &mut args) {
         return r;
     }
@@ -1968,7 +1985,7 @@ async fn generate_finish(
         ..SubmitArgs::default()
     };
 
-    schedule_upload_cleanup(&st.upload_dir, &args);
+    let _uploads = DeferredCleanup::hold(&st, &args);
     if let Some(bridge) = &st.bridge {
         bridge.wait_for_request_id(&request_id, DUPLICATE_ID_GRACE).await;
     }
@@ -2086,9 +2103,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join("ref.wav");
         std::fs::write(&clip, b"RIFF").unwrap();
-        let mut args = super::SubmitArgs::default();
-        args.file_paths.insert("audio".into(), vec![clip.to_string_lossy().into_owned()]);
-        let uploads = super::DeferredCleanup { upload_dir: dir.clone(), args };
+        let file_paths = [("audio".to_string(), vec![clip.to_string_lossy().into_owned()])].into();
+        let uploads = super::DeferredCleanup { upload_dir: dir.clone(), file_paths, delay: super::UPLOAD_CLEANUP_DELAY };
         let held = std::sync::Arc::new(uploads); // as the speech's piece submitter holds it
         let second = held.clone();
         drop(held);
@@ -2140,6 +2156,7 @@ mod tests {
             allow_remote: false,
             sample_rate: 24000,
             request_timeout: std::time::Duration::from_secs(5),
+            upload_cleanup_delay: UPLOAD_CLEANUP_DELAY,
             max_images_per_request: 10,
             tok: None,
             bridge,
@@ -2206,10 +2223,112 @@ mod tests {
         }
     }
 
+    /// The Python bridge loop's side of a submission, behind a preprocess queue
+    /// that holds it for `wait`: it then reads the request's uploads (notes
+    /// whether each is still there), and answers with one text chunk and `done`.
+    struct SlowReader {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        /// Per submission, whether every upload was there when it was read.
+        found: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl SlowReader {
+        fn start(dir: &std::path::Path, wait: std::time::Duration) -> Self {
+            #[derive(serde::Serialize)]
+            struct Reply<'a> {
+                t: &'static str,
+                rid: &'a str,
+                sub: u64,
+                modality: &'static str,
+                #[serde(with = "serde_bytes")]
+                data: &'static [u8],
+            }
+            let peer = RawZmqCommunicator::bind("bridge", dir).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopping = stop.clone();
+            let found = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let finding = found.clone();
+            let thread = std::thread::spawn(move || {
+                while !stopping.load(Ordering::Relaxed) {
+                    let Some(frame) = peer.recv_timeout(std::time::Duration::from_millis(20)) else {
+                        continue;
+                    };
+                    let msg: Value = rmp_serde::from_slice(&frame).unwrap();
+                    if msg["t"] != "submit" {
+                        continue;
+                    }
+                    std::thread::sleep(wait);
+                    let mut paths = msg["file_paths"].as_object().unwrap().values().flat_map(|v| v.as_array().unwrap().clone());
+                    finding.lock().unwrap().push(paths.all(|p| std::path::Path::new(p.as_str().unwrap()).exists()));
+                    let (rid, sub) = (msg["rid"].as_str().unwrap(), msg["sub"].as_u64().unwrap());
+                    for (t, data) in [("chunk", &b"ok"[..]), ("done", &b""[..])] {
+                        let reply = Reply { t, rid, sub, modality: "text", data };
+                        peer.send("frontend", &rmp_serde::to_vec_named(&reply).unwrap()).unwrap();
+                    }
+                }
+            });
+            Self { stop, thread: Some(thread), found }
+        }
+    }
+
+    impl Drop for SlowReader {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
     fn socket_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mstar-metrics-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A request's uploads stay until its first result is in (or its response
+    /// is collected), as on the Python frontend, so media that waits in the
+    /// preprocess queue past the cleanup delay is still there when read.
+    #[tokio::test]
+    async fn an_upload_outlives_a_first_result_slower_than_the_cleanup_delay() {
+        let delay = std::time::Duration::from_millis(100);
+        let audio = media::b64(b"RIFF");
+        for (route, stream) in [("chat", false), ("chat", true), ("generate", false), ("generate", true)] {
+            let dir = socket_dir();
+            let backend = SlowReader::start(&dir, 5 * delay);
+            let bridge = Arc::new(Bridge::new(dir.to_str().unwrap()).unwrap());
+            let upload_dir = std::env::temp_dir().join(format!("mstar-uploads-{}", Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&upload_dir).unwrap();
+            let st = AppState {
+                python_adapter: "Qwen3OmniAdapter".into(),
+                upload_dir,
+                upload_cleanup_delay: delay,
+                ..state(Some(bridge))
+            };
+            let status = if route == "chat" {
+                let req = serde_json::from_value(json!({"model": "m", "stream": stream, "messages": [
+                    {"role": "user", "content": [
+                        {"type": "text", "text": "hi"},
+                        {"type": "input_audio", "input_audio": {"data": audio, "format": "wav"}},
+                    ]},
+                ]}))
+                .unwrap();
+                body(chat_completions(State(st.clone()), Ok(Json(req))).await).await.0
+            } else {
+                let upload = st.upload_dir.join("clip.wav");
+                std::fs::write(&upload, b"RIFF").unwrap();
+                let files = BTreeMap::from([("audio".to_string(), vec![upload.to_string_lossy().into_owned()])]);
+                generate_with(st.clone(), None, "text", stream, files).await.0
+            };
+            assert_eq!(status, StatusCode::OK, "{route} stream={stream}");
+            assert_eq!(*backend.found.lock().unwrap(), [true], "{route} stream={stream}: the upload was gone when read");
+            // the response is done, so it goes after the delay
+            tokio::time::sleep(5 * delay).await;
+            assert_eq!(std::fs::read_dir(&st.upload_dir).unwrap().count(), 0, "{route} stream={stream}");
+            let _ = std::fs::remove_dir_all(&st.upload_dir);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     async fn body(resp: Response) -> (StatusCode, Option<String>, Vec<u8>) {

@@ -38,6 +38,9 @@ pub struct AppState {
     /// Total per-request budget (mstar's `timeout_seconds`, default 600 s):
     /// exceeded => a terminal error + an abort to the conductor.
     pub request_timeout: Duration,
+    /// How long a request's uploads stay once nothing waits on them
+    /// (`UPLOAD_CLEANUP_DELAY`; a test shortens it).
+    pub upload_cleanup_delay: Duration,
     /// Largest `n` one `/v1/images/generations` request may ask for
     /// (`MSTAR_MAX_IMAGES_PER_REQUEST`, default 10).
     pub max_images_per_request: i64,
