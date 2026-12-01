@@ -1,5 +1,5 @@
-"""The platform's Inductor settings for one compiled callable, and a process-wide fix to
-Inductor's autotuning."""
+"""The platform's Inductor settings for one compiled callable, a process-wide fix to
+Inductor's autotuning, and the compile a capture config's buckets share (`compile_per_shape`)."""
 
 from __future__ import annotations
 
@@ -159,3 +159,110 @@ def compiled(fn: Callable[..., Any], dynamic_args: tuple[int, ...] = ()) -> Call
         return run(*args)
 
     return call
+
+
+def compile_per_shape(
+    fn: Callable[..., Any], mode: str | None = None, options: dict[str, Any] | None = None,
+) -> Callable[..., Any]:
+    """``torch.compile(fn)`` traced by Dynamo once per frame with its sizes symbolic, and compiled by Inductor once
+    per shape it is called with, with the sizes constant (`PerShapeInductor`), in ``mode`` with ``options``.
+
+    Symbolic from the first trace: under automatic dynamic shapes a frame's first shape keeps a static entry, and the
+    symbolic entry its second shape traces, checked first, would take the first shape again uncompiled, which a
+    capture can't do. Without duck shapes for the same reason: dims equal at the first trace would share a symbol, and
+    a shape where they differ would trace the frame again. Floats and modules' ints stay constants, as a static
+    compile has them: an unspecialized float reaches an op as a tensor's item, which an op taking a float can't
+    guard on, and a module's sizes symbolic would only slow every trace.
+    """
+    from torch.fx.experimental import _config as fx_config
+
+    compiled = torch.compile(fn, fullgraph=False, dynamic=True, backend=PerShapeInductor(mode, options))
+
+    def call(*args, **kwargs):
+        with fx_config.patch(use_duck_shape=False), torch._dynamo.config.patch(
+            specialize_float=True, allow_unspec_int_on_nn_module=False,
+        ):
+            return compiled(*args, **kwargs)
+
+    return call
+
+
+class PerShapeInductor:
+    """A ``torch.compile`` backend that compiles a graph traced with symbolic sizes once for each concrete shape it is
+    called with, with the sizes as constants, so each shape gets the kernels a static compile makes and only the
+    trace is shared (`compile_per_shape`).
+
+    A capture runner compiles one forward for every bucket of a config. Traced static, each bucket's shapes fail the
+    last one's guards, so Dynamo traces the whole forward again per bucket, every frame between its graph breaks
+    included, on every start, even when Inductor's cache holds every graph. A symbolic graph is compiled here on the
+    first call of each value of its size inputs, from those inputs taken as static, through Inductor's FX graph and
+    AOT caches. A graph without size inputs compiles as Inductor would.
+    """
+
+    def __init__(self, mode: str | None = None, options: dict[str, Any] | None = None):
+        self._inductor = torch._TorchCompileInductorWrapper(mode, options, None)
+
+    # Dynamo shares a frame's compiled entries between equal backends, as it does between torch.compile's own
+    # Inductor backends of one config: a frame several capture configs run is traced once for all of them.
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, PerShapeInductor) and self._inductor == other._inductor
+
+    def __hash__(self) -> int:
+        return hash(tuple(sorted((key, repr(value)) for key, value in self._inductor.config.items())))
+
+    def get_compiler_config(self) -> dict[str, Any]:
+        return self._inductor.get_compiler_config()
+
+    def reset(self) -> None:
+        self._inductor.reset()
+
+    def __call__(self, gm: torch.fx.GraphModule, example_inputs: list[Any]) -> Callable[..., Any]:
+        sizes = [i for i, value in enumerate(example_inputs) if isinstance(value, torch.SymInt)]
+        if not sizes or not _sizes_cover_shapes(example_inputs):
+            return self._inductor(gm, example_inputs)
+        compiled: dict[tuple[int, ...], Callable[..., Any]] = {}
+
+        @torch._dynamo.disable(reason="the compiled graph of one shape")
+        def per_shape(*args):
+            key = tuple(args[i] for i in sizes)
+            fn = compiled.get(key)
+            if fn is None:
+                fn = compiled[key] = self._compile_static(gm, list(args))
+            return fn(*args)
+
+        return per_shape
+
+    def _compile_static(self, gm: torch.fx.GraphModule, args: list[Any]) -> Callable[..., Any]:
+        """``gm`` compiled for the shapes of ``args``, its inputs taken as static, in a tracing context whose shape env
+        the FX graph cache keys on."""
+        from torch._inductor.compile_fx import compile_fx
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        if torch._dynamo.eval_frame._stance.stance == "fail_on_recompile":
+            raise RuntimeError(
+                "a compiled forward met a new shape where recompiling is refused (inside an accelerator graph "
+                "capture); its warm-up should have compiled it"
+            )
+        with torch._guards.tracing(torch._guards.TracingContext(FakeTensorMode(shape_env=ShapeEnv()))):
+            # compile_fx may mutate the graph it is given
+            return compile_fx(
+                copy.deepcopy(gm), args, config_patches=dict(self._inductor.config), ignore_shape_env=True,
+            )
+
+
+def _sizes_cover_shapes(example_inputs: list[Any]) -> bool:
+    """Whether the graph's size inputs hold every symbol in its tensor inputs' shapes, so their values fix every
+    shape. Dynamo passes each one a graph's shapes use as an input."""
+    from torch.fx.experimental.symbolic_shapes import free_symbols
+
+    given = set()
+    shaped = set()
+    for value in example_inputs:
+        if isinstance(value, torch.SymInt):
+            given |= free_symbols(value)
+        elif isinstance(value, (torch.SymFloat, torch.SymBool)):
+            return False
+        elif isinstance(value, torch.Tensor):
+            shaped |= free_symbols((value.shape, value.stride(), value.storage_offset()))
+    return shaped <= given

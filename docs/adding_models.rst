@@ -2032,7 +2032,10 @@ methods are:
    class attribute ``disable_torch_compile = True``. An encoder whose output feeds a
    prefix cache layout walk compiles with dynamic shapes instead. One that marks every
    dimension that varies with ``torch._dynamo.mark_dynamic`` in ``prepare_inputs`` sets
-   ``marks_dynamic_dims = True`` and compiles as any other submodule. The engine raises
+   ``marks_dynamic_dims = True`` and compiles as any other submodule. A captured forward is
+   traced once with its sizes symbolic and compiled per bucket with them constant, so
+   Dynamo traces it again only where its Python reads a bucket's size or a per-request
+   list (a length, a branch, a loop). The engine raises
    the recompile limit around a node's compiled calls, past ``MSTAR_RECOMPILE_LIMIT``, to
    hold an entry per bucket its compiled captures take (each batch size and token count);
    a submodule whose frames keep several entries per bucket (GLM-5.2's decoder layers are
