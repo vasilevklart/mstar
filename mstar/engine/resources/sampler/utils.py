@@ -994,8 +994,6 @@ class GenerationHistory:
     rows read it, and nothing real writes it.
     """
 
-    TOKEN_DTYPE = torch.long
-
     def __init__(self, window: int, device: torch.device, capacity: int = 64):
         self.window = window
         self.device = device
@@ -1005,7 +1003,7 @@ class GenerationHistory:
         self._free = list(range(capacity - 1, 0, -1))
         self._pending_reset: set[int] = set()
         self.count = torch.zeros(capacity, dtype=torch.int32, device=device)
-        self.tokens = torch.full((capacity, window), -1, dtype=self.TOKEN_DTYPE, device=device)
+        self.tokens = torch.full((capacity, window), -1, dtype=torch.long, device=device)
         self._stager = PinnedStager(torch.long, numel=capacity)
         # graph path, allocated by ``allocate_step_buffers``
         self.step_count: torch.Tensor | None = None
@@ -1040,7 +1038,7 @@ class GenerationHistory:
         if capacity > self.count.shape[0]:
             n = self.count.shape[0]
             count = torch.zeros(capacity, dtype=self.count.dtype, device=self.device)
-            tokens = torch.full((capacity, self.window), -1, dtype=self.TOKEN_DTYPE, device=self.device)
+            tokens = torch.full((capacity, self.window), -1, dtype=torch.long, device=self.device)
             count[:n].copy_(self.count)
             tokens[:n].copy_(self.tokens)
             self.count, self.tokens = count, tokens
@@ -1076,7 +1074,7 @@ class GenerationHistory:
         if self.step_count is not None and self.step_count.shape[0] >= max_bs:
             return
         self.step_count = torch.zeros(max_bs, dtype=torch.int32, device=self.device)
-        self.step_tokens = torch.full((max_bs, self.window), -1, dtype=self.TOKEN_DTYPE, device=self.device)
+        self.step_tokens = torch.full((max_bs, self.window), -1, dtype=torch.long, device=self.device)
         self._step_idx = torch.zeros(max_bs, dtype=torch.long, device=self.device)
 
     def gather_step(self, request_ids, padded_bs: int) -> None:
@@ -1105,17 +1103,76 @@ class GenerationHistory:
             self.tokens.index_copy_(0, idx, tokens)
 
 
-class TokenHistory(GenerationHistory):
+class TokenHistory:
     """Each banning request's sequence for the n-gram ban (`ngram.py`), its
-    prompt included and in order: ``count`` is its length so far, and position
-    p of it sits at ``p % window`` of its ring (``window`` is the ring's length,
-    the node's ``no_repeat_ngram_history``, not a request's window). The prompt
-    joins on the host's side (``extend``), each drawn token in the draw
-    (``unban_ngrams``); the slots and the graph path's round trip are
-    `GenerationHistory`'s. A request that doesn't ban takes no slot: its rows
-    read and write the scratch row, which only rows that ban nothing read."""
+    prompt included and in order, as one int32 row of ``history + 1``: a ring
+    of its last ``history`` tokens, position p at column ``p % history``, then
+    its length so far. One row, so a step moves it in one copy each way: the
+    graph path gathers this step's rows into fixed per-step rows inline
+    (``gather_step``), the replay bans from them and appends its draws, and
+    ``scatter_step`` writes them back after it, as `GenerationHistory` does.
+    The prompt joins on the host's side (``extend``).
 
-    TOKEN_DTYPE = torch.int32
+    Slots work as `GenerationHistory`'s: host bookkeeping on any thread, every
+    device write deferred to the GPU thread. Row 0 is scratch: padding rows,
+    and the rows of requests that don't ban, read and write it, and none of
+    them bans anything."""
+
+    def __init__(self, history: int, device: torch.device, capacity: int = 64):
+        self.history = history
+        self.device = device
+        self._lock = threading.Lock()
+        self._rid_to_slot: dict[Any, int] = {}
+        self._capacity = capacity
+        self._free = list(range(capacity - 1, 0, -1))
+        self._pending_reset: set[int] = set()
+        self._blank = torch.full((1, history + 1), -1, dtype=torch.int32, device=device)
+        self._blank[:, history] = 0
+        self.rows = self._blank.expand(capacity, -1).clone()
+        self._stager = PinnedStager(torch.long, numel=capacity)
+        # graph path, allocated by ``allocate_step_buffers``; views memoized,
+        # as each tensor call on the GPU thread is a GIL release postprocess can win
+        self.step_rows: torch.Tensor | None = None
+        self._step_idx: torch.Tensor | None = None
+        self._views: dict[tuple[str, int], torch.Tensor] = {}
+        self._step_real_bs = 0
+
+    def register(self, rid) -> None:
+        with self._lock:
+            if rid in self._rid_to_slot:
+                return
+            if not self._free:
+                old = self._capacity
+                self._capacity *= 2
+                self._free = list(range(self._capacity - 1, old - 1, -1))
+            slot = self._free.pop()
+            self._rid_to_slot[rid] = slot
+            self._pending_reset.add(slot)
+
+    def unregister(self, rid) -> None:
+        with self._lock:
+            slot = self._rid_to_slot.pop(rid, None)
+            if slot is not None:
+                self._pending_reset.discard(slot)
+                self._free.append(slot)
+
+    def _sync_device(self) -> None:
+        """Apply the deferred device writes. GPU thread only."""
+        with self._lock:
+            capacity = self._capacity
+            resets, self._pending_reset = self._pending_reset, set()
+        if capacity > self.rows.shape[0]:
+            rows = self._blank.expand(capacity, -1).clone()
+            rows[:self.rows.shape[0]].copy_(self.rows)
+            self.rows = rows
+        for slot in resets:
+            self.rows[slot:slot + 1].copy_(self._blank)
+
+    def _slots(self, request_ids, padded_bs: int) -> list[int]:
+        get = self._rid_to_slot.get
+        rows = [get(rid, 0) for rid in request_ids]
+        rows.extend([0] * (padded_bs - len(rows)))
+        return rows
 
     def extend(self, rid, tokens: torch.Tensor) -> None:
         """Append ``tokens``, a span of ``rid``'s prompt, to its sequence. GPU
@@ -1125,13 +1182,61 @@ class TokenHistory(GenerationHistory):
         n = tokens.numel()
         if slot is None or n == 0:
             return
-        kept = min(n, self.window)  # the ring keeps the last `window`
+        kept = min(n, self.history)  # the ring keeps the last `history`
         src = tokens.reshape(-1)[n - kept:]
-        src = to_device_nonblocking(src.to(self.TOKEN_DTYPE), self.device)
-        count = self.count[slot:slot + 1]
-        at = (count.long() + (n - kept) + torch.arange(kept, device=self.device)) % self.window
-        self.tokens[slot].index_copy_(0, at, src)
+        src = to_device_nonblocking(src.to(torch.int32), self.device)
+        row = self.rows[slot]
+        count = row[self.history:]
+        at = (count.long() + (n - kept) + torch.arange(kept, device=self.device)) % self.history
+        row.index_copy_(0, at, src)
         count.add_(n)
+
+    # -- eager --------------------------------------------------------------
+
+    def read(self, request_ids) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(slots, rows)`` for ``request_ids``: copies, which the caller
+        advances and hands back to ``write``."""
+        self._sync_device()
+        slots = torch.empty(len(request_ids), dtype=torch.long, device=self.device)
+        self._stager.copy_(slots, self._slots(request_ids, len(request_ids)))
+        return slots, self.rows.index_select(0, slots)
+
+    def write(self, slots: torch.Tensor, rows: torch.Tensor) -> None:
+        self.rows.index_copy_(0, slots, rows)
+
+    # -- graph --------------------------------------------------------------
+
+    def allocate_step_buffers(self, max_bs: int) -> None:
+        if self.step_rows is not None and self.step_rows.shape[0] >= max_bs:
+            return
+        self.step_rows = self._blank.expand(max_bs, -1).clone()
+        self._step_idx = torch.zeros(max_bs, dtype=torch.long, device=self.device)
+        self._views.clear()
+
+    def _view(self, name: str, n: int) -> torch.Tensor:
+        view = self._views.get((name, n))
+        if view is None:
+            view = self._views[(name, n)] = getattr(self, name)[:n]
+        return view
+
+    def gather_step(self, request_ids, padded_bs: int) -> None:
+        """This step's rows into the per-step rows. Inline on the GPU thread,
+        after the previous step's ``scatter_step``: single-buffered, like the
+        RNG offset, they read what that step wrote."""
+        self._sync_device()
+        idx = self._view("_step_idx", padded_bs)
+        self._stager.copy_(idx, self._slots(request_ids, padded_bs))
+        torch.index_select(self.rows, 0, idx, out=self._view("step_rows", padded_bs))
+        self._step_real_bs = len(request_ids)
+
+    def scatter_step(self, keep: torch.Tensor | None = None) -> None:
+        """The replay's advanced rows back to their slots; real rows only, and
+        of those only ``keep``'s (``SamplerBuffers.keep_mask``; None: all)."""
+        n = self._step_real_bs
+        idx, rows = self._view("_step_idx", n), self._view("step_rows", n)
+        if keep is not None:
+            rows = torch.where(keep[:, None], rows, self.rows.index_select(0, idx))
+        self.rows.index_copy_(0, idx, rows)
 
 
 # Temperatures below this are greedy: past it 1/T overflows fp32 and the paths disagree.
@@ -1618,13 +1723,13 @@ class Sampler(BaseSampler):
     def _lift_ngram_ban(self, logits, ban, rows: NGramRows, slots, tokens, request_ids, kept_rids) -> None:
         """Undo ``ban`` and keep the kept rows' draws in their sequences."""
         unban_ngrams(logits, ban, rows, tokens)
-        count, seq = rows.count, rows.tokens
+        seq = rows.rows
         if kept_rids is not None:
             sel = to_device_nonblocking(
                 [i for i, rid in enumerate(request_ids) if rid in kept_rids], slots.device, dtype=torch.long,
             )
-            slots, count, seq = slots.index_select(0, sel), count.index_select(0, sel), seq.index_select(0, sel)
-        self.ngram.write(slots, seq, count)
+            slots, seq = slots.index_select(0, sel), seq.index_select(0, sel)
+        self.ngram.write(slots, seq)
 
     def _advance_offsets(self, request_ids, kept_rids, logits: torch.Tensor) -> None:
         # FlashInfer consumes one offset unit per sampled row. The XPU kernel
@@ -1680,12 +1785,12 @@ class Sampler(BaseSampler):
         ``None`` when the node has no ban or no row asks for one."""
         if self.ngram is None or not any(c.no_repeat_ngram_size for c in configs):
             return None, None
-        slots, tokens, count = self.ngram.read(request_ids)
+        slots, rows = self.ngram.read(request_ids)
         dev = self._stage([
             [c.no_repeat_ngram_size for c in configs],
             [c.no_repeat_ngram_window_size for c in configs],
         ]).to(torch.int32)
-        return NGramRows(count=count, tokens=tokens, size=dev[0], window=dev[1], exempt=self.ngram_exempt), slots
+        return NGramRows(rows=rows, size=dev[0], window=dev[1], exempt=self.ngram_exempt), slots
 
     def _gather_filter(self, configs: list[SamplingConfig]) -> "FilterOrder | None":
         """This batch's ``FilterOrder``; ``None`` when the node lacks it or no
@@ -2951,8 +3056,8 @@ class SamplerBuffers:
             ),
             "ngram": (
                 NGramRows(
-                    count=self.ngram.step_count[:bs], tokens=self.ngram.step_tokens[:bs],
-                    size=scalar("ngram_size"), window=scalar("ngram_window"), exempt=self.ngram_exempt,
+                    rows=self.ngram.step_rows[:bs], size=scalar("ngram_size"), window=scalar("ngram_window"),
+                    exempt=self.ngram_exempt,
                 ) if self.ngram is not None else None
             ),
             "last_token_buf": self.last_token.slot_view(cg_slot, bs),

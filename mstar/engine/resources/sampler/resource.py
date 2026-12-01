@@ -364,7 +364,7 @@ class SamplerResource(Resource):
         ngram, window = cfg.no_repeat_ngram_size, cfg.no_repeat_ngram_window_size
         if ngram < 0 or window < 0:
             return f"asks for no_repeat_ngram_size={ngram}, no_repeat_ngram_window_size={window}; both must be >= 0"
-        history = self._ngram.window if self._ngram is not None else 0
+        history = self._ngram.history if self._ngram is not None else 0
         if ngram > 0 and max(ngram, window) > history:
             # past it the ring holds no whole n-gram, or not all of the window
             return (

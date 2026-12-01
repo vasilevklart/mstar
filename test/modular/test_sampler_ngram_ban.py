@@ -64,24 +64,28 @@ def reference_banned(seq, n, window, history, exempt=()) -> set[int]:
 
 
 def _rows(seqs, sizes, windows, history, device, exempt=None) -> NGramRows:
-    """``NGramRows`` holding ``seqs`` as `TokenHistory` rings."""
-    ring = torch.full((len(seqs), history), -1, dtype=torch.int32)
+    """``NGramRows`` holding ``seqs`` as `TokenHistory` rows: a ring, then the length."""
+    rows = torch.full((len(seqs), history + 1), -1, dtype=torch.int32)
     for r, seq in enumerate(seqs):
         for p in range(max(0, len(seq) - history), len(seq)):
-            ring[r, p % history] = seq[p]
+            rows[r, p % history] = seq[p]
+        rows[r, history] = len(seq)
     return NGramRows(
-        count=torch.tensor([len(s) for s in seqs], dtype=torch.int32, device=device),
-        tokens=ring.to(device),
+        rows=rows.to(device),
         size=torch.tensor(sizes, dtype=torch.int32, device=device),
         window=torch.tensor(windows, dtype=torch.int32, device=device),
         exempt=None if exempt is None else torch.tensor(exempt, dtype=torch.long, device=device),
     )
 
 
-def _ring_sequence(tokens: torch.Tensor, count: int) -> list[int]:
-    """The last ``min(count, H)`` tokens of a ring, oldest first."""
-    history = tokens.shape[-1]
-    return [int(tokens[p % history]) for p in range(max(0, count - history), count)]
+def _ring_sequence(row: torch.Tensor) -> list[int]:
+    """A `TokenHistory` row's last ``min(length, H)`` tokens, oldest first."""
+    history, count = row.shape[-1] - 1, int(row[-1])
+    return [int(row[p % history]) for p in range(max(0, count - history), count)]
+
+
+def _lengths(hist: TokenHistory, rids) -> list[int]:
+    return hist.read(rids)[1][:, -1].tolist()
 
 
 # ── CPU: plumbing ───────────────────────────────────────────────────────
@@ -133,7 +137,7 @@ def test_a_deployment_turns_the_ban_on_in_its_resources_block():
                     no_repeat_ngram_exempt_ids=(9, 5, 9)),
         SimpleNamespace(device=CPU, joint_comm_group=None),
     )
-    assert res._ngram.window == 64 and res._ngram_exempt.tolist() == [5, 9]
+    assert res._ngram.history == 64 and res._ngram_exempt.tolist() == [5, 9]
 
 
 def test_a_node_without_the_ban_builds_nothing_for_it():
@@ -150,24 +154,26 @@ def test_the_scalar_rows_carry_n_and_the_window():
     assert (bufs.ngram_size.master[1], bufs.ngram_window.master[1]) == (3, 8)
     assert (bufs.ngram_size.master[0], bufs.ngram_window.master[0]) == (0, 0)  # the trash row bans nothing
     rows = bufs.slice_for_bs(2)["ngram"]
-    assert rows.tokens.shape == (2, 16) and rows.count.shape == (2,)
+    assert rows.rows.shape == (2, 17) and rows.history == 16
 
 
 def test_a_sequence_keeps_its_last_tokens_in_order():
-    hist = TokenHistory(window=4, device=CPU, capacity=2)
+    hist = TokenHistory(history=4, device=CPU, capacity=2)
     hist.register("a")
     hist.extend("a", torch.tensor([1, 2, 3]))
     hist.extend("a", torch.tensor([4, 5, 6]))
-    _, tokens, count = hist.read(["a"])
-    assert count.tolist() == [6]
-    assert _ring_sequence(tokens[0], 6) == [3, 4, 5, 6]
+    row = hist.read(["a"])[1][0]
+    assert int(row[-1]) == 6 and _ring_sequence(row) == [3, 4, 5, 6]
     hist.extend("a", torch.arange(10, 19))  # longer than the ring: its last 4 land in place
-    _, tokens, count = hist.read(["a"])
-    assert count.tolist() == [15] and _ring_sequence(tokens[0], 15) == [15, 16, 17, 18]
+    row = hist.read(["a"])[1][0]
+    assert int(row[-1]) == 15 and _ring_sequence(row) == [15, 16, 17, 18]
     hist.extend("nobody", torch.tensor([1]))  # an unregistered request keeps nothing
+    hist.register("c")  # grows past the initial capacity, keeping a's row
+    assert _ring_sequence(hist.read(["a"])[1][0]) == [15, 16, 17, 18]
     hist.unregister("a")
     hist.register("b")  # a's slot, from an empty sequence
-    assert hist.read(["b"])[2].tolist() == [0]
+    assert hist._rid_to_slot["b"] == 1 and _lengths(hist, ["b", "c"]) == [0, 0]
+    assert 0 not in hist._rid_to_slot.values()  # the scratch row stays unowned
 
 
 def _banning(**spec) -> SamplerResource:
@@ -190,14 +196,13 @@ def test_the_prompt_joins_in_order_and_a_rebuild_adds_nothing():
     step = SamplerStep(prefill_tracked_tokens={"a": torch.tensor([4, 5]), "plain": torch.tensor([7])})
     res.plan(step, StepContext(request_ids=("a", "plain"), graph_walk="prefill", slot=0, capture=False))
     assert res._ngram_this_step
-    _, tokens, count = res._ngram.read(["a"])
-    assert _ring_sequence(tokens[0], int(count)) == [1, 2, 3, 4, 5]
+    assert _ring_sequence(res._ngram.read(["a"])[1][0]) == [1, 2, 3, 4, 5]
     # a rebuild re-prefills what the sequence already holds
     res.plan(
         SamplerStep(prefill_tracked_tokens={"a": torch.tensor([1, 2, 3, 4, 5, 6])}),
         StepContext(request_ids=("a",), graph_walk="prefill", slot=0, capture=False, rebuild_rids=frozenset({"a"})),
     )
-    assert int(res._ngram.read(["a"])[2]) == 5
+    assert _lengths(res._ngram, ["a"]) == [5]
     # a step of no banning request runs none of it
     res.plan(SamplerStep(), StepContext(request_ids=("plain",), graph_walk="decode", slot=0, capture=False))
     assert not res._ngram_this_step
@@ -271,8 +276,8 @@ def test_the_kernel_bans_what_transformers_bans(dtype, exempt):
         unban_ngrams(logits, ban, rows, drawn)
         assert torch.equal(logits, before)
         for r, seq in enumerate(seqs):
-            assert int(rows.count[r]) == len(seq) + 1
-            assert _ring_sequence(rows.tokens[r].cpu(), len(seq) + 1)[-1] == int(drawn[r])
+            row = rows.rows[r].cpu()
+            assert int(row[-1]) == len(seq) + 1 and _ring_sequence(row)[-1] == int(drawn[r])
     assert checked_hf > 20
 
 
@@ -442,7 +447,7 @@ def test_eager_steps_ban_what_transformers_bans(vocab):
     assert _cycles(rows["free"].seq[-14:])
     assert not _cycles(rows["hf"].seq[-14:])  # the ban broke its loop
     banning = ["hf", "ocr", "pair", "sampled"]
-    assert res._ngram.read(banning)[2].tolist() == [len(rows[r].seq) for r in banning]
+    assert _lengths(res._ngram, banning) == [len(rows[r].seq) for r in banning]
 
 
 @needs_cuda
@@ -508,7 +513,7 @@ def test_captured_steps_ban_what_transformers_bans(lean):
         for rid, tok in zip(live, tokens, strict=True):
             rows[rid].seq.append(tok)
     banning = [r for r in live if rows[r].n]
-    assert res._ngram.read(banning)[2].tolist() == [len(rows[r].seq) for r in banning]
+    assert _lengths(res._ngram, banning) == [len(rows[r].seq) for r in banning]
     assert _cycles(rows["free"].seq[-14:]) and not _cycles(rows["hf"].seq[-14:])
 
 
