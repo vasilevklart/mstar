@@ -712,9 +712,10 @@ def test_piecewise_regions_match_the_eager_halves():
     regions = submodule.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32)
     assert set(regions) == {text_region(8), text_region(16)} | {frame_region(f) for f in (16, 32, 64)}
     assert regions[text_region(16)].seq_len == 16 and regions[text_region(16)].capture_batch_sizes == [1, 2, 4]
-    # bs * frames <= max_batch_frames caps the decoder's batch per bucket
-    assert regions[frame_region(64)].capture_batch_sizes == [1, 2]
-    assert regions[frame_region(16)].capture_batch_sizes == [1, 2, 4]
+    # bs * frames <= max_batch_frames caps the decoder's batch per bucket; a single row
+    # replays on the two-row graph
+    assert regions[frame_region(64)].capture_batch_sizes == [2]
+    assert regions[frame_region(16)].capture_batch_sizes == [2, 4]
 
     torch.manual_seed(1)
     ids = [torch.tensor([0, 1, 5, 3, 9, 2, 0]), torch.tensor([0, 4, 4, 0])]
@@ -809,13 +810,20 @@ def test_synthesize_uses_runners_when_they_fit():
         assert a.shape == b.shape and rel_l2(a.float(), b.float()) < 5e-3
 
 
-def test_frame_batches_stay_within_the_captured_budget():
+@pytest.mark.parametrize("compile_decoder", [True, False])
+def test_frame_batches_stay_within_the_captured_budget(compile_decoder):
     config = tiny_config()
     config.capture_batch_sizes = [1, 2, 4]
     config.frame_buckets = [16, 32]
     config.max_batch_frames = 64
+    config.compile_decoder = compile_decoder
     submodule = KokoroSynthSubmodule(tiny_model(), config)
-    assert submodule.frame_capture_sizes(16) == [1, 2, 4] and submodule.frame_capture_sizes(32) == [1, 2]
+    if compile_decoder:
+        # a single row replays on the two-row graph
+        assert submodule.frame_capture_sizes(16) == [2, 4] and submodule.frame_capture_sizes(32) == [2]
+    else:
+        assert submodule.frame_capture_sizes(16) == [1, 2, 4] and submodule.frame_capture_sizes(32) == [1, 2]
+    # two rows wouldn't fit the budget: the bucket keeps its single row
     assert submodule.frame_capture_sizes(128) == [1]
     # a bucketed group is cut at the bucket's largest captured batch, so every slice can replay
     assert submodule._frame_batches(16, list(range(7)), [10] * 7) == [[0, 1, 2, 3], [4, 5, 6]]
@@ -837,7 +845,10 @@ def _recording_submodule():
     model, text_calls, frame_calls = submodule.model, [], []
     encode, synth = model.encode_text, model.synthesize_frames
     model.encode_text = lambda ids, *a: text_calls.append(ids.shape[0]) or encode(ids, *a)
-    model.synthesize_frames = lambda d, *a: frame_calls.append((d.shape[0], a[3])) or synth(d, *a)
+    # (rows, frames, a lone row beside its copy)
+    model.synthesize_frames = lambda d, *a: frame_calls.append(
+        (d.shape[0], a[3], d.shape[0] == 2 and torch.equal(d[0], d[1]))
+    ) or synth(d, *a)
     return submodule, text_calls, frame_calls
 
 
@@ -873,9 +884,59 @@ def test_oversized_batch_calls_stay_bounded():
         pcm = submodule._synthesize(padded, lengths, style, torch.full((7,), 0.3), _keys(7), {})
     assert len(pcm) == 7 and all(p.numel() > 0 for p in pcm)
     assert text_calls == [2, 2, 2, 1]
-    assert sum(bs for bs, _ in frame_calls) == 7
-    assert any(frames > 64 for _, frames in frame_calls)
-    assert all(bs * frames <= submodule.config.max_batch_frames or bs == 1 for bs, frames in frame_calls)
+    assert sum(1 if copy else bs for bs, _, copy in frame_calls) == 7
+    assert any(frames > 64 for _, frames, _ in frame_calls)
+    assert all(bs * frames <= submodule.config.max_batch_frames or bs == 1 for bs, frames, _ in frame_calls)
+
+
+def test_compiled_frame_half_traces_once_for_every_batch():
+    """The frame half compiled as the engine compiles a region (dynamic=True): each frame
+    region's capture at each of its batch sizes, in the runner's order (largest first), and a
+    lone row on the eager path reuse the first call's traces. A batch of one would trace every
+    frame again."""
+    from mstar.engine.accelerator_graph_config import PiecewiseCallInputs, PiecewiseCaptureShape
+    from mstar.model.kokoro.submodules import frame_region
+
+    config = tiny_config()
+    # no bucket equal to one of the tiny model's widths, which Dynamo's duck sizing would tie
+    config.frame_buckets = [48, 64]
+    config.capture_batch_sizes = [1, 2, 4]
+    config.max_batch_frames = 256
+    submodule = KokoroSynthSubmodule(tiny_model(), config)
+    traces = []
+
+    def backend(gm, example_inputs):
+        traces.append(gm)
+        return gm.forward
+
+    def capture(name, bs):
+        cfg = regions[name]
+        shape = PiecewiseCaptureShape(bs=bs, seq_lens=[cfg.seq_len] * bs, total_tokens=bs * cfg.seq_len)
+        cfg.capture_fn(PiecewiseCallInputs(static_inputs=cfg.make_static_inputs(shape), engine_inputs=None))
+
+    torch._dynamo.reset()
+    model = submodule.model
+    model.decode_frames = torch.compile(model.decode_frames, backend=backend, dynamic=True)
+    try:
+        regions = submodule.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32)
+        calls = [
+            (name, bs) for name in (frame_region(48), frame_region(64))
+            for bs in sorted(regions[name].capture_batch_sizes, reverse=True)
+        ]
+        assert calls == [(frame_region(48), 4), (frame_region(48), 2), (frame_region(64), 4), (frame_region(64), 2)]
+        with torch.no_grad():
+            capture(*calls[0])
+            first = len(traces)
+            for call in calls[1:]:
+                capture(*call)
+            padded, lengths, style = _random_batch(5, (6,))
+            pcm = submodule._synthesize(padded, lengths, style, torch.tensor([1.0]), _keys(1), {})
+            assert len(pcm) == 1 and len(traces) == first > 0
+            # what capturing a batch of one costs
+            capture(frame_region(48), 1)
+        assert len(traces) > first
+    finally:
+        torch._dynamo.reset()
 
 
 # --------------------------------------------------------------------------

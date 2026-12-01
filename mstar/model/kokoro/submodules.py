@@ -280,6 +280,9 @@ class KokoroSynthSubmodule(NodeSubmodule):
                 )["audio"]
             else:
                 num_frames = max(sizes[r] for r in rows)
+                if len(rows) == 1 and self._pads_single_rows(num_frames):
+                    # beside a copy of itself, as a replay pads it (frame_capture_sizes)
+                    index = index.repeat(2)
                 audio, _ = self.model.synthesize_frames(
                     d[index], t_en[index], pred_dur[index], style[index], num_frames, noise_key[index]
                 )
@@ -300,9 +303,23 @@ class KokoroSynthSubmodule(NodeSubmodule):
         return pcm
 
     def frame_capture_sizes(self, bucket: int) -> list[int]:
-        """Batch sizes captured for a frame bucket: ``bs * bucket <= max_batch_frames``."""
+        """Batch sizes captured for a frame bucket: ``bs * bucket <= max_batch_frames``.
+
+        With the frame half compiled, a single row replays on the two-row graph rather than
+        one of its own: Dynamo traces a batch of one apart from every larger batch (it
+        specializes sizes 0 and 1), so capturing one traced all of ``decode_frames`` a
+        second time on every start.
+        """
         cfg = self.config
-        return [bs for bs in cfg.capture_batch_sizes if bs * bucket <= cfg.max_batch_frames] or [1]
+        sizes = [bs for bs in cfg.capture_batch_sizes if bs * bucket <= cfg.max_batch_frames] or [1]
+        if self._pads_single_rows(bucket):
+            sizes = sorted({max(bs, 2) for bs in sizes})
+        return sizes
+
+    def _pads_single_rows(self, frames: int) -> bool:
+        """Whether a lone row of ``frames`` frames runs the frame half as two rows: when that
+        half is compiled and two rows stay within ``max_batch_frames``."""
+        return self.config.compile_decoder and 2 * frames <= self.config.max_batch_frames
 
     def _frame_batches(self, bucket: int | None, rows: list[int], sizes: list[int]) -> list[list[int]]:
         """Split one frame group so no decoder call exceeds what start-up captured.

@@ -135,7 +135,8 @@ class KokoroModelConfig:
     # padded frame count (~1.33x spacing keeps padding under a third). A batch
     # is grouped by frame bucket so short and long sentences do not pad each
     # other; ``max_batch_frames`` caps ``batch * frames`` per captured graph to
-    # bound the decoder's activations.
+    # bound the decoder's activations. The compiled decoder half captures 2 for
+    # 1: a single row replays on the two-row graph (``frame_capture_sizes``).
     text_buckets: list[int] = field(default_factory=lambda: [32, 64, 96, 128, 192, 256, 384, 512])
     frame_buckets: list[int] = field(
         default_factory=lambda: [48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536]
@@ -152,7 +153,7 @@ class KokoroModelConfig:
     # ``torch.compile`` the frame half (F0/energy heads + decoder) with dynamic
     # shapes on CUDA: inductor fuses its many elementwise ops (masks, AdaIN,
     # Snake) and the fused kernels are what the CUDA graphs capture. One
-    # compile serves every bucket. Off on CPU.
+    # trace serves every bucket from two rows up. Off on CPU.
     compile_decoder: bool = True
 
     # ---------------------------------------------------------------------
