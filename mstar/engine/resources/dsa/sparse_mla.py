@@ -194,3 +194,115 @@ def sparse_mla_paged(
     paging = (pages, row_table, row_first, row_position, page_size)
     mode = _WINDOW if picks is None else _PICKS
     return _launch(q_nope, q_pe, kv, K, mode.value, picks, paging, sm_scale, sinks, splits, out)
+
+
+# a prefill window tile: rows (consecutive positions of one request) x heads per program, keys per inner step
+_TILE_ROWS, _TILE_HEADS, _TILE_N = 4, 16, 32
+
+
+@triton.jit
+def _window_tile_kernel(
+    qn_ptr, qp_ptr, kv_ptr, pages_ptr, table_ptr, first_ptr, pos_ptr, tile_row_ptr, tile_n_ptr, sinks_ptr, out_ptr,
+    H, W, sm_scale, s_qn_t, s_qn_h, s_qp_t, s_qp_h, s_kv, s_o_t, s_o_h,
+    RANK: tl.constexpr, ROPE: tl.constexpr, BT: tl.constexpr, BH: tl.constexpr, BLOCK_N: tl.constexpr,
+    PAGE: tl.constexpr, HAS_SINKS: tl.constexpr,
+):
+    """One tile of up to BT rows at consecutive positions of one request, BH heads: flash attention over the keys
+    the tile's windows reach, each read once for all its rows (the split kernel reads a row's window per row)."""
+    tile = tl.program_id(0)
+    h0 = tl.program_id(1) * BH
+    r0 = tl.load(tile_row_ptr + tile).to(tl.int64)
+    nrows = tl.load(tile_n_ptr + tile)
+    m = tl.arange(0, BT * BH)
+    i = m // BH
+    head = h0 + m % BH
+    live_m = (i < nrows) & (head < H)
+    row = r0 + i
+    d = tl.arange(0, RANK)
+    r = tl.arange(0, ROPE)
+    q_nope = tl.load(qn_ptr + row[:, None] * s_qn_t + head[:, None] * s_qn_h + d[None, :], mask=live_m[:, None],
+                     other=0.0)
+    q_pe = tl.load(qp_ptr + row[:, None] * s_qp_t + head[:, None] * s_qp_h + r[None, :], mask=live_m[:, None],
+                   other=0.0)
+    # each query's position; the tile's rows share their request's table and first slot
+    p_row = tl.load(pos_ptr + row, mask=live_m, other=0).to(tl.int64)
+    table = tl.load(table_ptr + r0).to(tl.int64)
+    first = tl.load(first_ptr + r0).to(tl.int64)
+    pos0 = tl.load(pos_ptr + r0).to(tl.int64)
+    lo = tl.maximum(pos0 - W + 1, 0)
+    hi = pos0 + nrows - 1
+    m_i = tl.full([BT * BH], -1.0e30, dtype=tl.float32)
+    s_i = tl.zeros([BT * BH], dtype=tl.float32)
+    acc = tl.zeros([BT * BH, RANK], dtype=tl.float32)
+    for n0 in range(lo - lo % BLOCK_N, hi + 1, BLOCK_N):
+        k = n0 + tl.arange(0, BLOCK_N)
+        k_live = (k >= lo) & (k <= hi)
+        at = tl.where(k_live, k, 0) + first
+        page = tl.load(pages_ptr + table + at // PAGE, mask=k_live, other=0).to(tl.int64)
+        slot = tl.where(k_live, page * PAGE + at % PAGE, 0) * s_kv
+        c = tl.load(kv_ptr + slot[:, None] + d[None, :], mask=k_live[:, None], other=0.0)
+        rp = tl.load(kv_ptr + slot[:, None] + RANK + r[None, :], mask=k_live[:, None], other=0.0)
+        qk = tl.dot(q_nope, tl.trans(c)) + tl.dot(q_pe, tl.trans(rp))
+        live = k_live[None, :] & (k[None, :] <= p_row[:, None]) & (k[None, :] > p_row[:, None] - W)
+        qk = tl.where(live, qk * sm_scale, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(qk, 1))
+        alpha = tl.exp(m_i - m_new)
+        p = tl.exp(qk - m_new[:, None])
+        s_i = s_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(c.dtype), c)
+        m_i = m_new
+    if HAS_SINKS:
+        # the sink, a value-less logit per head, in the softmax's denominator
+        sink = tl.load(sinks_ptr + head, mask=live_m, other=-1.0e30).to(tl.float32)
+        big = tl.maximum(m_i, sink)
+        acc = acc * tl.exp(m_i - big)[:, None]
+        s_i = s_i * tl.exp(m_i - big) + tl.exp(sink - big)
+    o = tl.where(s_i[:, None] > 0, acc / tl.maximum(s_i, 1.0e-30)[:, None], 0.0)
+    tl.store(out_ptr + row[:, None] * s_o_t + head[:, None] * s_o_h + d[None, :], o.to(out_ptr.dtype.element_ty),
+             mask=live_m[:, None])
+
+
+def window_tiles(q_starts: list[int], q_lens: list[int], device: torch.device,
+                 rows: int = _TILE_ROWS) -> tuple[torch.Tensor, torch.Tensor]:
+    """The tiles of `window_mla_tiles` for spans of consecutive rows (each a request's rows of the step, at
+    consecutive positions): each span cut into tiles of up to ``rows`` rows; ``(first row, rows)`` int32 each."""
+    import numpy as np
+
+    starts, lens = [], []
+    for q0, n in zip(q_starts, q_lens, strict=True):
+        if n > 0:
+            at = np.arange(q0, q0 + n, rows)
+            starts.append(at)
+            lens.append(np.minimum(q0 + n - at, rows))
+    if not starts:
+        empty = torch.empty(0, dtype=torch.int32)
+        return empty.to(device), empty.to(device)
+    host = np.concatenate([np.concatenate(starts), np.concatenate(lens)]).astype(np.int32)
+    both = torch.from_numpy(host).to(device, non_blocking=True)
+    return both[:len(host) // 2], both[len(host) // 2:]
+
+
+def window_mla_tiles(
+    q_nope: torch.Tensor, q_pe: torch.Tensor, kv: torch.Tensor, pages: torch.Tensor, row_table: torch.Tensor,
+    row_first: torch.Tensor, row_position: torch.Tensor, page_size: int, sm_scale: float, window: int,
+    tiles: tuple[torch.Tensor, torch.Tensor], *, sinks: torch.Tensor | None = None, out: torch.Tensor | None = None,
+    rows: int = _TILE_ROWS,
+) -> torch.Tensor:
+    """`sparse_mla_paged` with ``window``, for a prefill: ``tiles`` (`window_tiles`) cover every row with tiles of
+    up to ``rows`` rows at consecutive positions of one request, and a tile reads the keys its rows' windows reach
+    once for all of them. Writes ``out`` when given (any strides, unit in the last dim)."""
+    T, H, rank = q_nope.shape
+    if out is None:
+        out = torch.empty(T, H, rank, dtype=q_nope.dtype, device=q_nope.device)
+    tile_row, tile_n = tiles
+    if T == 0 or tile_row.numel() == 0:
+        return out
+    q_nope, q_pe = _unit_last(q_nope), _unit_last(q_pe)
+    _window_tile_kernel[(tile_row.numel(), triton.cdiv(H, _TILE_HEADS))](
+        q_nope, q_pe, kv, pages, row_table, row_first, row_position, tile_row, tile_n,
+        sinks if sinks is not None else row_position, out, H, window, sm_scale,
+        q_nope.stride(0), q_nope.stride(1), q_pe.stride(0), q_pe.stride(1), kv.stride(0), out.stride(0),
+        out.stride(1), RANK=rank, ROPE=q_pe.shape[-1], BT=rows, BH=_TILE_HEADS, BLOCK_N=_TILE_N, PAGE=page_size,
+        HAS_SINKS=sinks is not None, num_warps=8, num_stages=2,
+    )
+    return out
