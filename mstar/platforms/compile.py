@@ -180,8 +180,8 @@ def compile_per_shape(
     an eager region inherits all of this, so it pins its own (`compiled`).
 
     A frame traced again for a later shape (a guard on a size the first trace specialized) can take an earlier
-    shape from the trace that compiled it; a capture of that shape is then refused, as a recompile is, and the
-    bucket runs eagerly.
+    shape from the trace that compiled it; a capture of that shape is then refused (`CompileRefused`), and the
+    capture runner warms it up once more and captures it again.
     """
     from torch.fx.experimental import _config as fx_config
 
@@ -194,6 +194,11 @@ def compile_per_shape(
             return traced(*args, **kwargs)
 
     return call
+
+
+class CompileRefused(RuntimeError):
+    """A `PerShapeInductor` graph met a shape it has not compiled where compiling is refused (``fail_on_recompile``,
+    inside an accelerator graph capture). One eager call at that shape compiles it, and the capture can run again."""
 
 
 class PerShapeInductor:
@@ -252,7 +257,7 @@ class PerShapeInductor:
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
         if torch._dynamo.eval_frame._stance.stance == "fail_on_recompile":
-            raise RuntimeError(
+            raise CompileRefused(
                 "a compiled forward met a shape its trace has not compiled where recompiling is refused (inside an "
                 "accelerator graph capture): its warm-up didn't run it, or a later trace of the frame took it"
             )

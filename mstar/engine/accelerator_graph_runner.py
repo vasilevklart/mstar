@@ -44,7 +44,12 @@ from mstar.model.submodule_base import (
     with_segment_steps,
 )
 from mstar.platforms import current_platform
-from mstar.platforms.compile import compile_per_shape, deterministic_inductor_options, with_inductor_overrides
+from mstar.platforms.compile import (
+    CompileRefused,
+    compile_per_shape,
+    deterministic_inductor_options,
+    with_inductor_overrides,
+)
 from mstar.utils import profiler
 from mstar.utils.device import DeviceCapability
 
@@ -1125,30 +1130,68 @@ class AcceleratorGraphRunner:
         # one shape, so a bucket holding only some of them would silently hand
         # pre-plan and replay the same buffers.
         captured: dict[BucketKey, dict[int, tuple[CGSlotSpec, AcceleratorGraphSlot]]] = {}
-        # every plain bucket before any lean twin, so a twin can't take a plain one's memory
-        for spec in sorted(slot_specs, key=lambda spec: (bool(spec.bucket.lean), -costs[spec.bucket])):
-            if spec.bucket not in planned:
-                continue
-            # every rank barriers once per spec, pass or fail — a rank that
-            # stopped early here would leave the others waiting
-            self._comm_group.instance.barrier()
 
+        def capture(spec: CGSlotSpec, forwards: int, first: bool) -> bool:
+            """Capture ``spec`` into ``captured``, or log why it failed. False only on a ``first`` try that a
+            compiled forward refused to compile inside (`CompileRefused`), which is tried again."""
             try:
-                slot = self._capture_one(spec, forwards=0 if sized else self.NUM_WARMUP)
-            except Exception:
+                slot = self._capture_one(spec, forwards=forwards)
+            except Exception as e:
+                if first and isinstance(e, CompileRefused):
+                    return False
                 # a lean twin's steps replay its plain bucket instead (`_report_dropped`)
                 logger.log(
                     logging.WARNING if spec.bucket.lean else logging.ERROR,
                     "Failed to capture accelerator graph for %s: %s",
                     self._submodule_name, spec, exc_info=True
                 )
-                continue
-
+                return True
             captured.setdefault(spec.bucket, {})[spec.slot] = (spec, slot)
             if  len(captured[spec.bucket]) == self._num_slots:
                 logger.info(
                     "Captured accelerator graph for %s: %s (%d slots)",
                     self._submodule_name, spec.bucket, self._num_slots
+                )
+            return True
+
+        # every plain bucket before any lean twin, so a twin can't take a plain one's memory
+        order = [
+            spec for spec in sorted(slot_specs, key=lambda spec: (bool(spec.bucket.lean), -costs[spec.bucket]))
+            if spec.bucket in planned
+        ]
+        refused = []
+        for spec in order:
+            # every rank barriers once per spec, pass or fail — a rank that
+            # stopped early here would leave the others waiting
+            self._comm_group.instance.barrier()
+            if not capture(spec, forwards=0 if sized else self.NUM_WARMUP, first=True):
+                refused.append(spec)
+
+        # A frame traced again for a later bucket can take an earlier one from the trace that compiled it, which then
+        # refuses to compile that bucket's shape inside its capture (`compile_per_shape`). One eager forward compiles
+        # it there, and the capture runs again. Where any rank was refused, every rank runs that forward, as it may
+        # hold collectives; a rank that captured the spec runs only the forward. Agreed over every spec, in the
+        # configs' order, which every rank shares.
+        settled = self._comm_group.agree([int(spec not in refused) for spec in slot_specs], ReduceOp.MIN)
+        again = [spec for spec, ok in zip(slot_specs, settled, strict=True) if not ok]
+        for spec in order:
+            if spec not in again:
+                continue
+            self._comm_group.instance.barrier()
+            if spec in refused:
+                logger.info(
+                    "%s: a compiled forward refused to compile inside the capture of %s; "
+                    "capturing it again after one eager forward", self._submodule_name, spec,
+                )
+                capture(spec, forwards=1, first=False)
+                continue
+            try:
+                with self._warmed(spec, forwards=1):
+                    pass
+            except Exception:
+                logger.error(
+                    "%s: the eager forward of %s, run beside another rank's capture of it, failed",
+                    self._submodule_name, spec, exc_info=True,
                 )
 
         agreed = _beside_plain(self._buckets_captured_everywhere(slot_specs, captured))

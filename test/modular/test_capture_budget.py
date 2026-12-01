@@ -35,6 +35,7 @@ from mstar.engine.accelerator_graph_runner import (
     plan_captures,
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, SubmoduleStep
+from mstar.platforms.compile import CompileRefused
 from mstar.testing_utils.engine import make_engine, make_mgmt
 
 _GIB = 2**30
@@ -809,6 +810,11 @@ class _StubPlannedRunner:
         self.forwards: list[int] = []
         # buckets whose capture raises
         self.failing: set[BucketKey] = set()
+        # buckets whose compiled forward refuses to compile in a capture with no eager forward before it, or in any
+        self.refusing: set[BucketKey] = set()
+        self.refusing_always: set[BucketKey] = set()
+        # (bucket, forwards) of each warm-up run without a capture
+        self.warmed: list[tuple[BucketKey, int]] = []
 
     def prepare_for_capture(self):
         return self._specs
@@ -818,7 +824,14 @@ class _StubPlannedRunner:
         self.forwards.append(forwards)
         if spec.bucket in self.failing:
             raise RuntimeError("out of memory")
+        if spec.bucket in self.refusing_always or (spec.bucket in self.refusing and not forwards):
+            raise CompileRefused("a compiled forward met a shape its trace has not compiled")
         return spec.bucket
+
+    @contextmanager
+    def _warmed(self, spec, forwards):
+        self.warmed.append((spec.bucket, forwards))
+        yield
 
     _get_addtl_slot_specs = staticmethod(lambda spec: [])
     _log_memory = staticmethod(lambda before, after: None)
@@ -860,6 +873,56 @@ def test_capture_warms_a_bucket_up_only_when_sizing_did_not(planned, forwards):
 
     assert sorted(runner.tried, key=str) == sorted([_DECODE, _PREFILL], key=str)
     assert runner.forwards == [forwards, forwards], "a capture must run the warm-up sizing didn't"
+
+
+class _ScriptedPeer(_PeerGroup):
+    """A peer whose flags are ``answers[i]`` in the ``i``-th agreement: what it planned, the costs (MAX), the specs
+    it settled without a retry, what it captured."""
+
+    def __init__(self, *answers: list[int]):
+        super().__init__([])
+        self._answers = list(answers)
+
+    def agree(self, values, op):
+        self._peer = self._answers.pop(0)
+        return super().agree(values, op)
+
+
+def test_a_capture_refused_a_compile_is_captured_again_after_one_eager_forward():
+    """A frame traced again for a later bucket can take an earlier bucket from
+    the trace that compiled it. That bucket's capture then meets a shape its
+    compiled graph refuses to compile inside a capture, and it ran eagerly."""
+    runner = _StubPlannedRunner([_DECODE, _PREFILL], peer=[True, True])
+    runner.refusing = {_DECODE}
+
+    runner.warmup_and_capture({_DECODE, _PREFILL})
+
+    assert runner.tried == [_DECODE, _PREFILL, _DECODE]
+    assert runner.forwards == [0, 0, 1], "the second try runs the forward that compiles the bucket's shape"
+    assert set(runner._buckets) == {_DECODE, _PREFILL} and runner.dropped_buckets == []
+
+
+def test_a_rank_runs_the_forward_of_a_capture_its_peer_tries_again():
+    """The forward may hold collectives, so every rank of the group runs it."""
+    runner = _StubPlannedRunner([_DECODE, _PREFILL], peer=[])
+    runner._comm_group.instance = _ScriptedPeer([1, 1], [0, 0], [0, 1], [1, 1])
+
+    runner.warmup_and_capture({_DECODE, _PREFILL})
+
+    assert runner.tried == [_DECODE, _PREFILL], "a spec this rank captured is not captured again"
+    assert runner.warmed == [(_DECODE, 1)], "its forward runs beside the peer's"
+    assert set(runner._buckets) == {_DECODE, _PREFILL}
+
+
+def test_a_capture_refused_twice_runs_eagerly(caplog):
+    runner = _StubPlannedRunner([_DECODE, _PREFILL], peer=[True, True])
+    runner.refusing_always = {_DECODE}
+
+    runner.warmup_and_capture({_DECODE, _PREFILL})
+
+    assert runner.tried == [_DECODE, _PREFILL, _DECODE], "a spec is tried again once"
+    assert runner.dropped_buckets == [_DECODE]
+    assert "Failed to capture accelerator graph for Thinker" in caplog.text
 
 
 @pytest.mark.parametrize(
