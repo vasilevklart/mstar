@@ -37,6 +37,7 @@ from mstar.engine.state import (
     sample,
 )
 from mstar.model.components.audio_features import LogMelSpectrogram
+from mstar.model.components.decoder_layer import eager_frame
 from mstar.model.components.token_step import TokenStepNode
 from mstar.model.submodule_base import (
     ARNodeInputs,
@@ -210,6 +211,9 @@ class WhisperEncoderSubmodule(NodeSubmodule):
     ) -> bool:
         return True
 
+    # Eager, so the compiled frame is the encoder's alone: one entry per request guards the batch size as a list
+    # length, which would trace the whole encoder again for every captured batch size.
+    @eager_frame
     def forward_batched(
         self,
         graph_walk: str,
