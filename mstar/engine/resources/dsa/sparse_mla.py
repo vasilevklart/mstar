@@ -175,7 +175,7 @@ def sparse_mla(
 ) -> torch.Tensor:
     """``(T, H, rank)``: each row's absorbed MLA over ``kv[slots[t]]`` (``slots (T, K)``, negative for none), with a
     sink per head when ``sinks (H,)`` is given."""
-    return _launch(q_nope, q_pe, kv, slots.shape[1], _SLOTS, slots, None, sm_scale, sinks, splits, None)
+    return _launch(q_nope, q_pe, kv, slots.shape[1], _SLOTS.value, slots, None, sm_scale, sinks, splits, None)
 
 
 def sparse_mla_paged(
@@ -192,5 +192,5 @@ def sparse_mla_paged(
         raise ValueError("sparse_mla_paged takes picks or a window, one of them")
     K = window if picks is None else picks.shape[1]
     paging = (pages, row_table, row_first, row_position, page_size)
-    return _launch(q_nope, q_pe, kv, K, _WINDOW if picks is None else _PICKS, picks, paging, sm_scale, sinks, splits,
-                   out)
+    mode = _WINDOW if picks is None else _PICKS
+    return _launch(q_nope, q_pe, kv, K, mode.value, picks, paging, sm_scale, sinks, splits, out)
