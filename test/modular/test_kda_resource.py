@@ -139,10 +139,10 @@ def test_refuses_a_pool_it_cannot_run(kwargs, match):
 
 
 def test_default_kernels(monkeypatch):
-    """The resource picks the fused kernels where they run the pool and the layers it binds,
-    and the torch reference (no captured prefill) off CUDA, on ROCm (the fused kernels inline
-    PTX), at a head dim they aren't validated for, and for a layer with a full-rank output gate.
-    A spec that leaves the config's default backend builds."""
+    """The resource picks the fused kernels where they run the pool and the layers it binds
+    (a ``"cuda"`` device, NVIDIA's or AMD's), and the torch reference (no captured prefill) off
+    the GPU, at a head dim they aren't validated for, and for a layer with a full-rank output
+    gate. A spec that leaves the config's default backend builds."""
     _, kda = build(backend=LinearAttnBackend.FLASHINFER)
     assert isinstance(kda, KDAManager) and isinstance(kda.kernels, TorchKDAKernels)
     assert not kda.prefill_capturable
@@ -162,10 +162,18 @@ def test_default_kernels(monkeypatch):
     kda = built_on_cuda(dim=128)
     kda.bind_layer(lower_bound=-5.0, full_rank_output_gate=True)
     assert isinstance(kda.kernels, TorchKDAKernels)
-    monkeypatch.setattr(kda_mod.current_platform, "is_rocm", lambda: True)
-    assert isinstance(built_on_cuda(dim=128).kernels, TorchKDAKernels)
-    # the torch reference takes any activation dtype and bound
-    assert isinstance(built_on_cuda(dim=128, conv_dtype=torch.float16).kernels, TorchKDAKernels)
+
+
+def test_the_fused_kernels_carry_no_nvidia_ptx_on_a_hip_build():
+    """On ROCm the fused kernels run too: their one PTX op, the sigmoid's rcp.approx, is
+    plain fp32 division in a HIP build (`_sigmoid`), so the kernels' source has no other."""
+    import inspect
+
+    from mstar.engine.resources.linear_attn import kda_triton
+
+    source = inspect.getsource(kda_triton)
+    assert source.count("inline_asm_elementwise") == 1
+    assert "torch.version.hip is not None" in source
 
 
 def test_what_the_fused_kernels_cant_run_is_refused_at_load(monkeypatch):

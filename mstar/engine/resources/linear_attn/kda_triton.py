@@ -238,13 +238,23 @@ if _HAS_TRITON:
         else:
             return tl.dot(a.to(tl.float32), b.to(tl.float32), input_precision=PREC)
 
-    @triton.jit
-    def _sigmoid(x):
-        """1 / (1 + exp(-x)) as two MUFU ops (ex2, rcp.approx): within ~2 ulp of fp32, and
-        every use rounds to bf16 or sums afterwards."""
-        den = 1.0 + tl.exp2(x * -1.4426950408889634)
-        return tl.inline_asm_elementwise("rcp.approx.ftz.f32 $0, $1;", "=r,r", [den],
-                                         dtype=tl.float32, is_pure=True, pack=1)
+    if torch.version.hip is not None:
+
+        @triton.jit
+        def _sigmoid(x):
+            """1 / (1 + exp(-x)): ex2, then fp32 division. The NVIDIA build's rcp.approx is
+            PTX, which a HIP build can't take; every use rounds to bf16 or sums afterwards."""
+            return 1.0 / (1.0 + tl.exp2(x * -1.4426950408889634))
+
+    else:
+
+        @triton.jit
+        def _sigmoid(x):
+            """1 / (1 + exp(-x)) as two MUFU ops (ex2, rcp.approx): within ~2 ulp of fp32, and
+            every use rounds to bf16 or sums afterwards."""
+            den = 1.0 + tl.exp2(x * -1.4426950408889634)
+            return tl.inline_asm_elementwise("rcp.approx.ftz.f32 $0, $1;", "=r,r", [den],
+                                             dtype=tl.float32, is_pure=True, pack=1)
 
     @triton.jit
     def _chunk_rows(chunks, starts, lens, ic, C: tl.constexpr):
