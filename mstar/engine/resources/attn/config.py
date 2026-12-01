@@ -33,6 +33,28 @@ class AttnBackend(Enum):
     FLASHINFER_MLA = "flashinfer_mla"
     # ROCm: AITER's Triton unified attention over the paged cache
     AITER = "aiter"
+    # ROCm: Multi-head Latent Attention over a ``KVLayout.MLA`` cache on AITER's Triton MLA
+    # kernels; the same absorbed queries as FLASHINFER_MLA
+    AITER_MLA = "aiter_mla"
+
+
+def mla_backend() -> AttnBackend:
+    """The MLA backend ``AUTO`` resolves to over a ``KVLayout.MLA`` cache on this platform."""
+    from mstar.platforms import current_platform
+
+    return AttnBackend.AITER_MLA if current_platform.is_rocm() else AttnBackend.FLASHINFER_MLA
+
+
+def mla_rope_slot(rope_dim: int) -> int:
+    """The width of the rope slot an MLA cache row keeps on this platform, for a model with
+    ``rope_dim`` decoupled dims: ``rope_dim``, except on ROCm, where AITER's MLA kernels take a
+    rope part of at least 16 columns, so a NoPE model (0) keeps a zero slot 64 wide, DeepSeek's.
+    A zero slot against a zero query part leaves the scores as they are."""
+    from mstar.platforms import current_platform
+
+    if rope_dim == 0 and current_platform.is_rocm():
+        return 64
+    return rope_dim
 
 
 @dataclass
