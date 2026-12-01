@@ -313,7 +313,7 @@ def _pdl(t: torch.Tensor, tokens: int) -> bool:
 def _launch(pdl: bool) -> dict:
     """The launch keyword for ``pdl``: ``launch_pdl`` is an option of NVIDIA's Triton backend
     only, and a HIP build's JIT refuses it whatever its value (``_pdl`` is False there)."""
-    return {} if torch.version.hip is not None else {"launch_pdl": pdl}
+    return {} if current_platform.is_rocm() else {"launch_pdl": pdl}
 
 
 def hc_pre(streams, fn, hc_scale, hc_base, norm_w, *, rms_eps, hc_eps, iters, norm_eps, update=None):
