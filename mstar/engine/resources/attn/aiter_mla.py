@@ -14,6 +14,12 @@ The kernels read one block-table entry per KV tile, a tile as long as a block. A
 the cache is read as sub-pages of ``SUBPAGE`` tokens (its pages are contiguous, so the
 view is free) and the block table names sub-pages.
 
+The kernels load whole tiles and mask only the scores, so a non-finite latent past a row's
+length would reach the output (0 * NaN). A tile here never leaves the row's own pages (no
+tile is longer than a page), so the sink page that capture's dummy rows write is never read
+for a real row, and past a row's length its last page holds only what a request wrote there
+or the pool's zeros.
+
 The kernels take a rope part of at least 16 columns; a cache without one (a NoPE model)
 keeps a zero slot ``mla_rope_slot`` wide on ROCm. They return no log-sum-exp, so a
 context-parallel pool and steps split over SP ranks are refused, as is

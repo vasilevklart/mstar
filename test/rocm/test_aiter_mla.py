@@ -139,6 +139,25 @@ def test_a_captured_decode_replays_new_rows(rank, rope, heads):
                                    atol=ATOL, rtol=RTOL)
 
 
+@pytest.mark.parametrize("mix", ["decode", "extend"])
+def test_a_non_finite_sink_page_never_reaches_a_real_row(mix):
+    """Capture's dummy rows write the sink page, which may hold non-finite latents; a real
+    row's tiles stay on its own pages, its pad column included."""
+    rank, rope, heads = 512, 64, 8
+    m = manager(rank, rope, heads)
+    layer = make_layer(rank, rope)
+    layer[SINK_PAGE] = float("nan")
+    views = views_for(MIXES[mix])
+    m.plan(AttentionStep(), context(views))
+    tokens = sum(v.to_compute for v in views)
+    q_nope = torch.randn(tokens, heads, rank, device=DEV, dtype=torch.bfloat16)
+    q_pe = torch.randn(tokens, heads, rope, device=DEV, dtype=torch.bfloat16)
+    out = m.run(q_nope, kv_cache_layer=layer, q_pe=q_pe)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out.float(), reference(q_nope, q_pe, layer, views, rank, m._scale),
+                               atol=ATOL, rtol=RTOL)
+
+
 def test_a_zero_rope_slot_leaves_nope_attention_as_is():
     """A NoPE model (GLM-5.3-Flash) on ROCm keeps a zero 64-wide rope slot and a zero rope
     query: the scores are the latent's alone."""
