@@ -10,7 +10,8 @@ pooled pages.
   place, for the model's pooling.
 * `store_pooled`: each row's pooled run at its run's slot.
 * `select_runs`: each row's scores of the complete runs before its own, ``sum_h w[h] relu(q[h] . key)`` in fp32,
-  ``torch.topk`` of them, and the picks as positions, the row's own run last.
+  then in one program per row the best ``count // group - 1`` of them, ties to the earlier run as the stable sort
+  takes them, as positions, the row's own run last.
 """
 
 from __future__ import annotations
@@ -89,23 +90,66 @@ def _run_scores_kernel(
 
 
 @triton.jit
-def _picks_kernel(
-    vals_ptr, runs_ptr, pos_ptr, out_ptr, B, s_v_t, s_r_t, s_o_t,
-    COUNT: tl.constexpr, COUNTP: tl.constexpr, G: tl.constexpr,
+def _order_key(s):
+    """fp32 scores as int64 keys in [0, 2**32) whose order is the scores' order."""
+    i = s.to(tl.int32, bitcast=True)
+    return (i ^ ((i >> 31) & 0x7FFFFFFF)).to(tl.int64) + 2147483648
+
+
+@triton.jit
+def _top_runs_kernel(
+    scores_ptr, pos_ptr, out_ptr, R, B, s_s_t, s_o_t,
+    COUNT: tl.constexpr, COUNTP: tl.constexpr, G: tl.constexpr, BLOCK: tl.constexpr,
 ):
+    """Row t's B best live runs (score above -inf), ties to the earlier run, as the stable descending sort picks
+    them: the B-th best key by a binary search over the key bits, then every run above it and the earliest of those
+    equal to it, written in run order as positions; -1 up to the row's own run, which fills the last G entries."""
     t = tl.program_id(0).to(tl.int64)
+    row = scores_ptr + t * s_s_t
+    live_n = tl.zeros([], tl.int32)
+    for c0 in range(0, R, BLOCK):
+        j = c0 + tl.arange(0, BLOCK)
+        s = tl.load(row + j, mask=j < R, other=float("-inf"))
+        live_n += tl.sum((s > float("-inf")).to(tl.int32), 0)
+    target = tl.minimum(live_n, B)
+    # the largest key k with at least `target` live keys >= k: the target-th best
+    best = tl.zeros([], tl.int64)
+    for bit in tl.static_range(31, -1, -1):
+        cand = best | (1 << bit)
+        n = tl.zeros([], tl.int32)
+        for c0 in range(0, R, BLOCK):
+            j = c0 + tl.arange(0, BLOCK)
+            s = tl.load(row + j, mask=j < R, other=float("-inf"))
+            n += tl.sum(((_order_key(s) >= cand) & (s > float("-inf"))).to(tl.int32), 0)
+        best = tl.where(n >= target, cand, best)
+    above = tl.zeros([], tl.int32)
+    for c0 in range(0, R, BLOCK):
+        j = c0 + tl.arange(0, BLOCK)
+        s = tl.load(row + j, mask=j < R, other=float("-inf"))
+        above += tl.sum(((_order_key(s) > best) & (s > float("-inf"))).to(tl.int32), 0)
+    ties = target - above
+    o = tl.arange(0, G)
+    tied = tl.zeros([], tl.int32)
+    taken = tl.zeros([], tl.int32)
+    for c0 in range(0, R, BLOCK):
+        j = c0 + tl.arange(0, BLOCK)
+        s = tl.load(row + j, mask=j < R, other=float("-inf"))
+        key = _order_key(s)
+        live = s > float("-inf")
+        eq = (key == best) & live
+        rank = tied + tl.cumsum(eq.to(tl.int32), 0) - 1
+        sel = ((key > best) & live) | (eq & (rank < ties))
+        at = taken + tl.cumsum(sel.to(tl.int32), 0) - 1
+        tl.store(out_ptr + t * s_o_t + at[:, None] * G + o[None, :], (j[:, None] * G + o[None, :]).to(tl.int32),
+                 mask=sel[:, None])
+        tied += tl.sum(eq.to(tl.int32), 0)
+        taken += tl.sum(sel.to(tl.int32), 0)
     c = tl.arange(0, COUNTP)
-    i = c // G
-    o = c % G
-    picked = i < B
-    val = tl.load(vals_ptr + t * s_v_t + i, mask=picked, other=float("-inf"))
-    run = tl.load(runs_ptr + t * s_r_t + i, mask=picked, other=0).to(tl.int64)
-    p = tl.where(val > float("-inf"), run * G + o, -1)
-    # the row's own run fills the last G entries, up to the row's position
+    tl.store(out_ptr + t * s_o_t + c, tl.full([COUNTP], -1, tl.int32), mask=(c >= taken * G) & (c < COUNT - G))
+    # the row's own run, up to its position
     pos = tl.load(pos_ptr + t).to(tl.int64)
     own = pos - pos % G + o
-    p = tl.where(c >= COUNT - G, tl.where(own <= pos, own, -1), p)
-    tl.store(out_ptr + t * s_o_t + c, p.to(tl.int32), mask=c < COUNT)
+    tl.store(out_ptr + t * s_o_t + COUNT - G + o, tl.where(own <= pos, own, -1).to(tl.int32))
 
 
 def store_key_run(keys: torch.Tensor, new: torch.Tensor, pages: torch.Tensor, row_table: torch.Tensor,
@@ -137,7 +181,8 @@ def select_runs(q: torch.Tensor, weights: torch.Tensor, pooled: torch.Tensor, pa
                 group: int, runs: int, count: int) -> torch.Tensor:
     """`grouped_topk` for rows of one request each: ``q (T, H, D)`` and ``weights (T, H)`` score the first ``runs``
     runs' pooled keys of one layer's ``pooled``; ``(T, count)`` int32 positions, -1 for none, the row's own run in
-    the last ``group``. Picks among equal scores may differ from the sort's."""
+    the last ``group``. The same picks as the sort's, ties to the earlier run, in run order rather than score
+    order."""
     T, H, D = q.shape
     out = torch.empty(T, count, dtype=torch.int32, device=q.device)
     if T == 0:
@@ -148,8 +193,7 @@ def select_runs(q: torch.Tensor, weights: torch.Tensor, pooled: torch.Tensor, pa
         q, weights, pooled, pages, row_table, row_first, row_position, scores,
         H, runs, q.stride(0), q.stride(1), weights.stride(0), scores.stride(0),
         HP=max(16, triton.next_power_of_2(H)), D=D, G=group, PAGE=page_size, BLOCK_R=block, num_warps=4)
-    budget = min(count // group - 1, runs)
-    vals, picked = scores.topk(budget, dim=1, sorted=False)
-    _picks_kernel[(T,)](vals, picked, row_position, out, budget, vals.stride(0), picked.stride(0), out.stride(0),
-                        COUNT=count, COUNTP=triton.next_power_of_2(count), G=group, num_warps=4)
+    _top_runs_kernel[(T,)](scores, row_position, out, runs, count // group - 1, scores.stride(0), out.stride(0),
+                           COUNT=count, COUNTP=triton.next_power_of_2(count), G=group,
+                           BLOCK=min(1024, triton.next_power_of_2(runs)), num_warps=4)
     return out

@@ -60,8 +60,14 @@ def test_the_key_kernels_store_what_the_torch_path_stores():
     assert torch.equal(triton_dsa.pooled, torch_dsa.pooled)
 
 
-def test_the_selection_kernel_picks_what_the_sort_picks():
+@pytest.mark.parametrize("tied", [False, True])
+def test_the_selection_kernel_picks_what_the_sort_picks(tied):
     triton_dsa, torch_dsa = _managers()
+    if tied:
+        # every pooled key one of three, so most runs tie, and the earlier runs must win the ties
+        for dsa in (triton_dsa, torch_dsa):
+            pooled = dsa.pooled[1].view(-1, DIM)
+            pooled.copy_(pooled[torch.arange(pooled.shape[0], device="cuda") % 3])
     q = torch.randn(len(ROWS), HEADS, DIM, device="cuda")
     weights = torch.randn(len(ROWS), HEADS, device="cuda")
     got = triton_dsa.select(1, q, weights)
