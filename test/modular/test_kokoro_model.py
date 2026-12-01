@@ -9,6 +9,7 @@ loop iteration.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import sys
 from pathlib import Path
@@ -694,6 +695,14 @@ def test_bf16_decoder_keeps_source_and_head_in_fp32():
     assert audio.dtype == torch.float32 and audio.shape == audio32.shape
     assert torch.isfinite(audio).all()
     assert model.decoder.autocast_dtype is torch.bfloat16 and ref.decoder.autocast_dtype is None
+
+
+@pytest.mark.parametrize("decoder_dtype,search", [("float32", False), ("bfloat16", True), ("float16", True)])
+def test_cudnn_algorithm_search_only_for_a_reduced_precision_vocoder(decoder_dtype, search):
+    """cuDNN keeps no cache across processes, so the search costs every start; the
+    fp32 vocoder's heuristic picks are about as fast."""
+    config = dataclasses.replace(tiny_config(), decoder_dtype=decoder_dtype)
+    assert KokoroSynthSubmodule(tiny_model(), config).capture_cudnn_benchmark is search
 
 
 def test_piecewise_regions_match_the_eager_halves():

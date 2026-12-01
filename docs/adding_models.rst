@@ -2069,11 +2069,14 @@ methods are:
 
    A node whose captured convolutions are faster with cuDNN's timed algorithm choice
    sets ``capture_cudnn_benchmark = True``: the engine turns
-   ``torch.backends.cudnn.benchmark`` on around that node's capture sizing only, so
-   each captured shape is searched once, and eager steps keep the heuristic pick
-   (Kokoro is an example). The search tries workspaces as large as the GPU has free,
-   so on a deployment that sets ``gpu_memory_fraction`` the engine holds the
-   allocator to that share while it sizes the node's captures, and the boot fails
+   ``torch.backends.cudnn.benchmark`` on around that node's capture sizing only, and
+   eager steps keep the heuristic pick. cuDNN keeps what it finds for the process
+   only, so the search reruns for every captured shape on every start: set it where
+   a measured gain pays for that time (Fish Audio S2-Pro's codec node sets it; on
+   Kokoro's fp32 vocoder it cost minutes a start for about 2.5% at concurrency 1,
+   so that one doesn't). The search tries workspaces as large as the GPU has free,
+   so on a deployment that sets ``gpu_memory_fraction`` the engine holds
+   the allocator to that share while it sizes the node's captures, and the boot fails
    if the node's largest eager step does not fit in it beside what the worker
    already holds.
 

@@ -131,15 +131,18 @@ class KokoroSynthSubmodule(NodeSubmodule):
     # fp32 end to end, as the reference: the phase-sensitive vocoder does not
     # tolerate reduced precision.
     disable_autocast = True
-    # cuDNN times the conv algorithms of both captured halves once per bucket,
-    # in their capture sizing; eager steps keep its heuristic pick, so a new
-    # frame count does not search again
-    capture_cudnn_benchmark = True
 
     def __init__(self, model: KokoroTTS, config: KokoroModelConfig):
         super().__init__()
         self.model = model
         self.config = config
+        # cuDNN keeps no cache across processes, so timing the convs of every
+        # captured shape (110 with the default buckets) costs each start about
+        # 145 s on an H200; the fp32 vocoder gains about 2.5% at concurrency 1
+        # from it and nothing measurable at 16-32. A bf16 or fp16 trunk keeps
+        # the search, unmeasured on Kokoro: on Qwen3-TTS's codec cuDNN's
+        # heuristic sent bf16 dilated convs to a kernel without tensor cores.
+        self.capture_cudnn_benchmark = config.decoder_dtype != "float32"
 
     def compile_regions(self) -> dict[str, list[tuple]]:
         # the frame half, for both its captured buckets and the eager fallback

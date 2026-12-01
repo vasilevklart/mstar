@@ -1038,9 +1038,11 @@ Kokoro notes
   in bf16 (about 13% more throughput at concurrency 32 on an H100 and 20-25% at
   concurrency 32-64 on an H200, Whisper WER unchanged, with the harmonic source and the
   iSTFT kept in fp32; the parity test covers fp32 only; ``configs/kokoro_bf16.yaml``).
-  Each BiLSTM's two directions run as one block-diagonal recurrence, and cuDNN times
-  the conv algorithms of both captured halves once per bucket, at capture
-  (``NodeSubmodule.capture_cudnn_benchmark``).
+  Each BiLSTM's two directions run as one block-diagonal recurrence. With a bf16 or
+  fp16 trunk cuDNN times the conv algorithms of both captured halves once per bucket,
+  at capture (``NodeSubmodule.capture_cudnn_benchmark``); the fp32 vocoder keeps the
+  heuristic picks, which saves about 145 s of every start on an H200 for about 2.5%
+  less throughput at concurrency 1.
 - Text is cut at sentence boundaries into chunks of at most 510 phonemes (the
   PL-BERT window); each chunk is emitted to the client as soon as it is
   synthesized, so ``stream=True`` on ``/v1/audio/speech`` returns audio sentence by

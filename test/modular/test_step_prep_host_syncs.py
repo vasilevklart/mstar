@@ -654,10 +654,10 @@ def test_higgs_loopback_decode_prep_copies_no_pageable_index(monkeypatch):
 
 def test_kokoro_chunk_prep_reads_no_tensor():
     """A request's chunk lengths ride its step metadata, so selecting its chunk reads nothing on the host."""
-    from mstar.model.kokoro.config import CHUNK_LENGTHS, CHUNK_LOOP, PHONEME_IDS, REF_STYLE, SPEED
+    from mstar.model.kokoro.config import CHUNK_LENGTHS, CHUNK_LOOP, PHONEME_IDS, REF_STYLE, SPEED, KokoroModelConfig
     from mstar.model.kokoro.submodules import KokoroSynthSubmodule
 
-    sub = KokoroSynthSubmodule(torch.nn.Linear(1, 1), None)
+    sub = KokoroSynthSubmodule(torch.nn.Linear(1, 1), KokoroModelConfig())
     inputs = {
         PHONEME_IDS: [torch.zeros(2, 5, dtype=torch.long)], REF_STYLE: [torch.zeros(2, 16)], SPEED: [torch.ones(1)],
     }

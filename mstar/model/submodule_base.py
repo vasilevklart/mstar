@@ -889,8 +889,8 @@ class NodeSubmodule(torch.nn.Module, ABC):
     cudnn_allow_tf32: bool | None = None
 
     # Set True to let cuDNN time its conv algorithms in this node's capture
-    # warm-up (once per captured shape, then cached) instead of taking its
-    # heuristic pick. The engine applies it around capture sizing, which runs
+    # warm-up (once per captured shape, cached for the process only, so every
+    # start pays for it) instead of taking its heuristic pick. The engine applies it around capture sizing, which runs
     # the warm-up forwards; the capture itself turns it off
     # (``accelerator_graph_runner``), and eager steps keep the process
     # setting, so a new eager shape never searches.
