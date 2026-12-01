@@ -45,11 +45,11 @@ def with_inductor_overrides(
 
 
 def with_specialized_floats(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Wrap ``fn``, a ``torch.compile(..., dynamic=True)``'d callable, so Dynamo keeps Python
-    floats constant, as a static compile does. Dynamic, it makes each float a symbol, and when
-    the graph is lowered it specializes them again and restarts its analysis of the frame: such a
-    frame is traced twice. A float that changes from call to call then compiles again, as it
-    would statically."""
+    """Wrap ``fn``, a ``torch.compile(..., dynamic=True)``'d callable, so Dynamo keeps the Python
+    floats it reads constant. Dynamic, it makes each one a graph input; lowering then specializes
+    the ones it can't turn into tensors (an op's scalar argument: a leaky_relu slope, a norm's
+    eps) and traces the frame again. Constant, they skip the retrace; a float that changes from
+    call to call compiles again, as in a static compile."""
 
     def forward(*args, **kwargs):
         with torch._dynamo.config.patch(specialize_float=True):

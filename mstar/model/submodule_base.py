@@ -1318,7 +1318,8 @@ class NodeSubmodule(torch.nn.Module, ABC):
         """Parts of this node the engine compiles on their own, for a node
         whose ``forward`` is not compiled whole (``disable_torch_compile``, or
         start-up raises): ``torch.compile`` with dynamic shapes in its default
-        mode, under the platform's inductor settings, before capture, so a
+        mode, Python floats constant (pass one that varies per call as a
+        tensor), under the platform's inductor settings, before capture, so a
         region inside a captured graph is compiled there too. Skipped without
         an accelerator.
 

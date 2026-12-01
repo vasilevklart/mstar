@@ -203,7 +203,7 @@ def _leaky(x):
 
 def test_specialized_floats_keep_a_dynamic_compiles_floats_constant():
     """Dynamic, Dynamo makes a float the code reads a graph input (which lowering then
-    specializes, restarting the trace); wrapped, it stays a constant, as a static compile has it."""
+    specializes, tracing the frame again); wrapped, it stays a constant."""
     inputs = []
 
     def backend(gm, example_inputs):
@@ -211,14 +211,16 @@ def test_specialized_floats_keep_a_dynamic_compiles_floats_constant():
         return gm.forward
 
     before = torch._dynamo.config.specialize_float
-    for wrap in (False, True):
+    try:
+        for wrap in (False, True):
+            torch._dynamo.reset()
+            compiled = torch.compile(_leaky, backend=backend, dynamic=True)
+            if wrap:
+                compiled = with_specialized_floats(compiled)
+            x = torch.randn(3, 4)
+            assert torch.equal(compiled(x), _leaky(x))
+    finally:
         torch._dynamo.reset()
-        compiled = torch.compile(_leaky, backend=backend, dynamic=True)
-        if wrap:
-            compiled = with_specialized_floats(compiled)
-        x = torch.randn(3, 4)
-        assert torch.equal(compiled(x), _leaky(x))
-    torch._dynamo.reset()
     floats = [[name for name in graph if "slope" in name.lower()] for graph in inputs]
     assert floats[0] and not floats[1]
     assert torch._dynamo.config.specialize_float == before

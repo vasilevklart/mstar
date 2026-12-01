@@ -2045,9 +2045,11 @@ methods are:
    arguments to warm each with at start-up. The engine compiles them, with dynamic
    shapes and before capture, on an accelerator only; prefer it to calling
    ``torch.compile`` in model code. Its options are fixed (dynamic shapes,
-   torch.compile's default mode), so a part that needs static shapes, a mode or
-   ``fullgraph`` still compiles in model code. Qwen3.5's vision encoder and
-   Omnilingual ASR are examples.
+   torch.compile's default mode, Python floats constant), so a part that needs
+   static shapes, a mode or ``fullgraph`` still compiles in model code, and a float
+   that varies from call to call is passed as a tensor (as a constant, each value
+   compiles a graph of its own). Qwen3.5's vision encoder and Omnilingual ASR are
+   examples.
 
    Some submodules must run in their own parameter dtype. One example is an fp32 vocoder
    that is numerically sensitive. Such a submodule sets ``disable_autocast = True``. The

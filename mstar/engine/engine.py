@@ -1095,10 +1095,10 @@ class Engine:
 
     def _compile_regions(self) -> None:
         """Compile and warm each node's ``compile_regions`` with dynamic=True
-        (a whole-forward compile uses dynamic=None) and Python floats constant
-        (``with_specialized_floats``) in torch.compile's default mode: the
-        compile level (``MSTAR_COMPILE_LEVEL``) tunes captured forwards, whose
-        shapes are fixed per bucket."""
+        (a whole-forward compile uses dynamic=None) in torch.compile's default
+        mode: the compile level (``MSTAR_COMPILE_LEVEL``) tunes captured
+        forwards, whose shapes are fixed per bucket. Python floats stay
+        constant (``with_specialized_floats``)."""
         if not self.device_capability.is_available:
             return
         for node_name, submodule_mgmt in self._submodules.items():
