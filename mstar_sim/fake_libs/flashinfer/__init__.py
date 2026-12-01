@@ -10,7 +10,9 @@ raises ``NotImplementedError`` when called.
 It reports mstar's pinned version, so mstar's captured attention wrappers
 take their direct planner path (``DIRECT_PLAN_FLASHINFER_VERSIONS``): the
 wrappers keep the planner state and modules that path reads, and a direct
-planner call prices the step as ``plan()`` does (``_paged.py``).
+planner call prices the step as ``plan()`` does (``_paged.py``). The MLA
+wrapper is the exception: it keeps no planned backend, so a captured MLA
+wrapper plans with ``plan()`` every step here.
 """
 
 from . import (

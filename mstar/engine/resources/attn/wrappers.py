@@ -35,8 +35,9 @@ logger = logging.getLogger(__name__)
 # (vLLM's fast_plan_decode over FlashInfer's fast_decode_plan, SGLang's
 # fast_prefill_plan) with FlashInfer pinned to one version, because the
 # direct call restates FlashInfer's planner arguments and per-plan state.
-# So it runs only on the versions here, which test_flashinfer_direct_plan.py
-# and test_attn_mixed_split.py have compared with ``plan()`` on a GPU; on any
+# So it runs only on the versions here, which test_flashinfer_direct_plan.py,
+# test_attn_mixed_split.py and, for the MLA wrapper (flashinfer_mla.py),
+# test_gpu_mla_attention.py have compared with ``plan()`` on a GPU; on any
 # other, a captured wrapper plans with ``plan()``. pyproject.toml pins the
 # same version.
 DIRECT_PLAN_FLASHINFER_VERSIONS = frozenset({"0.7.2"})

@@ -136,7 +136,7 @@ def test_captured_plan_takes_rows_that_share_a_prefix():
 LORA, PAGE, POOL = 512, 64, 128
 
 
-def _captured_wrapper(heads, rope, rows):
+def _captured_wrapper(heads, rope, rows, backend="auto"):
     from mstar.engine.resources.attn import flashinfer_mla as fm
     from mstar.engine.resources.attn.workspace import Workspace
 
@@ -148,19 +148,24 @@ def _captured_wrapper(heads, rope, rows):
     return fm.FlashInferMLAWrapper(
         ws, num_qo_heads=heads, kv_lora_rank=LORA, qk_rope_head_dim=rope, page_size=PAGE,
         sm_scale=(128 + 64) ** -0.5, batch_size=rows, max_num_pages=POOL, device=DEV, use_cuda_graph=True,
+        backend=backend,
     )
 
 
-def _mla_step(rng, rows, q_len):
-    """A step's host plan: each row q_len queries at the end of q_len..700 keys, pages shuffled."""
-    lens = rng.integers(q_len, 700, rows)
+def _mla_step(rng, rows, q_len, pad=0):
+    """A step's host plan: each row q_len queries at the end of q_len..700 keys, pages shuffled.
+    The last ``pad`` rows are a captured bucket's padding: no queries, the sink page's keys."""
+    real = rows - pad
+    lens = rng.integers(q_len, 700, real)
     pages = -(-lens // PAGE)
+    sink = POOL - 1
     t = torch.from_numpy
+    spans = np.r_[np.full(real, q_len), np.zeros(pad, dtype=np.int64)]
     batch = dict(
-        qo_indptr=t(np.arange(0, rows * q_len + 1, q_len, dtype=np.int32)),
-        paged_kv_indptr=t(np.concatenate(([0], np.cumsum(pages))).astype(np.int32)),
-        paged_kv_indices=t(rng.permutation(POOL)[: int(pages.sum())].astype(np.int32)),
-        paged_kv_last_page_len=t((lens - (pages - 1) * PAGE).astype(np.int32)),
+        qo_indptr=t(np.concatenate(([0], np.cumsum(spans))).astype(np.int32)),
+        paged_kv_indptr=t(np.concatenate(([0], np.cumsum(np.r_[pages, np.ones(pad, dtype=np.int64)]))).astype(np.int32)),
+        paged_kv_indices=t(np.r_[rng.permutation(sink)[: int(pages.sum())], np.full(pad, sink)].astype(np.int32)),
+        paged_kv_last_page_len=t(np.r_[lens - (pages - 1) * PAGE, np.full(pad, PAGE)].astype(np.int32)),
     )
     return batch, lens
 
@@ -177,29 +182,43 @@ def _count_direct(wrapper):
     return taken
 
 
-@pytest.mark.parametrize("heads,rope,q_len", [(8, 64, 1), (16, 0, 1), (64, 64, 1), (8, 64, 4), (16, 0, 3)])
-def test_direct_plan_matches_flashinfers_plan(heads, rope, q_len):
+@pytest.mark.parametrize("heads,rope,q_len,pad,backend", [
+    (8, 64, 1, 0, "auto"), (16, 0, 1, 0, "auto"), (64, 64, 1, 0, "auto"),
+    (8, 64, 4, 0, "auto"), (16, 0, 3, 0, "auto"),  # MTP verify blocks
+    (16, 0, 1, 3, "auto"), (8, 64, 4, 2, "auto"),  # a bucket's padding rows
+    (8, 64, 1, 0, "fa2"), (16, 0, 4, 2, "fa2"),
+])
+def test_direct_plan_matches_flashinfers_plan(monkeypatch, heads, rope, q_len, pad, backend):
     """A captured wrapper's later plans call FlashInfer's planner directly: decode and MTP-verify
-    steps at GLM's per-rank head counts plan, stage and attend as FlashInfer's own plan does."""
-    rng = np.random.default_rng(heads + rope + q_len)
+    steps at GLM's per-rank head counts plan, stage and attend as FlashInfer's own plan does,
+    including after a step the direct call declined and FlashInfer planned."""
+    from mstar.engine.resources.attn import flashinfer_mla as fm
+
+    rng = np.random.default_rng(heads + rope + q_len + pad)
     rows = 8
-    full, direct = _captured_wrapper(heads, rope, rows), _captured_wrapper(heads, rope, rows)
+    full = _captured_wrapper(heads, rope, rows, backend)
+    direct = _captured_wrapper(heads, rope, rows, backend)
     taken = _count_direct(direct)
     cache = (torch.randn(POOL, PAGE, LORA + rope, device=DEV) * 0.5).to(torch.bfloat16)
-    for _ in range(12):
-        batch, _ = _mla_step(rng, rows, q_len)
-        full._direct_key = None  # FlashInfer's plan, every step
+    for step in range(12):
+        batch, _ = _mla_step(rng, rows, q_len, pad)
+        full._planner_key = None  # FlashInfer's plan, every step
         full.plan(dtype=torch.bfloat16, **batch)
-        direct.plan(dtype=torch.bfloat16, **batch)
+        with monkeypatch.context() as m:
+            if step == 5:  # a work list the direct call can't bound: FlashInfer plans this one
+                m.setattr(fm, "_FA_MAX_WORK_ITEMS", 0)
+            direct.plan(dtype=torch.bfloat16, **batch)
+        assert direct._direct_backend is direct.attn_wrapper._planned_backend
         assert list(full.attn_wrapper._plan_info) == list(direct.attn_wrapper._plan_info)
         for name in ("_qo_indptr_buf", "_kv_indptr_buf", "_kv_len_buf"):
             assert torch.equal(getattr(full, name), getattr(direct, name)), name
         n = batch["paged_kv_indices"].numel()
         assert torch.equal(full._kv_indices_buf[:n], direct._kv_indices_buf[:n])
-        q = torch.randn(rows * q_len, heads, LORA + rope, device=DEV).to(torch.bfloat16)
+        q = torch.randn(rows * q_len - pad * q_len, heads, LORA + rope, device=DEV).to(torch.bfloat16)
         q_nope, q_pe = q[..., :LORA].contiguous(), q[..., LORA:].contiguous()
         assert torch.equal(full.run(q_nope, q_pe, cache), direct.run(q_nope, q_pe, cache))
-    assert taken == [True] * 11  # a wrapper's first plan is FlashInfer's
+    # a wrapper's first plan is FlashInfer's, and so is step 5's
+    assert taken == [True] * 4 + [False] + [True] * 6
 
 
 def test_a_replay_attends_the_direct_plan():
@@ -228,7 +247,7 @@ def test_a_replay_attends_the_direct_plan():
         graphs.append(g)
     for _ in range(6):
         batch, lens = _mla_step(rng, rows, 1)
-        full._direct_key = None
+        full._planner_key = None
         full.plan(dtype=torch.bfloat16, **batch)
         direct.plan(dtype=torch.bfloat16, **batch)
         q_nope.copy_(torch.randn(q_nope.shape, device=DEV))
@@ -248,19 +267,30 @@ def test_a_replay_attends_the_direct_plan():
 
 
 def test_direct_plan_leaves_what_it_cannot_repeat_to_flashinfer():
-    """Another row count, non-int32 host arrays, a work list that may pass the planner's
-    arrays: the direct call declines with nothing changed, and ``plan`` asks FlashInfer."""
+    """Another row count, non-int32 or device arrays, more pages than the buffer holds or than
+    the indptr names, a work list past the planner's arrays or its int32 range: the direct call
+    declines with nothing changed. A plan under another key (causal, dtypes) is FlashInfer's,
+    and re-keys the direct call."""
     w = _captured_wrapper(8, 64, 2)
     batch, _ = _mla_step(np.random.default_rng(2), 2, 1)
     w.plan(dtype=torch.bfloat16, **batch)
-    assert w._direct is not None
+    assert w._direct_backend is not None
     info = list(w.attn_wrapper._plan_info)
     i32 = torch.int32
-    kv_indptr, indices = torch.tensor([0, 1, 2], dtype=i32), torch.tensor([3, 4], dtype=i32)
-    for qo, kvp in (
-        (torch.tensor([0, 70000, 140000], dtype=i32), kv_indptr),  # 140k queries x 8 heads
-        (torch.tensor([0, 1, 2, 3], dtype=i32), torch.tensor([0, 1, 2, 3], dtype=i32)),  # 3 rows
-        (torch.tensor([0, 1, 2]), kv_indptr),  # int64
+    kvp, indices, lens = (torch.tensor(v, dtype=i32) for v in ([0, 1, 2], [3, 4], [5, 5]))
+    for qo, kv_indptr, idx, kv_lens in (
+        (torch.tensor([0, 70000, 140000], dtype=i32), kvp, indices, lens),  # 140k queries x 8 heads
+        (torch.tensor([0, 1, 2, 3], dtype=i32), torch.tensor([0, 1, 2, 3], dtype=i32), torch.arange(3, dtype=i32),
+         torch.full((3,), 5, dtype=i32)),  # 3 rows
+        (torch.tensor([0, 1, 2]), kvp, indices, lens),  # int64
+        (torch.tensor([0, 1, 2], dtype=i32, device=DEV), kvp, indices, lens),  # on the device
+        (torch.tensor([0, 1, 2], dtype=i32), kvp, torch.zeros(POOL + 3, dtype=i32), lens),  # past the buffer
+        (torch.tensor([0, 1, 2], dtype=i32), torch.tensor([0, 1, 3], dtype=i32), indices, lens),  # past indices
+        (torch.tensor([0, 1, 2], dtype=i32), kvp, indices, torch.tensor([5, 2**29], dtype=i32)),  # int32 range
     ):
-        assert not w._plan_direct(qo, kvp, indices, torch.full((kvp.numel() - 1,), 5, dtype=i32), True)
+        assert not w._plan_direct(qo, kv_indptr, idx, kv_lens, True)
     assert list(w.attn_wrapper._plan_info) == info
+    taken = _count_direct(w)
+    w.plan(causal=False, dtype=torch.bfloat16, **batch)
+    w.plan(causal=False, dtype=torch.bfloat16, **batch)
+    assert taken == [True] and w._planner_key[0] is False
