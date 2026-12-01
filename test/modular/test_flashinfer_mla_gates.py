@@ -81,3 +81,47 @@ def test_mla_attention_needs_the_query_heads():
     with pytest.raises(ValueError, match="num_qo_heads"):
         fm.FlashInferMLAManager("kv", torch.device("cpu"), torch.float32, kv, sm_scale=0.1)
 
+
+def test_host_kv_lengths_match_the_device_formula():
+    """The host plan's lengths (numpy) are the torch formula's, 0 for a row with no pages."""
+    page = 16
+    pages = torch.tensor([0, 1, 3, 0, 2, 5], dtype=torch.int32)
+    indptr = torch.cat([torch.zeros(1, dtype=torch.int32), pages.cumsum(0).to(torch.int32)])
+    last = torch.tensor([16, 1, 7, 3, 16, 9], dtype=torch.int32)
+    host = fm._kv_lens(indptr, last, page)
+    torch_formula = torch.where(pages > 0, (pages - 1).clamp_min(0) * page + last, 0).to(torch.int32)
+    assert host.dtype == torch.int32
+    assert host.tolist() == torch_formula.tolist() == [0, 1, 39, 0, 32, 73]
+
+
+def _planned(backend="fa3", graph=True, staged=True, buffers=None, profiler=False):
+    module = types.SimpleNamespace(plan=lambda *a: None)
+    if staged:
+        module.plan_with_staged_workspace_bytes = lambda *a: (None, 0)
+    bufs = buffers or tuple(torch.zeros(2, dtype=torch.int32) for _ in fm._GRAPH_BUFFERS)
+    planned = types.SimpleNamespace(
+        _backend=backend, _use_cuda_graph=graph, _use_profiler=profiler, _cached_module=module,
+        **dict(zip(fm._GRAPH_BUFFERS, bufs, strict=True)),
+    )
+    return types.SimpleNamespace(_planned_backend=planned), bufs
+
+
+def test_direct_plan_only_on_a_checked_fa_graph_backend(monkeypatch):
+    """A captured wrapper re-plans directly only where its last plan landed on what the direct
+    call reproduces: a checked FlashInfer, fa2/fa3 under a graph, the staged planner, the
+    buffers the wrapper was built on, and heads that divide FlashInfer's query tile."""
+    monkeypatch.setattr(fm, "_direct_plan_supported", lambda: True)
+    wrapper, bufs = _planned()
+    assert fm._direct_mla_backend(wrapper, 8, bufs) is wrapper._planned_backend
+    other = tuple(torch.zeros(2, dtype=torch.int32) for _ in fm._GRAPH_BUFFERS)
+    assert fm._direct_mla_backend(wrapper, 8, other) is None  # not the buffers it was built on
+    w, b = _planned("fa2")
+    assert fm._direct_mla_backend(w, 16, b) is w._planned_backend
+    for case in (dict(backend="trtllm-gen"), dict(graph=False), dict(staged=False), dict(profiler=True)):
+        w, b = _planned(**case)
+        assert fm._direct_mla_backend(w, 8, b) is None, case
+    assert fm._direct_mla_backend(wrapper, 12, bufs) is None  # 12 heads don't divide 64
+    assert fm._direct_mla_backend(types.SimpleNamespace(), 8, bufs) is None  # never planned
+    monkeypatch.setattr(fm, "_direct_plan_supported", lambda: False)
+    assert fm._direct_mla_backend(wrapper, 8, bufs) is None
+
