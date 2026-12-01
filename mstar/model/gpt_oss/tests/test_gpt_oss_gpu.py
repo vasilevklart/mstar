@@ -1,6 +1,8 @@
 """gpt-oss's kernels on a GPU: the sinks' Triton scale, and both MXFP4 expert layouts against the same math in torch.
 Skipped without CUDA; the FlashInfer case needs a Hopper GPU (its first run compiles FlashInfer's MoE module)."""
 
+import json
+
 import pytest
 import torch
 
@@ -100,8 +102,10 @@ def _check_flashinfer_experts(tokens, tactics):
         # alone wouldn't show a miss)
         assert map_to_hybrid_bucket(tokens, _MAX_TOKENS) in _tuned_buckets()
     else:
-        # nothing profiled: no tuning, or all of it loaded
-        assert not _tuned_buckets()
+        # nothing profiled, for either GEMM: no tuning, or all of it loaded
+        from flashinfer.autotuner import AutoTuner
+
+        assert not AutoTuner.get().profiling_cache
     got = experts(x.to(torch.bfloat16), weights, ids).float()
     torch.testing.assert_close(got, want, rtol=3e-2, atol=3e-2 * want.abs().max().item())
 
@@ -134,9 +138,11 @@ def test_tuned_tactics_are_kept_for_the_next_start(untuned, monkeypatch):
     # the next start: an empty tuner, the same compile cache directory. Its tuning loads the file, profiles nothing
     AutoTuner.get().clear_cache()
     _check_flashinfer_experts(1500, "loaded")
-    # a file that doesn't read is tuned over
-    AutoTuner.get().clear_cache()
-    path.write_text("{")
-    _check_flashinfer_experts(600, "tuned")
+    # a file that doesn't hold tactics is tuned over, and written whole again
+    for broken in ("{", "[]"):
+        AutoTuner.get().clear_cache()
+        path.write_text(broken)
+        _check_flashinfer_experts(600, "tuned")
+        assert isinstance(json.loads(path.read_text()), dict)
     monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR")
     assert mxfp4.tactics_cache_path(cuda, _MAX_TOKENS) is None

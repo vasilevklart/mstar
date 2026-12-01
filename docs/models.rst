@@ -630,8 +630,9 @@ gpt-oss (``gpt_oss_20b``, ``gpt_oss_120b``)
   On FlashInfer's, the load times its MoE tactics for the experts' shape at FlashInfer's token
   buckets up to the node's 2048-token step budget: about 1 minute of the 20b's first start and
   3 of the 120b's. It keeps them beside the compile caches
-  (``$TORCHINDUCTOR_CACHE_DIR/flashinfer_moe_tactics/``, one file per GPU model, FlashInfer
-  version and bucket range), and a later start loads them instead: on an H200 a warm restart
+  (``$TORCHINDUCTOR_CACHE_DIR/flashinfer_moe_tactics/``, one file per GPU model, bucket range
+  and FlashInfer, CUDA and cuDNN versions; deleting it re-tunes), and a later start loads them
+  instead: on an H200 a warm restart
   takes 61 s instead of 121 s for the 20b and 102 s instead of 277 s for the 120b. A deployment
   that raises ``max_batch_tokens`` or turns chunking off runs its larger steps on the 2048
   tactic.
