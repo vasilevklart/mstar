@@ -115,8 +115,9 @@ jobs:
           # dataset tests) needs aiohttp, which datasets 5.2 stopped pulling in.
           uv pip install aiohttp
           # The Wan VAE decode tests build tiny random AutoencoderKLWan models
-          # (no weights); 0.39 is the release the decoder was verified on.
-          uv pip install diffusers==0.39.0
+          # (no weights). 0.42 is the first release that takes huggingface-hub 2,
+          # which transformers needs from 5.25.
+          uv pip install diffusers==0.43.0
           # pytest is pinned with the rest of the test stack, so a release can't
           # change fixture behaviour under every PR at once.
           uv pip install pytest==9.2.0 pytest-xdist==3.8.0
