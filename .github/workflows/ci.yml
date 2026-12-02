@@ -104,7 +104,9 @@ jobs:
           uv pip install -e ".[dev,waypoint,metrics]"
           # BAGEL's CPU graph/KV tests import these model modules without
           # loading weights or requiring the CUDA-only BAGEL extras.
-          uv pip install einops regex transformers
+          # transformers 5.25 needs huggingface-hub 2, which diffusers 0.39
+          # (below) refuses; held at 5.24 until the suite runs on 5.25.
+          uv pip install einops regex "transformers<5.25"
           # LingBot-World's request contract tests clean prompts and resample
           # camera poses the way its reference does (no weights needed).
           uv pip install ftfy scipy
