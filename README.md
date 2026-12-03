@@ -66,7 +66,7 @@ uv pip install --torch-backend=auto "mstar-ai[all]"   # install M* from PyPI
 mstar serve bagel          # one command — launch a server (default: http://localhost:8000)
 ```
 
-M\* serves on Linux with an NVIDIA GPU (Intel XPU: see `docs/installation.rst`; AMD ROCm support is in progress). The PyPI package is `mstar-ai` (`mstar-project` and `mstar-serve` install the same thing); the import package
+M\* serves on Linux with an NVIDIA GPU (Intel XPU: see the [installation docs](https://docs.m-star.org/installation); AMD ROCm support is in progress). The PyPI package is `mstar-ai` (`mstar-project` and `mstar-serve` install the same thing); the import package
 and the CLI are `mstar`. Working from a checkout instead: `uv pip install --torch-backend=auto -e .[all]`,
 then build the [Rust extension and HTTP frontend](#rust-extension).
 Qwen3-TTS also needs `uv pip install --no-deps "qwen-tts==0.1.1"` (see `docs/installation.rst`).
