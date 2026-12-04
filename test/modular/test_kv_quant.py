@@ -183,11 +183,29 @@ def test_a_quantized_cache_takes_norm_rope_attend_unfused(monkeypatch):
     monkeypatch.setattr(attention_utils, "qk_norm_rope_inplace", lambda *a: calls.append("inplace"))
     monkeypatch.setattr(attention_utils, "qk_norm_rope_kv_write", lambda *a: calls.append("fused"))
     kv = types.SimpleNamespace(quantized=True, write_kv=lambda k, v: calls.append("write_kv"), layer_view=lambda: None)
-    attn = types.SimpleNamespace(requires_kv_write=True, run=lambda q, **kw: q)
+    attn = types.SimpleNamespace(requires_kv_write=True, reads_step_kv=lambda: False, run=lambda q, **kw: q)
     norm = types.SimpleNamespace(weight=torch.ones(8), variance_epsilon=1e-6)
     q = torch.zeros(1, 2, 8)
     convenience.AttentionCallable(kv, attn).norm_rope_attend(q, q, q, norm, norm, torch.zeros(1), 1e4)
     assert calls == ["inplace", "write_kv"]
+
+
+def test_a_quantized_pool_runs_a_state_ops_reference():
+    """A ported model's fused norm/RoPE/KV-write op names any dtype (``PagedNHD(devices={'cuda'})``); over fp8
+    pages its kernel would store raw values, so the pool takes only a format that names fp8."""
+    from mstar.engine.resources.kv.config import KVLayout
+    from mstar.engine.state import PagedNHD
+    from mstar.engine.state.adapters import PagedArrayHandle
+
+    def handle(quant, dtype):
+        cache = types.SimpleNamespace(quant=quant, dtype=dtype, device=torch.device("cuda"), layout=KVLayout.NHD)
+        return types.SimpleNamespace(_kv=types.SimpleNamespace(kv_cache=cache), _attn={})
+
+    any_dtype = types.SimpleNamespace(adds=("kv",), formats=(PagedNHD(devices={"cuda"}),))
+    names_fp8 = types.SimpleNamespace(adds=("kv",), formats=(PagedNHD(dtypes={FP8}, devices={"cuda"}),))
+    assert PagedArrayHandle.takes_fused(handle(None, torch.bfloat16), any_dtype)
+    assert not PagedArrayHandle.takes_fused(handle(UNIT, FP8), any_dtype)
+    assert PagedArrayHandle.takes_fused(handle(UNIT, FP8), names_fp8)
 
 
 # ---- what reads it ----

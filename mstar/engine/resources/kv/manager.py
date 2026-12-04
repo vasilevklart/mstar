@@ -582,6 +582,8 @@ class KVManager(AttentionResource):
     _sequence_shard = None
     # this pool's resident tables, once a node's planner bound them
     _resident: "KVResidentTables | None" = None
+    # what records the K/V amax it stores, under MSTAR_KV_OBSERVE (`KVObserver`)
+    _observer: "KVObserver | None" = None
     # Tokens a commit can run ahead of what has been read back and keyed, past
     # the one a step always has: the step in flight's and the one committing's
     # extra replays, 2 * (repeats - 1) for the most this pool has repeated. It
@@ -616,6 +618,12 @@ class KVManager(AttentionResource):
         tp_cache = False
         # the cache is sized off the placement, and off the head counts `build` sharded
         placement = cfg.place(joint_comm_group, name)
+        if cfg.quant is not None and placement is not None:
+            # a placed pool's multi-token step attends its own k and v as one-slot pages planned for the
+            # pool's dtype (`OneSlotPages`), which an fp8 pool would have the kernel read as fp8
+            raise ValueError(
+                f"KV {name}: a quantized pool can't be context parallel; drop the KV quant or context_parallel"
+            )
         if joint_comm_group is not None:
             tp_cache = joint_comm_group.world_size > 1 and cfg.prefix_cache and cfg.prefix_cache_tp
             if tp_cache and cfg.cpu_offload_pages > 0:

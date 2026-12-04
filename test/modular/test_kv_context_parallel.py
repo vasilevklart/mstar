@@ -575,6 +575,7 @@ class _PlacedKV:
     pool's does (``write_slots``) and the cache's own scatter."""
 
     write_kv = KVManager.write_kv
+    _observer = None
 
     def __init__(self, placement, case: _Case):
         self.placement, self._sequence_shard = placement, None

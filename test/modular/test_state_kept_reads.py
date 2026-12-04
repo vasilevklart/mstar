@@ -70,7 +70,9 @@ class _StubKV:
 
     def __init__(self, device="cpu"):
         self.writes = []
-        self.kv_cache = SimpleNamespace(layout=KVLayout.NHD, dtype=torch.bfloat16, device=torch.device(device))
+        self.kv_cache = SimpleNamespace(
+            layout=KVLayout.NHD, dtype=torch.bfloat16, device=torch.device(device), quant=None,
+        )
 
     def layer_view(self, i):
         return f"view{i}"

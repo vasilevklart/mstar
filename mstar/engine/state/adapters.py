@@ -1194,12 +1194,16 @@ class PagedArrayHandle(ArrayHandle):
     def takes_fused(self, op: "StateOp") -> bool:
         """An op that adds to the array, on a pool in one of its formats, while no layer's read takes k and v at its
         kernel, which would never see the pages the op writes. A step whose reads attend its own k and v also runs
-        the reference (``fused_ops``)."""
+        the reference (``fused_ops``). A format that names no dtypes takes any plain one: a quantized pool
+        (``PagedKVConfig.quant``) stores scaled values, so only a format naming its dtype takes it, and every other
+        op runs its reference, whose `add` quantizes (`KVManager.write_kv`)."""
         cache = self._kv.kv_cache
         dtype, device = cache.dtype, cache.device.type
         dense = any(not attn.requires_kv_write for attn in self._attn.values())
+        quantized = cache.quant is not None
         return bool(op.adds) and cache.layout is KVLayout.NHD and not dense and any(
-            (fmt.dtypes is None or dtype in fmt.dtypes) and (fmt.devices is None or device in fmt.devices)
+            (dtype in fmt.dtypes if fmt.dtypes is not None else not quantized)
+            and (fmt.devices is None or device in fmt.devices)
             for fmt in op.formats
         )
 
