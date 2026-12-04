@@ -1,7 +1,7 @@
 model: "glm52"
 # GLM-5.2 on 8x H200 (TP8). The fp8 checkpoint is ~750 GB; routed experts stay
 # fp8-resident, so weights are ~96 GB/rank. Resolve the checkpoint through the HF cache
-# (HF_HOME) or pass model_kwargs.checkpoint_path. docs/models.rst has the overrides for
+# (HF_HOME) or pass model_kwargs.checkpoint_path. docs/mintlify/models/glm.mdx has the overrides for
 # greedy workloads (MTP drafting, 26-47% faster) and for long context.
 #
 # model_kwargs.kernels: auto (the default) serves the tuned kernels, among them the fused
