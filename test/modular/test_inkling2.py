@@ -226,6 +226,39 @@ def test_fp32_parameters_are_the_references():
     }
 
 
+def test_the_declaration_resolves_one_state_layer_per_visit():
+    """The loop needs nothing new of the contract's storage: 8 layers of weights declare 16 layers of state, the
+    engine keeps a window of the 12 sliding visits, and each short conv gets a slot per request and visit."""
+    pytest.importorskip("triton", reason="the engine's resources import it")
+    from mstar.engine.state import Array, CausalConv, Entry, TensorType, Value
+    from mstar.engine.state.adapters import StateSetup, _resolve
+    from mstar.model.inkling2.config import ATTN_FULL, ATTN_SLIDING, CONV_STATES, KV_CACHE
+    from mstar.model.inkling2.state import declared_state
+
+    config = Inkling2Config.from_dict(RAW)
+    arrays = [declared for declared in declared_state(config) if isinstance(declared, Array)]
+    resolved = _resolve(arrays, StateSetup())
+    specs = {spec.resource_key: spec.config for group in resolved.specs.values() for spec in group}
+    assert specs[KV_CACHE].num_layers == config.num_visits == 16
+    assert specs[ATTN_SLIDING].sliding_window == 6
+    # the pool's layers the window keeps: every visit of a sliding layer, the later passes' included
+    assert specs[ATTN_SLIDING].layers == tuple(sorted(config.sliding_visits))
+    assert specs[ATTN_FULL].sliding_window is None
+    for name, channels in zip(CONV_STATES, (16, 16, 32, 32), strict=True):
+        assert specs[name].num_layers == 16
+        assert specs[name].blocks["conv"].shape == (channels, 3)
+        assert specs[name].blocks["conv"].dtype == torch.float32
+
+    # What the forward still needs. A conv on a Value binds only beside a linear attention today, so the stack keeps
+    # the conv histories as plain fields; this flips when a conv gets a resource of its own.
+    alone = Value(
+        "alone", nodes={"LLM"}, layers={0}, entry=Entry({"conv": TensorType((4, 3), dtype=torch.float32)}),
+        updates={"conv": CausalConv(activation=None)},
+    )
+    with pytest.raises(ValueError, match="inside one linear attention update"):
+        _resolve([alone], StateSetup())
+
+
 # The reference comparison
 
 
