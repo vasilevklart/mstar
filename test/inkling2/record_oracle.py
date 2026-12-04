@@ -43,8 +43,11 @@ def main() -> None:
 
     tokenizer = AutoTokenizer.from_pretrained(args.ckpt, local_files_only=True)
     start = time.time()
+    # use_kernels defaults to on and then needs the `kernels` package and Hub kernels; the oracle is the plain
+    # PyTorch path, which downloads nothing
     model = AutoModelForMultimodalLM.from_pretrained(
         args.ckpt, dtype=getattr(torch, args.dtype), device_map=args.device, local_files_only=True,
+        use_kernels=False,
     ).eval()
     print(f"loaded {type(model).__name__} in {time.time() - start:.0f}s", flush=True)
     prompts = list(PROMPTS[:args.prompts])
