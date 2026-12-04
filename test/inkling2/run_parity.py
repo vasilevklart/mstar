@@ -4,7 +4,8 @@
 ``stack`` runs `Inkling2TextModel` over a `DenseState`, outside the engine: it teacher-forces each oracle reply and
 reports, per row, how many positions agree on the top token, the largest logit difference over the oracle's top-5 and,
 where the top tokens differ, the oracle's top-1/top-2 gap (a near-tie flips under bf16). It then decodes greedily on
-its own and reports where the reply first leaves the oracle's. Exits nonzero unless every disagreement is a near-tie.
+its own and reports where the reply first leaves the oracle's. Exits nonzero unless every disagreement is a near-tie
+and the logits stay within the dtype's bound.
 
 ``generate`` decodes greedily with no oracle, for Small: its reference does not fit beside it on one node.
 
@@ -22,6 +23,9 @@ import time
 import torch
 
 NEAR_TIE = 0.25
+# The largest logit difference a run may show over the oracle's top-5. fp32 on CPUs measured 2.1e-5 on Mini, and the
+# planted bug 3.6 to 5.2. The bf16 bound is not measured yet: set it from the first GPU run.
+LOGIT_BOUND = {"float32": 1e-3, "bfloat16": 1.0}
 
 
 def build(ckpt: str, devices: list[str], pack_experts: bool, dtype: torch.dtype = torch.bfloat16):
@@ -107,11 +111,15 @@ def stack(args) -> int:
         })
         print(json.dumps(report[-1]), flush=True)
     total, agreed = sum(r["reply_tokens"] for r in report), sum(r["top1_agree"] for r in report)
-    print(f"top-1 agreement {agreed}/{total}; max |logit diff| over top-5 "
-          f"{max(r['max_abs_logit_diff_top5'] for r in report)}; flips past a {NEAR_TIE} gap: {failed}")
+    worst = max(r["max_abs_logit_diff_top5"] for r in report)
+    # Top-1 agreement alone passes a broken loop: with one layer's message gain zeroed, Mini still agrees on 95 of
+    # 96 tokens while its logits move by 5. So the logits are held to a bound too.
+    bound = args.max_logit_diff if args.max_logit_diff is not None else LOGIT_BOUND[args.dtype]
+    print(f"top-1 agreement {agreed}/{total}; max |logit diff| over top-5 {worst} (bound {bound}); "
+          f"flips past a {NEAR_TIE} gap: {failed}")
     if args.out:
         json.dump({"ckpt": args.ckpt, "pack_experts": args.pack_experts, "rows": report}, open(args.out, "w"))
-    return 1 if failed else 0
+    return 1 if failed or worst > bound else 0
 
 
 def generate(args) -> int:
@@ -161,7 +169,8 @@ def main() -> None:
         run.add_argument("--pack-experts", action="store_true", help="keep NVFP4/MXFP8 experts packed on the device")
         if name == "stack":
             run.add_argument("--oracle", required=True)
-            run.add_argument("--plant-bug", action="store_true", help="break one message gate: differences must show")
+            run.add_argument("--plant-bug", action="store_true", help="break one message gate: the run must fail")
+            run.add_argument("--max-logit-diff", type=float, help="the logit bound, in place of the dtype's")
         else:
             run.add_argument("--prompt", action="append", required=True)
             run.add_argument("--max-new-tokens", type=int, default=32)
