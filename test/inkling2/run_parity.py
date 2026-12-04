@@ -5,7 +5,8 @@
 reports, per row, how many positions agree on the top token, the largest logit difference over the oracle's top-5 and,
 where the top tokens differ, the oracle's top-1/top-2 gap (a near-tie flips under bf16). It then decodes greedily on
 its own and reports where the reply first leaves the oracle's. Exits nonzero unless every disagreement is a near-tie
-and the logits stay within the dtype's bound.
+and, in fp32, the logits stay within a bound. In bf16 it judges tokens only; read its logit differences against
+``noise_floor.py``'s.
 
 ``generate`` decodes greedily with no oracle, for Small: its reference does not fit beside it on one node.
 
@@ -23,9 +24,12 @@ import time
 import torch
 
 NEAR_TIE = 0.25
-# The largest logit difference a run may show over the oracle's top-5. fp32 on CPUs measured 2.1e-5 on Mini, and the
-# planted bug 3.6 to 5.2. The bf16 bound is not measured yet: set it from the first GPU run.
-LOGIT_BOUND = {"float32": 1e-3, "bfloat16": 1.0}
+# The largest logit difference a run may show over the oracle's top-5. fp32 on CPUs measured 2.1e-5 on Mini over
+# prompts of 25 to 37 tokens, and the planted bug 3.6 to 5.2. bf16 takes no bound: on an H200 the reference is 2.9
+# from itself (``noise_floor.py``), past where a bound tells the bug apart, because a rounding difference flips expert
+# choices and the flips cascade. A long prompt does the same to fp32 (0.3 at 1778 tokens), so the fp32 bound is for
+# short prompts; pass --max-logit-diff for anything else.
+LOGIT_BOUND = {"float32": 1e-3, "bfloat16": None}
 
 
 def build(ckpt: str, devices: list[str], pack_experts: bool, dtype: torch.dtype = torch.bfloat16):
@@ -113,13 +117,14 @@ def stack(args) -> int:
     total, agreed = sum(r["reply_tokens"] for r in report), sum(r["top1_agree"] for r in report)
     worst = max(r["max_abs_logit_diff_top5"] for r in report)
     # Top-1 agreement alone passes a broken loop: with one layer's message gain zeroed, Mini still agrees on 95 of
-    # 96 tokens while its logits move by 5. So the logits are held to a bound too.
+    # 96 tokens while its logits move by 5. So the logits are held to a bound too, where one exists.
     bound = args.max_logit_diff if args.max_logit_diff is not None else LOGIT_BOUND[args.dtype]
-    print(f"top-1 agreement {agreed}/{total}; max |logit diff| over top-5 {worst} (bound {bound}); "
+    held = "no bound in bf16: tokens only" if bound is None else f"bound {bound}"
+    print(f"top-1 agreement {agreed}/{total}; max |logit diff| over top-5 {worst} ({held}); "
           f"flips past a {NEAR_TIE} gap: {failed}")
     if args.out:
         json.dump({"ckpt": args.ckpt, "pack_experts": args.pack_experts, "rows": report}, open(args.out, "w"))
-    return 1 if failed or worst > bound else 0
+    return 1 if failed or (bound is not None and worst > bound) else 0
 
 
 def generate(args) -> int:
