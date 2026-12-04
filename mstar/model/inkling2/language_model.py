@@ -41,7 +41,7 @@ from mstar.model.inkling2.quant import dequantize_mxfp8, dequantize_nvfp4, e2m1_
 class LoopState(Protocol):
     """What the stack needs from whoever keeps each request's history. Tokens are packed, each request's in order."""
 
-    def positions(self) -> torch.Tensor:
+    def token_positions(self) -> torch.Tensor:
         """Each token's position in its request, (tokens,) int64."""
 
     def attend(
@@ -244,7 +244,7 @@ class Inkling2Attention(nn.Module):
         self, q_in: torch.Tensor, k_in: torch.Tensor, v_in: torch.Tensor, state: LoopState, visit: int,
     ) -> torch.Tensor:
         tokens = q_in.shape[0]
-        positions = state.positions().to(q_in.device)
+        positions = state.token_positions().to(q_in.device)
         q = self.q_l2_clip(self.wq_du(q_in).view(tokens, self.heads, self.head_dim), positions)
         k = self.k_sconv(self.wk_dv(k_in), k_in, state, visit).view(tokens, self.kv_heads, self.head_dim)
         v = self.v_sconv(self.wv_dv(v_in), v_in, state, visit).view(tokens, self.kv_heads, self.head_dim)
@@ -525,7 +525,7 @@ class DenseState:
     def drop(self, row: int) -> None:
         self.rows.pop(row, None)
 
-    def positions(self) -> torch.Tensor:
+    def token_positions(self) -> torch.Tensor:
         return torch.cat([torch.arange(self.rows[row]["length"], self.rows[row]["next"]) for row, _ in self._step])
 
     def _split(self, x: torch.Tensor):
@@ -546,7 +546,7 @@ class DenseState:
         return torch.cat(out, dim=0)
 
     def attend(self, visit, q, k, v, *, rel_logits, sinks, window, scale) -> torch.Tensor:
-        positions = self.positions().to(q.device)
+        positions = self.token_positions().to(q.device)
         outs, offset = [], 0
         for row, span in self._step:
             sl = slice(offset, offset + span)
