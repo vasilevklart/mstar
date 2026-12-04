@@ -8,6 +8,7 @@ import pytest
 import torch
 from PIL import Image
 
+from mstar.engine.state.adapters import node_resources, sampling_configs
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.base import Model
 from mstar.model.deepseek_ocr.components.deepencoder import DeepEncoder
@@ -15,6 +16,7 @@ from mstar.model.deepseek_ocr.components.language_model import DeepseekOCRLangua
 from mstar.model.deepseek_ocr.config import MODES, DeepseekOCRTextConfig, ImageMode
 from mstar.model.deepseek_ocr.deepseek_ocr_model import DeepseekOCRModel
 from mstar.model.deepseek_ocr.preprocessing import image_views, num_image_tokens
+from mstar.model.multimodal_decoder import MIXED_SPLIT
 
 GUNDAM = MODES["gundam"]
 
@@ -194,11 +196,18 @@ def test_graph_and_resources(tmp_path):
     model = DeepseekOCRModel(str(_checkpoint_dir(tmp_path)))
     assert isinstance(model, Model)
     assert set(model.get_graph_walk_graphs()) == {"prefill_text", "prefill_vision", "decode"}
-    resources = {spec.resource_key: spec for spec in model.get_node_resources()}
+    resources = {spec.resource_key: spec for spec in node_resources(model)}
     assert set(resources) == {"kv_cache", "attn", "rope", "sampler"}
     assert all(spec.nodes == {"LLM"} for spec in resources.values())
     kv = resources["kv_cache"].config
     assert (kv.num_layers, kv.num_kv_heads, kv.head_dim, kv.max_seq_len) == (12, 10, 128, 8192)
+    # what the hand-written specs set before the port: Llama's rotate-half over the
+    # whole head, unscaled, from a bf16 table, and the mixed-step split
+    rope = resources["rope"].config
+    assert (rope.rotary_dim, rope.interleave, rope.rope_scale, rope.rope_theta, rope.rope_table_dtype) == (
+        128, False, 1.0, model.config.rope_theta, torch.bfloat16,
+    )
+    assert resources["attn"].config.splits == (MIXED_SPLIT,)
     assert model.get_loop_caps(max_output_tokens=100) == {"decode_loop": 99}
     # decode's one signal loops back and reaches the client off the host copy
     # (DeviceLoopback); a second signal would send every row's token through Python
@@ -261,8 +270,9 @@ def test_request_with_neither_image_nor_text_is_refused(tmp_path, prompt):
 def test_min_p_reaches_the_samplers_refusal(tmp_path):
     # Qwen3_5Adapter documents min_p as refused; dropped here, a request would run without it
     model = DeepseekOCRModel(str(_checkpoint_dir(tmp_path)))
-    (spec,) = [s for s in model.get_node_resources() if s.resource_key == "sampler"]
-    config = model.get_request_resource_configs(["text"], ["text"], {"min_p": 0.1})["sampler"]
+    (spec,) = [s for s in node_resources(model) if s.resource_key == "sampler"]
+    settings = model.get_request_resource_configs(["text"], ["text"], {"min_p": 0.1})
+    config = sampling_configs(settings, model.declare_state())["sampler"]
     with pytest.raises(ValueError, match="min_p"):
         config.validate(spec)
 

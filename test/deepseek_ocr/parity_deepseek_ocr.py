@@ -199,8 +199,9 @@ class LLMDriver:
         from mstar.engine.resources import StepRunner, resolve_spec_dependencies
         from mstar.engine.resources.base import EngineResourceInfo, build_resource
         from mstar.engine.resources.kv.transfer import TransferEngineInfo
+        from mstar.engine.state.adapters import node_handles, node_resources
 
-        specs = [s for s in model.get_node_resources() if "LLM" in s.nodes]
+        specs = [s for s in node_resources(model) if "LLM" in s.nodes]
         by_key = resolve_spec_dependencies(specs)
         for spec in specs:
             config = getattr(spec, "config", None)
@@ -216,14 +217,17 @@ class LLMDriver:
             for spec in specs
         }
         llm.bind_node_resources(self.resources)
+        llm.bind_node_state(node_handles(model, "LLM", self.resources))
         self.model, self.llm = model, llm
-        self.runner = StepRunner(self.resources)
+        self.runner = StepRunner(self.resources, node_resources={"LLM": list(self.resources)})
 
     def open(self, rid: int, name: str, step_metadata: dict):
         """``rid`` is the request's worker handle, as the engine keys resources."""
         from mstar.conductor.request_info import CurrentForwardPassInfo
+        from mstar.engine.state.adapters import sampling_configs
 
-        configs = self.model.get_request_resource_configs(["image", "text"], ["text"], {})
+        settings = self.model.get_request_resource_configs(["image", "text"], ["text"], {})
+        configs = sampling_configs(settings, self.model.declare_state())
         for config in configs.values():
             config.apply_conductor_config(seed=0)
         self.runner.ingest_request(rid, configs)
@@ -232,22 +236,25 @@ class LLMDriver:
 
     def step(self, walk: str, fwd, inputs: dict) -> torch.Tensor:
         from mstar.engine.resources import StepContext
-        from mstar.model.submodule_base import ModelInputsFromEngine
+        from mstar.model.submodule_base import ModelInputsFromEngine, engine_step
 
         rid = fwd.rid_handle
         fwd.graph_walk = walk
         prepared = self.llm.prepare_inputs(walk, fwd, inputs)
-        step = self.llm.declare_step(walk, [rid], [prepared])
+        step = engine_step(self.llm, walk, [rid], [prepared])
         step.set_ctx(StepContext(request_ids=(rid,), graph_walk=walk, slot=0, capture=False))
         outcome = self.runner.admit(step)
         assert outcome.ok, f"admit failed: {outcome.reason}"
         self.runner.plan(step)
+        # the state calls the forward makes through the node's handles read this step
+        step.begin_calls()
         engine_inputs = ModelInputsFromEngine(request_ids=[rid], per_request_info={rid: fwd},
                                               resources=dict(self.resources), step=step)
         tensors = self.llm.preprocess(walk, engine_inputs, [prepared])
         with torch.autocast("cuda", dtype=torch.bfloat16):
             token = self.llm.forward(walk, engine_inputs, **tensors)["new_token"][0]
         self.runner.commit(step)
+        step.end_calls()
         return token.view(-1)
 
     def close(self, rid: int) -> None:
