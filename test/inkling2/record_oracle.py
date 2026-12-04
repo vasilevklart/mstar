@@ -33,6 +33,8 @@ def main() -> None:
     parser.add_argument("--out", required=True)
     parser.add_argument("--max-new-tokens", type=int, default=48)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--dtype", default="bfloat16", choices=("bfloat16", "float32"))
+    parser.add_argument("--prompts", type=int, default=len(PROMPTS), help="how many of the prompts to run")
     parser.add_argument("--long-prompt-tokens", type=int, default=0, help="add one prompt padded past this length")
     args = parser.parse_args()
     assert "mstar" not in sys.modules, "the oracle owes nothing to the code it judges"
@@ -42,10 +44,10 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(args.ckpt, local_files_only=True)
     start = time.time()
     model = AutoModelForMultimodalLM.from_pretrained(
-        args.ckpt, dtype=torch.bfloat16, device_map=args.device, local_files_only=True,
+        args.ckpt, dtype=getattr(torch, args.dtype), device_map=args.device, local_files_only=True,
     ).eval()
     print(f"loaded {type(model).__name__} in {time.time() - start:.0f}s", flush=True)
-    prompts = list(PROMPTS)
+    prompts = list(PROMPTS[:args.prompts])
     if args.long_prompt_tokens:
         filler = " ".join(f"Item {i} is {i * 7 % 13}." for i in range(args.long_prompt_tokens // 6))
         prompts.append(f"{filler}\nWhat is item 3? Answer with the number only.")
@@ -73,7 +75,10 @@ def main() -> None:
         })
         print(f"[{len(ids[0])} prompt tokens] {rows[-1]['text']!r}", flush=True)
     with open(args.out, "w") as f:
-        json.dump({"transformers": transformers.__version__, "ckpt": args.ckpt, "rows": rows}, f)
+        json.dump({
+            "transformers": transformers.__version__, "ckpt": args.ckpt, "dtype": args.dtype, "device": args.device,
+            "rows": rows,
+        }, f)
 
 
 if __name__ == "__main__":

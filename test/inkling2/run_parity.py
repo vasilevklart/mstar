@@ -24,13 +24,13 @@ import torch
 NEAR_TIE = 0.25
 
 
-def build(ckpt: str, devices: list[str], pack_experts: bool):
+def build(ckpt: str, devices: list[str], pack_experts: bool, dtype: torch.dtype = torch.bfloat16):
     from mstar.model.inkling2.config import Inkling2Config
     from mstar.model.inkling2.language_model import Inkling2TextModel
     from mstar.model.inkling2.weight_loader import load_text_weights
 
     config = Inkling2Config.from_hf(ckpt)
-    torch.set_default_dtype(torch.bfloat16)
+    torch.set_default_dtype(dtype)
     try:
         with torch.device(devices[0]):
             # the experts wait unallocated for the loader, so no second copy of them is ever resident
@@ -44,7 +44,7 @@ def build(ckpt: str, devices: list[str], pack_experts: bool):
     model.norm.to(devices[-1])
     model.unembed.to(devices[-1])
     start = time.time()
-    load_text_weights(model, ckpt, dtype=torch.bfloat16, pack_experts=pack_experts)
+    load_text_weights(model, ckpt, dtype=dtype, pack_experts=pack_experts)
     print(f"loaded {config.num_hidden_layers} layers ({config.num_visits} visits) in {time.time() - start:.0f}s",
           flush=True)
     for device in devices:
@@ -64,7 +64,7 @@ def stack(args) -> int:
     from mstar.model.inkling2.language_model import DenseState
 
     devices = [f"cuda:{i}" for i in range(args.devices)] if args.device == "cuda" else [args.device]
-    config, model = build(args.ckpt, devices, args.pack_experts)
+    config, model = build(args.ckpt, devices, args.pack_experts, getattr(torch, args.dtype))
     oracle = json.load(open(args.oracle))
     failed, report = 0, []
     for row in oracle["rows"]:
@@ -118,7 +118,7 @@ def generate(args) -> int:
 
     devices = [f"cuda:{i}" for i in range(args.devices)] if args.device == "cuda" else [args.device]
     tokenizer = AutoTokenizer.from_pretrained(args.ckpt, local_files_only=True)
-    config, model = build(args.ckpt, devices, args.pack_experts)
+    config, model = build(args.ckpt, devices, args.pack_experts, getattr(torch, args.dtype))
     rows = []
     for prompt in args.prompt:
         ids = tokenizer.apply_chat_template(
@@ -152,6 +152,7 @@ def main() -> None:
         run.add_argument("--ckpt", required=True)
         run.add_argument("--out")
         run.add_argument("--device", default="cuda")
+        run.add_argument("--dtype", default="bfloat16", choices=("bfloat16", "float32"))
         run.add_argument("--devices", type=int, default=1, help="GPUs to spread the layers over")
         run.add_argument("--pack-experts", action="store_true", help="keep NVFP4/MXFP8 experts packed on the device")
         if name == "stack":
