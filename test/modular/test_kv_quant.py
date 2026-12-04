@@ -322,7 +322,7 @@ def test_flashinfer_reads_fp8_pages(tmp_path, static, kind):
 
     manager = types.SimpleNamespace(
         _current_plan_states={"main": wrapper}, _layer_scales=layer_kv_scales(scales, qo_heads),
-        _layers=None, _default_layer_idx=None, _kv_cache_name="kv",
+        _layers=None, _default_layer_idx=None, _kv_cache_name="kv", _shard=None,
     )
     out = FlashInferManager._attend(manager, q, "main", cache.layer_view(1), 1)
     assert out.dtype is torch.bfloat16
@@ -473,7 +473,7 @@ def test_tensor_parallel_ranks_together_compute_the_single_rank_attention(tmp_pa
                          dtype=torch.bfloat16, **kv_kwargs)
         manager = types.SimpleNamespace(
             _current_plan_states={"main": wrapper}, _layer_scales=layer_kv_scales(scales, cfg.num_qo_heads),
-            _layers=None, _default_layer_idx=None, _kv_cache_name="kv",
+            _layers=None, _default_layer_idx=None, _kv_cache_name="kv", _shard=None,
         )
         per = qo_heads // world
         return FlashInferManager._attend(manager, q[:, rank * per:(rank + 1) * per].contiguous(), "main",
