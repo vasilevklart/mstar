@@ -54,8 +54,8 @@ The data worker validates these limits on startup. They apply across all files i
 |----|----|----|
 | `MSTAR_WIRE_CODEC` | `msgpack` | Control-message encoding across the deployment. Only `msgpack` is accepted. Any other value fails at startup. |
 | `MSTAR_ZMQ_TRANSPORT` | the constructor's protocol | Override control-message transport with `IPC` or `TCP`. |
-| `MSTAR_ZMQ_TCP_HOST` | `--host` (default `0.0.0.0`) | Host used for TCP control endpoints. |
-| `MSTAR_ZMQ_TCP_BASE_PORT` | `19000` | Base TCP control port. The API server uses the base, the conductor base+1 and worker ranks base+100+rank. |
+| `MSTAR_ZMQ_TCP_HOST` | `127.0.0.1` | Host used for TCP control endpoints. `--host` does not set it; a TCP mesh across hosts needs a routable address. |
+| `MSTAR_ZMQ_TCP_BASE_PORT` | `19000` | Base TCP control port. The API server uses the base, the conductor base+1, the API server's preprocess worker base+2, worker ranks base+100+rank, and any other process base+1000 plus a hash of its name below 1000. |
 | `MSTAR_DEPLOYMENT_TOKEN` | random per launch | Namespaces the SHM tensor files and arena segments, so no two launches share names, also across containers that share `/dev/shm` (`--ipc=host`). The API server mints one per launch and the conductor and workers inherit it. Set it only when a launcher starts a deployment's processes separately: the same value in all of them, and a new value per launch. |
 | `MSTAR_KV_SHM_DIR` | `/dev/shm`, or `/tmp` if unavailable | Base directory for host-staged KV snapshots when remote KV transfer uses SHM. Each deployment makes a private child directory and holds a lock file there; startup removes this user's directories that no live process holds. Workers that share snapshots must see the same filesystem. On a filesystem whose `flock` is per node (GPFS), do not point deployments on different nodes at one directory. |
 | `MSTAR_SHM_ARENA_SEGMENT_MB` | `256`, less on a small or crowded `/dev/shm` | Size of each committed arena segment. Check free space in `/dev/shm` before increasing it. |

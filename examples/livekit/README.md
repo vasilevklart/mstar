@@ -41,7 +41,7 @@ M\* serves one model per process, so the pipeline is three M\* servers. Turn det
 
    The defaults match the ports above. `MSTAR_STT_URL`, `MSTAR_LLM_URL`, `MSTAR_TTS_URL`, `MSTAR_*_MODEL` and `MSTAR_TTS_VOICE` override them. For Qwen3-TTS set `MSTAR_TTS_MODEL=qwen3_tts MSTAR_TTS_VOICE=ryan`.
 
-4. **Talk to it** from any LiveKit client, for example the [Agents Playground](https://agents-playground.livekit.io) pointed at your server, or with the scripted participant below.
+4. **Talk to it** from any LiveKit client, for example the [Agents Playground](https://github.com/livekit/agents-playground), run locally and pointed at your server (the hosted one needs a LiveKit Cloud project), or with the scripted participant below.
 
 ## Settings that matter
 
@@ -96,5 +96,5 @@ A barge-in counts only if the agent leaves `speaking` and its audio stops before
 
 - **No tool calling:** a chat with `tools` (any `@function_tool`) gets a 400.
 - **System messages only at the start (Qwen3.5):** Qwen3.5's chat template refuses a system message after the first turn, and a chat with no user turn, so `session.generate_reply(instructions=...)` gets a 400 both as a greeting before the user speaks and mid-conversation. Greet with `session.say(...)`, or pass `user_input=` instead.
-- **No speech-to-speech:** `openai.realtime.RealtimeModel` needs an OpenAI Realtime session on `/v1/realtime`, which M\* does not serve yet.
+- **No speech-to-speech:** M\* serves Realtime conversations on `/v1/realtime` only for full-duplex models (`nemotron_duplex`), without tools or `response.create`, so `openai.realtime.RealtimeModel` can't stand in for this STT → LLM → TTS pipeline.
 - **Either frontend:** `mstar-server`, the default, serves the Whisper leg's `/v1/audio/transcriptions` and Kokoro's and Qwen3-TTS's `/v1/audio/speech`. Its speech route reads OpenAI's `stream_format`, the switch `openai.TTS` sends, so it streams the same audio as the Python frontend (`--python-frontend`), which `test/rust/test_rust_speech.py` holds the two frontends to against a scripted backend rather than a GPU run.

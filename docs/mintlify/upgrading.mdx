@@ -65,7 +65,7 @@ Use your own representative prompts. Pin sampling settings if you depended on th
 | `COSMOS3_VAE_DECODE_FP32`, `WAN22_VAE_DECODE_FP32` | Remove them. The VAE selects its decoding dtype. |
 | INFO-level per-request logs | Enable `MSTAR_LOG_REQUESTS=1` or DEBUG for `mstar.requests` if a dashboard consumes these lines. |
 
-List the ranks of each lockstep group in ascending order. Drop a non-null `autocast_dtype` for models that run without autocast.
+List the ranks of each lockstep group in ascending order. Drop a non-null `autocast_dtype` for models that run without autocast. Builds of main after 0.3.0 refuse the key at any value, `null` included: remove it and set a [node's precision](/serving#node-precision) instead.
 
 ## Port an external model package {#model-code}
 

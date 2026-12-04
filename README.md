@@ -23,7 +23,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-12284c.svg" alt="License: Apache 2.0"></a>
-  <img src="https://img.shields.io/badge/python-3.12-12284c.svg" alt="Python 3.12">
+  <img src="https://img.shields.io/badge/python-3.12%E2%80%933.14-12284c.svg" alt="Python 3.12–3.14">
   <img src="https://img.shields.io/badge/modalities-text_image_audio_video_action-12284c.svg" alt="Modalities">
   <a href="https://docs.m-star.org"><img src="https://img.shields.io/badge/docs-online-12284c.svg" alt="Docs"></a>
   <a href="https://discord.gg/9J2NgcHGPq"><img src="https://img.shields.io/badge/Discord-join-5865f2.svg?logo=discord&logoColor=white" alt="Discord"></a>
@@ -68,9 +68,12 @@ and the CLI are `mstar`. Working from a checkout instead: `uv pip install --torc
 then build the [Rust extension and HTTP frontend](#rust-extension).
 Qwen3-TTS also needs `uv pip install --no-deps "qwen-tts==0.1.1"` (see [additional packages](https://docs.m-star.org/installation)).
 
-To enable flash-attn support (recommended for BAGEL),
+To enable flash-attn support (recommended for BAGEL): the quickstart installs a newer torch (2.11 or 2.12,
+depending on the CUDA backend), and no flash-attn release ships a wheel past torch 2.10. Install torch 2.10
+for CUDA 13 before this wheel, or build flash-attn from source; without it, BAGEL's vision encoder runs on
+PyTorch SDPA.
 ```bash
-# torch 2.10 built for CUDA 13.x (cu13); on a cu12 torch, build from source:
+# torch 2.10 built for CUDA 13.x (cu13) only; for any other torch, build from source:
 # https://docs.m-star.org/installation#manual-installs
 uv pip install \
   "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
@@ -107,22 +110,22 @@ client.images.generate(model="bagel", prompt="a cat")                   # image 
 Runnable scripts and `curl` examples live in [`examples/`](https://github.com/mstar-project/mstar/tree/main/examples). Power users can launch any
 deployment with an explicit config: `mstar-serve --config configs/<model>.yaml`.
 
-_Note_: The **first request(s) on a fresh environment can be slow** — often tens of seconds to a few minutes. mstar ``torch.compile``s the model on first use, and that compilation happens lazily on the first request that exercises each path.
+_Note_: The **first start on a fresh environment can take minutes**: workers compile forwards and capture graphs for the configured shapes before `/health` answers, and a warm compile cache makes restarts fast. A shape outside the captured ones still compiles on first use. See [server startup](https://docs.m-star.org/cold-start).
 
 ## Supported models
 
 | Model | Family | Input → Output | Endpoints |
 |-------|--------|----------------|-----------|
-| [BAGEL](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) | Unified multimodal | text, image → text, image | `/v1/chat/completions`, `/v1/images/generations` |
-| [Qwen3-Omni](https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct) | Omni | text, image, audio, video → text, speech | `/v1/chat/completions` |
-| [Qwen3.5 0.8B–27B](https://huggingface.co/Qwen/Qwen3.5-4B) / [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | Vision-language model | text, image → text (hybrid gated-DeltaNet attention) | `/v1/chat/completions`, `/generate` |
+| [BAGEL](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) | Unified multimodal | text, image → text, image | `/v1/chat/completions`, `/v1/images/generations`, `/v1/images/edits` |
+| [Qwen3-Omni](https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct) | Omni | text, image, audio, video → text, speech | `/v1/chat/completions`, `/v1/audio/speech` |
+| [Qwen3.5 0.8B–27B](https://huggingface.co/Qwen/Qwen3.5-4B) / [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | Vision-language model | text, image, video → text (hybrid gated-DeltaNet attention) | `/v1/chat/completions`, `/generate` |
 | [Muse Glimmer 30B](https://huggingface.co/meta-models/Muse-Glimmer-30B) *(Beta)* | Vision-language model | text, image → text (sliding-window and NoPE attention layers 3:1) | `/v1/chat/completions`, `/generate` |
 | [Command A+](https://huggingface.co/CohereLabs/command-a-plus-05-2026-bf16) *(Experimental)* | Vision-language model | text, image → text (218B MoE, 25B active) | `/generate` |
 | [Phi-4-multimodal](https://huggingface.co/microsoft/Phi-4-multimodal-instruct) *(Beta)* | Multimodal LM | text, image, audio → text | `/v1/chat/completions`, `/generate` |
 | [MiniCPM-o 4.5](https://huggingface.co/openbmb/MiniCPM-o-4_5) *(Beta)* | Omni | text, image, audio → text, speech (half-duplex) | `/generate` |
 | [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2-FP8) / [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) | Language model | text → text (fp8 MoE, TP8, MTP drafting) | `/v1/chat/completions`, `/generate` |
 | [Ripple-65B Preview](https://huggingface.co/ricursiveAI/Ripple-65B-Preview) *(Experimental)* | Language model | text → text (sliding-window and NoPE attention layers 4:1) | `/v1/chat/completions`, `/generate` |
-| [Nemotron VoiceChat](https://huggingface.co/nvidia/NVIDIA-NemotronLabs-VoiceChat-11B) *(Beta)* | Full-duplex speech LM | speech → text, speech (streamed) | `/generate` |
+| [Nemotron VoiceChat](https://huggingface.co/nvidia/NVIDIA-NemotronLabs-VoiceChat-11B) *(Beta)* | Full-duplex speech LM | speech → text, speech (streamed) | `/generate`, `/v1/realtime` |
 | [Orpheus](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) | Speech LM | text → speech | `/v1/audio/speech` |
 | [Fish Audio S2-Pro](https://huggingface.co/fishaudio/s2-pro) | Speech LM | text, reference audio → speech (streamed; weights under the Fish Audio Research License, non-commercial use only) | `/v1/audio/speech` |
 | [Qwen3-TTS 0.6B / 1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) | Speech LM | text (+ voice instruction or reference audio) → speech (streamed; CustomVoice, VoiceDesign and Base variants) | `/v1/audio/speech` |
@@ -132,7 +135,7 @@ _Note_: The **first request(s) on a fresh environment can be slow** — often te
 | [CosyVoice3 0.5B](https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512) | Speech LM | text, reference audio → speech (streamed; voice cloning) | `/v1/audio/speech` |
 | [VoxCPM2](https://huggingface.co/openbmb/VoxCPM2) | TTS | text (+ voice description or reference audio) → speech (streamed, 48 kHz) | `/v1/audio/speech` |
 | [Whisper large-v3 / large-v3-turbo](https://huggingface.co/openai/whisper-large-v3) | ASR | speech → text | `/v1/audio/transcriptions` |
-| [Qwen3-ASR 0.6B / 1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) | ASR | speech → text (30 languages; live transcription on 0.6B) | `/v1/audio/transcriptions`, `/v1/realtime` |
+| [Qwen3-ASR 0.6B / 1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) | ASR | speech → text (30 languages; live transcription) | `/v1/audio/transcriptions`, `/v1/realtime` |
 | [Canary 1B v2](https://huggingface.co/nvidia/canary-1b-v2) / [Canary-Qwen 2.5B](https://huggingface.co/nvidia/canary-qwen-2.5b) | ASR | speech → text (Canary: 25 European languages and translation; Canary-Qwen: English) | `/v1/audio/transcriptions` |
 | [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) / [Nemotron 3.5 ASR](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | ASR | speech → text (Parakeet: 25 European languages, detected) | `/v1/audio/transcriptions` |
 | [Higgs Audio v3 STT](https://huggingface.co/bosonai/higgs-audio-v3-stt) *(Beta)* | ASR | speech → text | `/v1/audio/transcriptions` |
