@@ -21,7 +21,7 @@
 # group, then reaps every descendant and anything left in the session.
 #
 # Environment for the command is inherited: e.g.
-#   CUDA_HOME=... PYTHONPATH=$WT server.sh start main 8100 -- mstar serve qwen3 --gpus 0
+#   CUDA_HOME=... PYTHONPATH=$WT server.sh start main 8100 -- mstar serve qwen3_5_0.8b --gpus 0
 # State: ${SERVER_STATE_DIR:-/tmp/servers_$USER}/<name>.{pid,port,log,cmd}
 set -uo pipefail
 

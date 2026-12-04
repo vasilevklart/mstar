@@ -21,7 +21,7 @@ Keep it short enough to read in a minute: aim for under ~3,500 characters, about
 
 **<verdict in one or two sentences, e.g. "Works; no regressions outside noise." / "The port works, but claim 2 doesn't hold.">**
 
-<N>x <GPU>, <TP/config>, <tensor transport>, <runtime(s): Rust / Python; frontend(s)> · PR head `<sha>` vs <base> `<sha>`, <and merged with base `<sha>` if run> · <only if any: a dependency below the repo's floor, e.g. "Mooncake 0.3.8.post1, below the 0.3.13.post1 floor">
+<N>x <GPU>, <TP/config>, <tensor transport>, <frontend(s): Rust / Python> · PR head `<sha>` vs <base> `<sha>`, <and merged with base `<sha>` if run> · <only if any: a dependency below the repo's floor, e.g. "Mooncake 0.3.8.post1, below the 0.3.13.post1 floor">
 
 ### Claims
 
@@ -83,7 +83,7 @@ Keep it short enough to read in a minute: aim for under ~3,500 characters, about
 - A section with nothing in it is left out, not filled with "none".
 - No methodology paragraphs: the protocol follows the benchmarking skill unless a deviation changes how a number reads, and then it's one clause in the caveats line.
 - Every number carries its harness, config and concurrency (AGENTS.md invariant 10), via the table it sits in. A mechanism you inferred but did not check is labeled a hypothesis.
-- Put the exact client command for every number in the report (a collapsed block is fine), so the author can rerun it. Set the client's model-dependent defaults explicitly (`tts_speech_bench --sample-rate` is 24 kHz by default; a 48 kHz model then reads 2x audio-s/s and half the RTF), and say whether a concurrency is closed-loop or one burst (`tts_speech_bench` sends each repeat as a single burst of c).
+- Put the exact client command for every number in the report (a collapsed block is fine), so the author can rerun it. Set the client's model-dependent defaults explicitly (`tts_speech_bench --sample-rate` is 24 kHz by default; a 48 kHz model then reads 2x audio-s/s and half the RTF), and say whether a concurrency is closed-loop or one burst (`tts_speech_bench` is closed-loop at c).
 - Next to a claimed number, name the claim's GPU, harness and metric when they differ from yours. A mismatch is ➖ not comparable, not a failure.
 - Every compared number has at least two repeats per arm, three by default (server restarts for perf; runs or samples for fault-injection, quality and output checks). Two are enough only when they agree very closely. A cell with one run per arm is "1 run, not a comparison", never a delta or a verdict.
 - "Within noise" names its rule in one clause, e.g. "inside the spread across restarts of either arm".
