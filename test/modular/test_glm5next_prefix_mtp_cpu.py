@@ -96,7 +96,7 @@ class _Session:
             transfer_engine_info=TransferEngineInfo(
                 my_entity_id="e", my_session_id="s", transfer_engine=LocalTransferEngine("localhost"),
             ),
-            kv_cache_type=torch.float32, model=self.model,
+            model=self.model,
         )
         greedy = _GreedySampler()
         self.engine._resources[SAMPLER] = greedy

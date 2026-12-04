@@ -72,7 +72,7 @@ def _engine(model: Glm5NextModel, prefix_slots: int) -> tuple[Engine, Glm5NextLL
         transfer_engine_info=TransferEngineInfo(
             my_entity_id="e", my_session_id="s", transfer_engine=LocalTransferEngine("localhost"),
         ),
-        kv_cache_type=torch.float32, model=model,
+        model=model,
     )
     greedy = _GreedySampler()
     engine._resources[SAMPLER] = greedy
