@@ -54,3 +54,26 @@ Converted headings have explicit IDs, such as `## Metrics {#serving-metrics}`.
 Keep an ID stable when editing a heading so incoming section links continue to
 work. For links within Mintlify, use `/page` or `/page#section-id`.
 
+## Which page a change goes on
+
+The site follows [Diátaxis](https://diataxis.fr/): every page is one of four
+modes, and a page stays in its mode. This applies to agents and humans alike.
+
+| The change is | Mode | Where it goes |
+| --- | --- | --- |
+| A flag, config key, environment variable, route, default, limit or model key | Reference | `reference/*`, `environment_variables.mdx`, the catalog row in `models.mdx`, `api.mdx` |
+| Steps to get one task done: install, serve, call a route, tune, upgrade, port a model | How-to | `installation.mdx`, the guides under "Run a deployment", the model's recipe page in `models/`, and the model-author guides (`adding_models.mdx`, `contributing/*`) |
+| Why something works the way it does: design, trade-offs, internals | Explanation | `architecture.mdx`, or a design note in `docs/design/` |
+| The first run, start to finish, for a newcomer | Tutorial | `quickstart.mdx` only: one path that works, no options |
+
+- **State a fact once, on its reference page,** and link to it from a how-to
+  rather than restating it. A copied default goes stale on one page first.
+- **Split a change that mixes modes.** A how-to that grows a table of every
+  option moves the table to reference; an explanation of why moves to the
+  explanation page and leaves a one-line link.
+- **A new model** gets a catalog row in `models.mdx` (reference), a recipe page
+  `models/<name>.mdx` (how-to) and a nav entry in `docs.json`;
+  `test/ci/test_model_recipes.py` checks all three.
+- **Keep an edit minimal and factual** when correcting drifted text: change the
+  wrong sentence, don't restructure the page around it.
+

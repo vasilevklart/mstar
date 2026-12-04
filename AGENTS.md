@@ -122,6 +122,8 @@ To branch on the GPU vendor or architecture, ask `mstar.platforms.current_platfo
 
 ### 9. Update the documentation
 
+**One Diátaxis mode per page**: a fact goes on its reference page, steps on a how-to (a guide or a model's recipe), the why on an explanation page, and the quickstart stays the one tutorial. [Which page a change goes on](docs/mintlify/CONTRIBUTING.md#which-page-a-change-goes-on) maps each kind of change to its page; a PR that puts a default or an option table on a how-to, or steps on a reference page, should move it.
+
 **Sphinx and Mintlify**: `docs/*.rst` remains canonical during the migration. When changing a guide that has a counterpart in `docs/mintlify/`, update its `.rst` and `.mdx` files in the same PR. This applies to the model, resource, installation, and environment-variable documentation below. See [docs/mintlify/CONTRIBUTING.md](docs/mintlify/CONTRIBUTING.md) for preview and validation commands; the generated Python API reference remains on Sphinx.
 
 **Models and resources**: should be documented in docs/models.rst and docs/adding_models.rst, respectively.
