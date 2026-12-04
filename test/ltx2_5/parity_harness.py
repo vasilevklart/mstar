@@ -4,8 +4,7 @@
     LTX25_ORACLE_DIR=<dir>/t2av NVIDIA_TF32_OVERRIDE=0 CUBLAS_WORKSPACE_CONFIG=:4096:8 \\
         python test/ltx2_5/parity_harness.py {dit,text,loop}
 
-Prints per-tensor error statistics; ``test_reference_equivalence.py`` asserts on the
-same comparisons. Kept as a script because each stage loads tens of GB and a
+Prints per-tensor error statistics; no test asserts on them. Kept as a script because each stage loads tens of GB and a
 human reading the numbers is the point while porting.
 """
 

@@ -780,10 +780,10 @@ class ModelInputsFromEngine:
     per_request_info: dict[str, CurrentForwardPassInfo]
     resources: dict[str, Resource] = field(default_factory=dict)
 
-    # label -> warmed-up PiecewiseCudaGraphRunner for inner-loop capture. Owned
+    # label -> warmed-up PiecewiseAcceleratorGraphRunner for inner-loop capture. Owned
     # by the engine, spread in at execute time (like ``cache_manager`` /
     # ``sampler``). Empty when the submodule opts into no piecewise graphs or
-    # capture failed. See ``NodeSubmodule.get_piecewise_cuda_graph_configs``.
+    # capture failed. See ``NodeSubmodule.get_piecewise_accelerator_graph_configs``.
     piecewise_runners: dict[str, "PiecewiseAcceleratorGraphRunner"] = field(default_factory=dict)
     # label -> the slot this step leased on that region (``lease_before_step``
     # regions). A forward replays such a region exactly when its label is
@@ -1339,7 +1339,7 @@ class NodeSubmodule(torch.nn.Module, ABC):
         del graph_walk
         return StepOrder.ARRIVAL
 
-    # Note: do not import CudaGraphConfig; it causes a circular import situation
+    # Note: do not import AcceleratorGraphConfig; it causes a circular import situation
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1
     ) -> list[AcceleratorGraphConfig]:
@@ -1350,8 +1350,9 @@ class NodeSubmodule(torch.nn.Module, ABC):
     ) -> dict[str, PiecewiseAcceleratorGraphConfig]:
         """Return the piecewise CUDA graph configs this submodule opts into.
 
-        ``autocast_dtype`` is this node's param dtype (``NodePrecision``),
-        float32 for a node that keeps its build dtype, passed so a config's
+        ``autocast_dtype`` is the dtype this node computes in
+        (``NodePrecision.compute_dtype``), float32 for a node that keeps its
+        build dtypes without autocast, passed so a config's
         ``make_static_inputs`` can allocate each input buffer in the dtype the
         eager path hands the region, often that one. The replay copies into the
         buffer and refuses a value the buffer may round.
@@ -1359,7 +1360,7 @@ class NodeSubmodule(torch.nn.Module, ABC):
         A piecewise CUDA graph captures ONE inner callable of this submodule's
         forward (e.g. a transformer block loop) as a CUDA graph while the
         surrounding compute stays eager. The engine builds one
-        ``PiecewiseCudaGraphRunner`` per returned label and threads the runners
+        ``PiecewiseAcceleratorGraphRunner`` per returned label and threads the runners
         into ``ModelInputsFromEngine.piecewise_runners`` so the submodule's
         forward can look them up by label:
 
@@ -1376,7 +1377,7 @@ class NodeSubmodule(torch.nn.Module, ABC):
         runner admits, plans and commits it per replay.
 
         Default: no piecewise graphs. Override to return
-        ``{label: PiecewiseCudaGraphConfig}``; multiple labels capture multiple
+        ``{label: PiecewiseAcceleratorGraphConfig}``; multiple labels capture multiple
         independent graphs (i.e., one per outer function to be graphed).
         """
         return {}
@@ -1399,18 +1400,18 @@ class NodeSubmodule(torch.nn.Module, ABC):
     ) -> bool:
         """Return True if this submodule supports CUDA graphs for ``batch``.
 
-        Default: derives from ``get_cuda_graph_configs`` — if any declared
+        Default: derives from ``get_accelerator_graph_configs`` — if any declared
         config can replay for this batch's graph_walk, CUDA graphs are
         supported. We check ``cfg.replay_graph_walks`` (not just
         ``cfg.capture_graph_walk``) so aliased walks — e.g. Qwen3-Omni's
         ``prefill_audio`` reusing the ``prefill_text`` capture, or
         ``prefill_vision`` reusing its own — are correctly admitted at the
-        eligibility gate. The runner's ``_config_for`` already looks up by
+        eligibility gate. The runner's ``captures_walk`` already looks up by
         ``replay_graph_walks``; this keeps the gate consistent so aliased
         walks don't silently fall through to the eager path.
 
         ``replay_graph_walks`` is always a superset of ``{capture_graph_walk}``
-        (see ``CudaGraphConfig.__init__``), so this never narrows what the
+        (see ``AcceleratorGraphConfig.__init__``), so this never narrows what the
         previous code accepted — only widens it for configs that explicitly
         declared aliases.
 
@@ -1440,7 +1441,7 @@ class NodeSubmodule(torch.nn.Module, ABC):
         """
         Per-request postprocessing on the submodule outputs.
 
-        Runs on the GPU thread inside ``execute_batch``, after the forward
+        Runs on the GPU thread in ``Engine.postprocess_batch``, after the forward
         (eager, batched, or CUDA-graph replay). ``inputs`` is the request's
         ``prepare_inputs`` result for this step, so a submodule can finish a
         step the captured graph could not hold (e.g. combine guidance branches
@@ -1492,8 +1493,8 @@ class NodeSubmodule(torch.nn.Module, ABC):
         """
         Return the set of dynamic-loop names that should stop after this step.
 
-        Runs on the worker's slow-postprocess path *after* ``execute_batch``
-        returns — never inside ``execute_batch``. **Allowed** to read tensor
+        Runs on the worker's slow-postprocess path *after* the engine's step
+        (``Engine.exec_and_postprocess``) returns — never inside it. **Allowed** to read tensor
         values (``.item()`` / ``.cpu()``) because by this point the GPU
         thread is no longer blocked by it.
 

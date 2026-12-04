@@ -160,7 +160,7 @@ HF_MODELS: dict[str, dict] = {
     # transducer, 25 European languages, language detected from the speech.
     "parakeet": {"model_path_hf": "nvidia/parakeet-tdt-0.6b-v3"},
     # Pi0.5 PyTorch port published by lerobot — single safetensors blob
-    # (~14 GB). mstar/model/pi05/weight_loader.py handles the lerobot->mstar
+    # (~14 GB). mstar/model/pi05/pi05_model.py handles the lerobot->mstar
     # state-dict remap inside Pi05Model.get_submodule().
     "pi05": {"model_path_hf": "lerobot/pi05_base"},
     "qwen3_omni": {"model_path_hf": "Qwen/Qwen3-Omni-30B-A3B-Instruct"},

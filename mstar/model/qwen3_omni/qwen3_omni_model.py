@@ -1107,8 +1107,7 @@ class Qwen3OmniModel(Model):
                 aud_out["input_features"]
             )
 
-        # Video uses the video_processor; left as TODO since our
-        # prefill_vision walk doesn't yet handle video frame stacks.
+        # Video uses the video_processor.
         for video, meta in zip(raw_video_inputs, input_metadata.get("video_inputs", []), strict=True):
             fps = meta.get(
                 "video_sample_fps", 2.0

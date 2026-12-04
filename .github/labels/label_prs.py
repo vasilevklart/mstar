@@ -53,7 +53,6 @@ AREAS = [
     ("mstar/utils/ipc_format.py", "area/worker"),
     # Helpers for the API server and the Rust frontend.
     ("mstar/utils/client_errors.py", "area/api"),
-    ("mstar/utils/runtime_dir.py", "area/api"),
     ("mstar/utils/socket_prefix.py", "area/api"),
     ("mstar/utils/utf8_stream.py", "area/api"),
     ("mstar/utils/profiler.py", "area/observability"),

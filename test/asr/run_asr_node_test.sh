@@ -54,10 +54,11 @@ export PATH="$REPO_ROOT/.venv/bin:$PATH"
 if ! .venv/bin/python -c "import torchcodec.decoders" 2>/dev/null; then
   FFMPEG_DIR="$HOME/.local/ffmpeg"
   if [[ ! -f "$FFMPEG_DIR/lib/libavcodec.so" ]]; then
-    echo "== Installing user-local FFmpeg 7.1 shared libs to $FFMPEG_DIR"
+    echo "== Installing user-local FFmpeg 8.1 shared libs to $FFMPEG_DIR"
     mkdir -p "$FFMPEG_DIR"
-    curl -sL -o /tmp/ffshared.tar.xz \
-      https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-gpl-shared-7.1.tar.xz
+    # The builds repo's rolling "latest" release ships 8.1, 9.1 and master; 7.1 is gone.
+    curl -fsSL -o /tmp/ffshared.tar.xz \
+      https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz
     tar xf /tmp/ffshared.tar.xz --strip-components=1 -C "$FFMPEG_DIR"
     rm -f /tmp/ffshared.tar.xz
   fi

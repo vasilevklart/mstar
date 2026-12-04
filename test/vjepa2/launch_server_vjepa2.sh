@@ -16,9 +16,7 @@
 #
 #   * To swap to a bigger checkpoint (vith / vitg / vitg-384), edit
 #     HF_MODELS["vjepa2"] in mstar/model/registry.py — no code change needed.
-#   * For the action-conditioned variant, use configs/vjepa2_ac.yaml
-#     (AC checkpoint weight loading is still a TODO — current server
-#     instantiates with uninitialized predictor weights).
+#   * For the action-conditioned variant, use configs/vjepa2_ac.yaml.
 
 set -euo pipefail
 

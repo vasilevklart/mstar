@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Record the diffusers golden-reference oracle for LTX-2.5 text-to-audio+video, for
-``test/ltx2_5/test_reference_equivalence.py``.
+``test/ltx2_5/parity_harness.py``.
 
 Runs the **stock diffusers ``LTX2Pipeline``** — never any mstar code — on the
 ``Lightricks/LTX-2.5-Diffusers`` checkpoint with the model card's distilled recipe

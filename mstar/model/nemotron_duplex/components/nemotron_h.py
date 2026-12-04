@@ -26,8 +26,10 @@ Design notes:
     ``causal_conv`` then ``mamba2`` on its layer. Fixed-address, so the decode
     step captures as a CUDA graph.
 
-The Mamba-2 forward is a pure-PyTorch reference scan (no ``mamba_ssm`` kernel
-dependency) — correct but not fast; the kernel fast path is a later swap.
+In the engine forward, decode rows run the Triton single-step kernels
+(``mstar/engine/resources/linear_attn/mamba2_kernels.py``) and prefill rows the
+sequential scan; the standalone path is a pure-PyTorch reference scan (no
+``mamba_ssm`` kernel dependency).
 TODO(verify): numeric parity of the scan against the HF NemotronHMamba2Mixer.
 """
 from __future__ import annotations

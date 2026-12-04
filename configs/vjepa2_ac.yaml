@@ -8,8 +8,8 @@ max_seq_len: 16384
 # CPUs left, which can pick up to 8, a size not measured here.
 preprocess_workers: 4
 
-# Uses facebook/vjepa2-ac-vitg (from HF_MODELS["vjepa2_ac"] in
-# mstar/model/registry.py).  AC weights loaded from the public S3 mirror
+# HF_MODELS["vjepa2_ac"] in mstar/model/registry.py is a logical id
+# (vjepa2-ac-vitg), not a Hub repo.  AC weights loaded from the public S3 mirror
 # at https://dl.fbaipublicfiles.com/vjepa2/vjepa2-ac-vitg.pt via
 # download_vjepa2_ac_upstream_pt on first get_submodule() call.
 

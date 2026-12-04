@@ -1,7 +1,8 @@
 """LTX-2.5: graph, resources, request handling and the dit's step declaration, on CPU.
 
-Dummy mode (``skip_weight_loading``): no weights, no GPU, no network. The config is
-read from the checkpoint's own config files, copied under ``test/ltx2_5/fixtures``.
+Dummy mode (``skip_weight_loading``): no weights, no GPU, no network. The tests run
+on the config defaults, which one test checks against the cached checkpoint's own
+config files when they are in the local HF cache.
 """
 
 from __future__ import annotations

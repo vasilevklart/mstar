@@ -235,8 +235,8 @@ class VJepa2Model(Model):
 
     # Architecture override applied on top of whatever HF ``config.json`` we
     # manage to load.  Subclasses use this to force a known-good architecture
-    # when the HF repo doesn't ship a ``config.json`` (e.g. the AC repo,
-    # which only hosts the upstream ``.pt`` under ``original/model.pth``).
+    # when there is no HF ``config.json`` (e.g. the AC variant, whose weights
+    # are the upstream ``.pt`` alone).
     # Format: ``{VJepa2Config field: value}`` — applied via ``setattr`` after
     # the normal load path.
     _ARCH_OVERRIDES: dict = {}
@@ -320,11 +320,9 @@ class VJepa2Model(Model):
     def _ensure_ac_pt(self) -> Path:
         """Lazily resolve the upstream V-JEPA 2-AC ``.pt`` path.
 
-        AC weights ship as a single ~11.7 GB ``.pt`` at
-        ``{model_path_hf}/original/model.pth`` on HuggingFace (mirror of the
-        upstream S3 artifact).  We only download that one file — no point
-        pulling the whole repo since there are no converted safetensors for
-        the AC variant in HF Transformers.
+        AC weights ship as a single ~11.7 GB ``.pt``, downloaded from the
+        public S3 mirror (``VJEPA2_AC_VITG_S3_URL``); Hugging Face hosts no AC
+        checkpoint, so ``model_path_hf`` is not used.
         """
         if self._ac_pt_path is not None:
             return self._ac_pt_path

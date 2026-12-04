@@ -356,5 +356,5 @@ class KVPlanOutputs(dict[str, KVPlanOutput]):
 
 
 # Page the padding tail of a captured step scatters into. Reserved at
-# construction so no request is ever handed it; see KVPlanState.copy_.
+# construction so no request is ever handed it.
 SINK_PAGE = 0

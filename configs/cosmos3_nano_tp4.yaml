@@ -10,7 +10,8 @@ resources:
 # The DiT runs tensor-parallel across four ranks: the attention heads and the
 # row-parallel projections shard, and the projections all-reduce. A pure-TP
 # cross-check at degree 4 (the small model fits on one GPU, so this is a
-# correctness check, not a perf config). Serve eager (DISABLE_GRAPH=1).
+# correctness check, not a perf config). Nothing here turns capture off
+# (accelerator_graph defaults to true); COSMOS3_DISABLE_ACCELERATOR_GRAPH=1 serves eager.
 node_groups:
   - node_names: ["dit"]
     ranks: [0, 1, 2, 3]

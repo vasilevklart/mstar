@@ -17,7 +17,7 @@
 #   * Pi0.5 weights live at lerobot/pi05_base on HuggingFace as a single
 #     ~14 GB safetensors blob. The first launch will download them via
 #     huggingface_hub into $CACHE_DIR; subsequent launches reuse the cache.
-#   * mstar's Pi05Model loader (mstar/model/pi05/weight_loader.py) handles
+#   * mstar's Pi05Model loader (mstar/model/pi05/pi05_model.py) handles
 #     the lerobot -> mstar state-dict remap automatically inside
 #     get_submodule(), so no manual conversion step is needed.
 #   * The server listens on TCP $PORT and uses ZMQ over IPC under

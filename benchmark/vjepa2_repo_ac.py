@@ -33,9 +33,7 @@ JSON serialization, env-check, video decode wrapper).
 Env requirement
 ---------------
 This script requires the dedicated ``vjepa2_repo`` conda env (separate
-from mstar — torch and torchcodec versions diverge). See the
-implementation plan at ``vjepa2_ac_bench_implementation_plan.md`` for the
-full env setup. Quick start:
+from mstar — torch and torchcodec versions diverge). Quick start:
 
     conda activate vjepa2_repo
     export VJEPA2_REPO=$HOME/vjepa2
@@ -161,8 +159,7 @@ def _check_env_or_exit(repo_path: str) -> None:
             f"This script requires the dedicated vjepa2_repo conda env:\n\n"
             f"    conda activate vjepa2_repo\n"
             f"    python benchmark/vjepa2_repo_ac.py --vjepa2-repo {repo_path} ...\n\n"
-            f"If the env isn't set up yet, see the implementation plan in\n"
-            f"multimodal_inference/vjepa2_ac_bench_implementation_plan.md.\n"
+            f"If the env isn't set up yet, see this script's docstring.\n"
         )
 
 

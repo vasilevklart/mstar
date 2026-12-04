@@ -1,14 +1,12 @@
 """Regression tests for StreamBuffer terminal-chunk emission.
 
-A streaming consumer (e.g. the Zonos2 DAC vocoder) only runs its final
+A streaming consumer (e.g. a codec vocoder) only runs its final
 flush — emitting the withheld crossfade tail and closing the client stream —
 when it receives a chunk marked ``is_final``. The bug this guards against:
 when a producer finishes at a moment its consumer has already drained the
 buffer to empty (which happens exactly when the total item count is a multiple
 of the chunk size and the consumer kept up), no chunk was ever marked final,
 so the request hung forever waiting on a terminal chunk that never came.
-
-See ``test/zonos2/BUG_realtext_concurrency_hang.md``.
 """
 import pytest
 import torch

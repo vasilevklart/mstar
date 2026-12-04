@@ -274,16 +274,6 @@ def test_resident_decode_matches_the_host_plan(phi4mm, monkeypatch, caplog):
     _assert_same(resident, _decode(phi4mm, llm, logits, monkeypatch, False, steps))
 
 
-def _lora_pool_refuses() -> bool:
-    from mstar.engine.resources.lora.pool import LoraAdapterPool
-    from mstar.engine.resources.resident_hooks import ResidentHooks
-
-    return LoraAdapterPool.resident_refusal is ResidentHooks.resident_refusal
-
-
-# The served config's LoRA pool keeps the decode host-planned until #1419 lands;
-# the skip lifts by itself then.
-@pytest.mark.skipif(_lora_pool_refuses(), reason="the LoRA pool refuses resident planning until #1419")
 def test_resident_decode_with_the_served_lora_pool(phi4mm, monkeypatch, caplog):
     """The served config's LoRA pool, a short and a long row on each of the
     checkpoint's adapters beside two base rows; the middle steps run the base rows

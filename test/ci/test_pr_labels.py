@@ -100,7 +100,6 @@ class TestPrLabels(unittest.TestCase):
         for path, labels in [
             ("mstar/utils/ipc_format.py", {"area/worker"}),
             ("mstar/utils/socket_prefix.py", {"area/api"}),
-            ("mstar/utils/runtime_dir.py", {"area/api"}),
             ("mstar/utils/utf8_stream.py", {"area/api"}),
             ("mstar/utils/client_errors.py", {"area/api"}),
             ("mstar/utils/profiler.py", {"area/observability"}),

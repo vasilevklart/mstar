@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Chatterbox benchmark driver: M* vs Chatterbox-TTS-Server vs chatterbox-vllm
-# on one GPU, following docs/benchmark protocol (closed loop, concurrency
+# on one GPU, following the benchmarking skill's protocol
+# (.claude/skills/benchmarking/SKILL.md: closed loop, concurrency
 # 1/8/32, 200 shared sentences, WER guard). Every step is a plain command so a
 # single line can be re-run by hand.
 #
