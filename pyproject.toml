@@ -12,7 +12,10 @@ name = "mstar-ai"
 version = "0.3.0"
 description = "Multimodal inference engine"
 readme = "README.md"
-license = {file = "LICENSE"}
+# An SPDX expression (PEP 639), so PyPI shows "Apache-2.0" rather than the whole
+# text. license-files stays setuptools' default glob, which also ships the Rust
+# wheels' LICENSES-THIRD-PARTY-*.txt that release.yml checks for.
+license = "Apache-2.0"
 requires-python = ">=3.12"
 authors = [{name = "mstar-project"}]
 keywords = ["inference", "multimodal", "llm", "serving", "engine"]
@@ -370,8 +373,9 @@ waypoint = [
     # has wheels only up to cp313, so on 3.14 the extra leaves it out instead of making pip
     # backtrack to an older mstar-ai. Waypoint serves there; the parity tests need 3.12 or 3.13.
     "tensordict==0.10.0; python_version < '3.14'",
-    # flash-attn-4 (flash_attn.cute, the default flex attention backend) is not
-    # on PyPI; install it separately, see docs/installation.rst.
+    # flash-attn-4 (flash_attn.cute, the default flex attention backend) has only
+    # pre-releases on PyPI and the docs pin a git commit; install it separately,
+    # see docs/installation.rst.
 ]
 
 lingbot_world = [

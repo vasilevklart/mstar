@@ -8,8 +8,9 @@ name = "mstar-serve"
 version = "0.3.0"
 description = "Alias for the M* multimodal inference engine (installs mstar-ai)."
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.12"
-authors = [{name = "mstar-serve"}]
+authors = [{name = "mstar-project"}]
 # The engine of this version: unpinned, `pip install -U mstar-serve` upgraded
 # the alias and left an older engine in place.
 dependencies = ["mstar-ai==0.3.0"]
