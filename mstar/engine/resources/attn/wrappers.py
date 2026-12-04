@@ -198,6 +198,7 @@ class FlashInferPrefillWrapper(PagedKernel):
         enable_nvtx: bool = False,
         backend: str = "auto",
         sm_scale: float | None = None,
+        kv_dtype: torch.dtype | None = None,
     ):
         check_flashinfer_head_dim(head_dim, device)
         self.device = device
@@ -206,6 +207,8 @@ class FlashInferPrefillWrapper(PagedKernel):
         self.batch_size = batch_size
         self.max_total_tokens = max_total_tokens
         self.sm_scale = sm_scale
+        # the pages' storage dtype when it isn't q's (an fp8 KV cache); None is q's
+        self.kv_dtype = kv_dtype
         self.num_qo_heads = num_qo_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
@@ -363,6 +366,7 @@ class FlashInferPrefillWrapper(PagedKernel):
             causal=causal,
             q_data_type=dtype,
             sm_scale=self.sm_scale,
+            kv_data_type=self.kv_dtype,
             # host lengths, so plan neither rebuilds them nor copies pageable ones
             seq_lens=kv_lens,
             window_left=window_left,
@@ -414,6 +418,7 @@ class FlashInferPrefillWrapper(PagedKernel):
             causal=causal,
             q_data_type=dtype,
             sm_scale=self.sm_scale,
+            kv_data_type=self.kv_dtype,
             seq_lens=kv_lens,
             window_left=window_left,
         )
@@ -540,6 +545,7 @@ class FlashInferDecodeWrapper(PagedKernel):
         backend: str = "auto",
         use_tensor_cores: bool = True,
         sm_scale: float | None = None,
+        kv_dtype: torch.dtype | None = None,
     ):
         check_flashinfer_head_dim(head_dim, device)
         self.device = device
@@ -547,6 +553,8 @@ class FlashInferDecodeWrapper(PagedKernel):
         self.enable_nvtx = enable_nvtx
         self.batch_size = batch_size
         self.sm_scale = sm_scale
+        # as the prefill wrapper's
+        self.kv_dtype = kv_dtype
         self.num_qo_heads = num_qo_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
@@ -651,6 +659,7 @@ class FlashInferDecodeWrapper(PagedKernel):
                 page_size=self.page_size,
                 q_data_type=dtype,
                 sm_scale=self.sm_scale,
+                kv_data_type=self.kv_dtype,
                 # host lengths, so plan skips rebuilding them (`get_seq_lens`)
                 seq_lens=kv_lens,
                 window_left=window_left,
@@ -1037,6 +1046,7 @@ class FlashInferMixedWrapper:
         use_tensor_cores: bool = True,
         decode_wrapper: "FmhaDecodeWrapper | None" = None,
         sm_scale: float | None = None,
+        kv_dtype: torch.dtype | None = None,
     ):
         from mstar.engine.resources.kv.plan import SINK_PAGE
 
@@ -1050,6 +1060,7 @@ class FlashInferMixedWrapper:
             num_qo_heads=num_qo_heads, num_kv_heads=num_kv_heads,
             head_dim=head_dim, page_size=page_size, device=device, backend=backend,
             sm_scale=sm_scale,
+            kv_dtype=kv_dtype,
         )
         self._tensor_cores = use_tensor_cores and decode_wrapper is None
         if decode_wrapper is not None:

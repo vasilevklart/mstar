@@ -106,8 +106,8 @@ class AttentionCallable:
         eps = _norm_eps(q_norm, k_norm)
         # the fused kernel leaves k as it was, so a step that attends its k and v needs them
         # normed and rotated in place; so does an exchange, which writes and attends the tokens and
-        # heads this rank stores
-        if self._exchanges() or self.attn.reads_step_kv():
+        # heads this rank stores; a quantized cache takes its K/V through `write_kv`, which quantizes them
+        if self._exchanges() or self.attn.reads_step_kv() or self.kv.quantized:
             qk_norm_rope_inplace(q, k, q_norm.weight, k_norm.weight, pos_ids, *eps, rope_theta)
             return self(q, k, v)
         layer, page_idx, slot_idx, n = self.kv.write_target()

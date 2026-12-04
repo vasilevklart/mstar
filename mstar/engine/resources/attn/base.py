@@ -31,6 +31,7 @@ from mstar.engine.resources.context_parallel import (
 from mstar.engine.resources.kv.config import KVConfig, KVGroup, PagedKVConfig, RingKVConfig
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.plan import HostLens, PagedIndptrs
+from mstar.engine.resources.kv.quant import kv_scales_for
 from mstar.engine.resources.sequence_shard import (
     SeqRange,
     SeqShardPlan,
@@ -61,6 +62,15 @@ _BACKEND_KV_CONFIG: dict[AttnBackend, type[KVConfig]] = {
     AttnBackend.XPU_PAGED: PagedKVConfig,
     AttnBackend.AITER: PagedKVConfig,
 }
+
+
+def refuse_quantized_kv(kv_config: KVConfig, what: str) -> None:
+    """Raise if ``kv_config`` is quantized: ``what`` reads no quantized pages."""
+    if kv_config.quant is not None:
+        raise ValueError(
+            f"{what} reads no quantized KV, but the cache stores {kv_config.quant.format!r}; "
+            "use the flashinfer or dense backend, or drop the KV quant"
+        )
 
 
 def resolve_attn_backend(
@@ -461,6 +471,7 @@ class AttentionManager(AttentionResource):
                         info.device, DensePrefixedPrefillWrapper, FlashInferPrefixedPrefillWrapper, "Attention",
                     ),
                     flashinfer_backend=spec.config.flashinfer_backend,
+                    kv_scales=kv_scales_for(kv_config, info),
                 )
             # AUTO's pick for this spec, so a node that splits its steps over SP ranks (the one
             # `aiter_paged_refusal` case a named 'dense' gets this far with) lands on FlashInfer
@@ -471,6 +482,7 @@ class AttentionManager(AttentionResource):
             _warn_dense_fallback(reason, backend)
 
         if backend == AttnBackend.FLASHINFER_MLA:
+            refuse_quantized_kv(kv_config, "MLA attention")
             from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAManager
 
             return FlashInferMLAManager(
@@ -495,6 +507,7 @@ class AttentionManager(AttentionResource):
                 decode_fmha=spec.config.decode_fmha,
                 layers=spec.config.layers,
                 sm_scale=spec.config.sm_scale,
+                kv_scales=kv_scales_for(kv_config, info),
                 **flashinfer_kwargs(
                     kv_config, flashinfer_backend, spec.config.decode_tensor_cores,
                 ),
@@ -506,6 +519,7 @@ class AttentionManager(AttentionResource):
                     "attention backend 'aiter' runs on AMD GPUs (ROCm); this "
                     f"process runs on {current_platform.name}"
                 )
+            refuse_quantized_kv(kv_config, "aiter attention")
             from mstar.engine.resources.attn.aiter import AiterPagedAttentionManager
 
             return AiterPagedAttentionManager(
@@ -516,6 +530,7 @@ class AttentionManager(AttentionResource):
             )
 
         if backend == AttnBackend.FLEX:
+            refuse_quantized_kv(kv_config, "flex attention")
             from mstar.engine.resources.attn.flex import FlexAttentionManager
 
             return FlexAttentionManager(
@@ -526,6 +541,7 @@ class AttentionManager(AttentionResource):
             )
 
         if backend == AttnBackend.XPU_PAGED:
+            refuse_quantized_kv(kv_config, "xpu_paged attention")
             from mstar.engine.resources.attn.xpu import (
                 XPUPagedAttentionManager,
                 _xpu_paged_unavailable_reason,
