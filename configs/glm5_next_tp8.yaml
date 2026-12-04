@@ -1,7 +1,7 @@
 model: "glm5_next"
 # GLM-5.3-Flash on 8x H200 (TP8): the 306 GB fp8 checkpoint is ~38 GB/rank. Resolve the
 # checkpoint through the HF cache (HF_HOME) or pass model_kwargs.checkpoint_path.
-# glm5_next_tp4.yaml is the same deployment on 4 GPUs. docs/models.rst has the overrides
+# glm5_next_tp4.yaml is the same deployment on 4 GPUs. docs/mintlify/models/glm.mdx has the overrides
 # for greedy workloads (MTP drafting, 15-53% faster) and for long context.
 #
 # The context is index_topk, 2048 tokens, where dense MLA computes exactly what DSA would.
