@@ -6,8 +6,11 @@ reports, per row, how many positions agree on the top token, the largest logit d
 where the top tokens differ, the oracle's top-1/top-2 gap (a near-tie flips under bf16). It then decodes greedily on
 its own and reports where the reply first leaves the oracle's. Exits nonzero unless every disagreement is a near-tie.
 
+``generate`` decodes greedily with no oracle, for Small: its reference does not fit beside it on one node.
+
     python test/inkling2/run_parity.py stack --ckpt <snapshot> --oracle out/oracle.json
-    python test/inkling2/run_parity.py stack --ckpt <snapshot> --oracle out/oracle.json --pack-experts --devices 8
+    python test/inkling2/run_parity.py stack --ckpt <snapshot> --oracle out/oracle.json --pack-experts
+    python test/inkling2/run_parity.py generate --ckpt <snapshot> --pack-experts --devices 4 --prompt "..."
 """
 from __future__ import annotations
 
@@ -107,18 +110,57 @@ def stack(args) -> int:
     return 1 if failed else 0
 
 
+def generate(args) -> int:
+    """Greedy replies with no oracle: for a checkpoint whose reference does not fit beside it (Small)."""
+    from transformers import AutoTokenizer
+
+    from mstar.model.inkling2.language_model import DenseState
+
+    devices = [f"cuda:{i}" for i in range(args.devices)] if args.device == "cuda" else [args.device]
+    tokenizer = AutoTokenizer.from_pretrained(args.ckpt, local_files_only=True)
+    config, model = build(args.ckpt, devices, args.pack_experts)
+    rows = []
+    for prompt in args.prompt:
+        ids = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}], tokenize=True, add_generation_prompt=True, return_tensors="pt",
+        )
+        ids = (ids["input_ids"] if not isinstance(ids, torch.Tensor) else ids)[0]
+        state, reply = DenseState(config), []
+        start = time.time()
+        logits = step(model, state, ids)
+        prefill_s, start = time.time() - start, time.time()
+        for _ in range(args.max_new_tokens):
+            reply.append(int(logits.argmax()))
+            if reply[-1] in config.stop_token_ids:
+                break
+            logits = step(model, state, torch.tensor([reply[-1]]))
+        rows.append({
+            "prompt": prompt, "prompt_tokens": len(ids), "reply_ids": reply, "text": tokenizer.decode(reply),
+            "prefill_s": round(prefill_s, 2), "decode_s_per_token": round((time.time() - start) / len(reply), 3),
+        })
+        print(json.dumps(rows[-1]), flush=True)
+    if args.out:
+        json.dump({"ckpt": args.ckpt, "pack_experts": args.pack_experts, "rows": rows}, open(args.out, "w"))
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
-    run = sub.add_parser("stack")
-    run.add_argument("--ckpt", required=True)
-    run.add_argument("--oracle", required=True)
-    run.add_argument("--out")
-    run.add_argument("--device", default="cuda")
-    run.add_argument("--devices", type=int, default=1, help="GPUs to spread the layers over")
-    run.add_argument("--pack-experts", action="store_true", help="keep NVFP4/MXFP8 experts packed on the device")
+    for name in ("stack", "generate"):
+        run = sub.add_parser(name)
+        run.add_argument("--ckpt", required=True)
+        run.add_argument("--out")
+        run.add_argument("--device", default="cuda")
+        run.add_argument("--devices", type=int, default=1, help="GPUs to spread the layers over")
+        run.add_argument("--pack-experts", action="store_true", help="keep NVFP4/MXFP8 experts packed on the device")
+        if name == "stack":
+            run.add_argument("--oracle", required=True)
+        else:
+            run.add_argument("--prompt", action="append", required=True)
+            run.add_argument("--max-new-tokens", type=int, default=32)
     args = parser.parse_args()
-    sys.exit(stack(args))
+    sys.exit(stack(args) if args.command == "stack" else generate(args))
 
 
 if __name__ == "__main__":
