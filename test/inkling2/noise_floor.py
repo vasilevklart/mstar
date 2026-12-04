@@ -35,6 +35,7 @@ def main() -> None:
     parser.add_argument("--out")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--dtype", default="bfloat16", choices=("bfloat16", "float32"))
+    parser.add_argument("--rows", type=int, nargs="*", help="oracle rows to run, by index; all by default")
     args = parser.parse_args()
     from run_parity import build
     from transformers import AutoModelForMultimodalLM
@@ -59,7 +60,8 @@ def main() -> None:
         return torch.cat(out)[-keep:]
 
     pairs, totals = {}, {}
-    for row in json.load(open(args.oracle))["rows"]:
+    rows = json.load(open(args.oracle))["rows"]
+    for row in rows if not args.rows else [rows[i] for i in args.rows]:
         prompt, reply = torch.tensor(row["prompt_ids"]), torch.tensor(row["reply_ids"])
         forced = torch.cat([prompt, reply[:-1]])
         keep, top = len(reply), torch.tensor(row["top_ids"])
@@ -80,7 +82,11 @@ def main() -> None:
             worst, total, count, agreed = totals.get((a, b), (0.0, 0.0, 0, 0))
             totals[a, b] = (max(worst, float(diff.max())), total + float(diff.sum()), count + diff.numel(),
                             agreed + agree)
-        print(f"[{len(prompt)} prompt tokens] done", flush=True)
+            # where in the reply the pair is furthest apart, and how many positions pass 1.0: one outlier or a drift
+            per_position = diff.amax(dim=1)
+            print(f"  [{len(prompt)} prompt tokens] {a} vs {b}: max {float(per_position.max()):.3e} at reply "
+                  f"position {int(per_position.argmax())}, {int((per_position > 1.0).sum())}/{keep} past 1.0",
+                  flush=True)
     positions = None
     for (a, b), (worst, total, count, agreed) in totals.items():
         positions = count // 5
