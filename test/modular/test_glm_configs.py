@@ -1,8 +1,8 @@
-"""The GLM serving configs against docs/models.rst: its deployments table names every one, and
-each config, with the overrides the docs give for it applied, starts and holds its requests."""
+"""The GLM serving configs against docs/mintlify/models/glm.mdx: its deployments table names
+every one, and each config, with the overrides the page gives for it applied, starts and holds
+its requests."""
 import math
 import re
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -13,31 +13,30 @@ from mstar.model.registry import get_model_class, model_init_kwargs
 from mstar.validation import validate_deployment
 
 ROOT = Path(__file__).resolve().parents[2]
-DOCS = (ROOT / "docs" / "models.rst").read_text()
+DOCS = (ROOT / "docs" / "mintlify" / "models" / "glm.mdx").read_text()
 MODELS = {"GLM-5.3-Flash": "glm5_next", "GLM-5.2-FP8": "glm52"}
 KV_KEY = {"glm5_next": "kv_cache", "glm52": "kv"}
 
 
 def _table() -> dict[str, dict[str, str]]:
-    """Config file name -> its row of the "GLM deployments" table, by column header."""
+    """Config file name -> its row of the deployments table (the one headed ``| Config |``),
+    by column header."""
+    lines = DOCS.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("| Config |"))
     rows: list[list[str]] = []
-    for line in DOCS.split(".. list-table:: GLM deployments\n", 1)[1].splitlines():
-        if line and not line.startswith(" "):
+    for line in lines[start:]:
+        if not line.startswith("|"):
             break
-        if line.startswith("   * - "):
-            rows.append([line[7:]])
-        elif line.startswith("     - "):
-            rows[-1].append(line[7:])
-    header, *body = rows
-    return {re.fullmatch(r"``configs/(.+)``", row[0])[1]: dict(zip(header, row, strict=True)) for row in body}
+        rows.append([cell.strip() for cell in line.strip().strip("|").split("|")])
+    header, _, *body = rows  # the second row is the |---| rule
+    return {re.fullmatch(r"`configs/(.+)`", row[0])[1]: dict(zip(header, row, strict=True)) for row in body}
 
 
 def _overrides() -> dict[str, dict[str, dict]]:
-    """Model -> what the override is for -> the YAML block docs/models.rst gives for it (a
-    block whose first line is ``# <model>: <what>``)."""
+    """Model -> what the override is for -> the YAML block the page gives for it (a block
+    whose first line is ``# <model>: <what>``)."""
     found: dict[str, dict[str, dict]] = {}
-    for block in re.findall(r"^\.\. code-block:: yaml\n\n((?:(?:   .*)?\n)+)", DOCS, re.M):
-        body = textwrap.dedent(block)
+    for body in re.findall(r"^```yaml\n(.*?)^```$", DOCS, re.M | re.S):
         if m := re.match(r"# (glm\w+): (.+)\n", body):
             found.setdefault(m[1], {})[m[2]] = yaml.safe_load(body)
     return found
