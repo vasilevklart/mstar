@@ -23,7 +23,6 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
 from mstar.engine.precision import NodePrecision
-from mstar.engine.resources import SeqShardSpec
 from mstar.engine.state import Array, SeqShard
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Parallel, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
@@ -161,23 +160,17 @@ class H3ImageModel(Model):
 
     # ------------------------------------------------------------ structure
     def declare_state(self) -> list[Array | SeqShard]:
-        """MiniMax-H3's: the DiT's attention over the packed rows and its sequence shard, and
-        the token refiner's attention over the prompt (``dit_state``)."""
-        return dit_state(self.config.transformer)
+        """MiniMax-H3's ``dit_state`` (the DiT's attention over the packed rows and its sequence
+        shard, the token refiner's attention over the prompt), and the decoder's sequence shard,
+        which splits each request's tiles, which no op mixes (independent): a decoder batch is
+        one layout, so one tile count, a row each rank cuts alike."""
+        return [
+            *dit_state(self.config.transformer),
+            SeqShard(VAE_SHARD, nodes={VAE_DECODER_NODE}, labels={H3ImageDecoderSubmodule.TILES}, independent=True),
+        ]
 
     def kernel_settings(self) -> dict[str, dict[str, object]]:
         return {key: dict(settings) for key, settings in DIT_KERNEL_SETTINGS.items()}
-
-    def get_node_resources(self) -> list[SeqShardSpec]:
-        """The decoder's sequence shard, which splits each request's tiles, which nothing
-        exchanges (``exchanges=False``); a decoder batch is one layout, so one tile count
-        (``axis`` 1)."""
-        return [
-            SeqShardSpec(
-                resource_key=VAE_SHARD, nodes={VAE_DECODER_NODE}, labels=(H3ImageDecoderSubmodule.TILES,), axis=1,
-                exchanges=False,
-            ),
-        ]
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         def text_node(*inputs: str) -> GraphNode:

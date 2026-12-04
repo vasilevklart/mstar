@@ -20,7 +20,7 @@ from torch import nn
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
-from mstar.engine.state import Segment, SubmoduleStep
+from mstar.engine.state import Segment, SubmoduleStep, gather, split_range
 from mstar.model.components.batched_rows import BatchedRows
 from mstar.model.components.diffusion.attention import sdpa_attention
 from mstar.model.components.diffusion.compile_utils import compile_blocks as compile_blocks_
@@ -29,7 +29,7 @@ from mstar.model.components.diffusion.flow_match import FlowMatchSchedule
 from mstar.model.minimax_h3.components.layout import patchify_video
 from mstar.model.minimax_h3.components.transformer import H3Inputs, H3StepLayout
 from mstar.model.minimax_h3.components.video_vae import stitch_tiles
-from mstar.model.minimax_h3.config import PIXEL_MEAN, PIXEL_STD
+from mstar.model.minimax_h3.config import PIXEL_MEAN, PIXEL_STD, VAE_SHARD
 from mstar.model.minimax_h3.submodules import (
     COND_LATENTS,
     FIRST_STEP,
@@ -231,8 +231,8 @@ class H3ImageDecoderSubmodule(BatchedRows, NodeSubmodule):
     ImageNet normalization undone, clamped, and quantized to 8 bits by truncation, as the
     released pipeline does (the resize to the requested size is the model's postprocess).
 
-    On SP ranks its sequence shard (``vae_shard``, ``exchanges=False``: nothing mixes tiles
-    but the stitch after the gather) splits each request's tiles: each rank decodes its
+    On SP ranks its sequence shard (``vae_shard``, independent: nothing mixes tiles but the
+    stitch after the gather) splits each request's tiles: each rank decodes its
     contiguous share and the shares are gathered on every rank, which then stitch the same
     image: the DiT's ranks decode in lockstep, as MiniMax-H3's video decoder does."""
 
@@ -249,6 +249,8 @@ class H3ImageDecoderSubmodule(BatchedRows, NodeSubmodule):
         self._max_batch_size = max_batch_size
         # spatial tiles decoded per decoder call: 1 is the reference's order of work
         self.tile_batch = int(tile_batch)
+        # the node's sequence shard, which splits its tiles (`bind_state`)
+        self.shard = None
         if compile_blocks and vae is not None:
             compile_blocks_(vae.decoder.transformer_blocks)
         cfg = config.vae
@@ -264,6 +266,10 @@ class H3ImageDecoderSubmodule(BatchedRows, NodeSubmodule):
     def max_batch_size(self, graph_walk: str):
         return self._max_batch_size
 
+    def bind_state(self, handles) -> None:
+        """The node's sequence shard. See ``NodeSubmodule.bind_node_state``."""
+        self.shard = handles.get(VAE_SHARD)
+
     def prepare_inputs(self, graph_walk, fwd_info, inputs: NameToTensorList, **kwargs) -> NodeInputs:
         return NodeInputs(tensor_inputs={LATENTS: inputs[LATENTS][0]},
                           resource_step_info=layout_from_metadata(fwd_info.step_metadata))
@@ -273,14 +279,14 @@ class H3ImageDecoderSubmodule(BatchedRows, NodeSubmodule):
                 "layout": inputs[0].resource_step_info}
 
     def declare_step(self, graph_walk, request_ids, inputs: list[NodeInputs], **kwargs) -> SubmoduleStep | None:
-        if self.sequence_shard is None:
+        if self.shard is None:
             return None
         # a batch shares one layout (`can_batch`), so every request's tiles are one count
         segments = [
             Segment(rid, self.TILES, self.num_tiles(inp.resource_step_info))
             for rid, inp in zip(request_ids, inputs, strict=True)
         ]
-        return SubmoduleStep(steps={}, segments=segments)
+        return SubmoduleStep(segments=segments)
 
     def num_tiles(self, layout: H3ImageLayout) -> int:
         grid, _, _ = self.vae.tile_slices(layout.latent_height, layout.latent_width)
@@ -293,16 +299,15 @@ class H3ImageDecoderSubmodule(BatchedRows, NodeSubmodule):
         z = rows.reshape(b, h // ph, w // pw, self.channels, ph, pw).permute(0, 3, 1, 4, 2, 5)
         z = z.reshape(b, self.channels, h, w) * self.latents_std + self.latents_mean
         # SDPA within each fixed-size tile, as the reference: dense, one segment
-        shard = self.sequence_shard
-        split = None if shard is None else shard.split_range(self.TILES)
+        split = None if self.shard is None else split_range(self.shard)
         if split is None:
             image = self.vae.decode(z, sdpa_attention, tile_batch=self.tile_batch)
         else:
-            image = self._decode_shared(z, shard, split)
+            image = self._decode_shared(z, split)
         image = (image.float() * self.pixel_std + self.pixel_mean).clamp(0, 1)
         return {IMAGE_OUTPUT: (image * 255).clamp(0, 255).to(torch.uint8)}
 
-    def _decode_shared(self, z: torch.Tensor, shard, split) -> torch.Tensor:
+    def _decode_shared(self, z: torch.Tensor, split) -> torch.Tensor:
         """This rank's range of the tiles (``split``), gathered in tile order on every rank and
         stitched there. A rank with no tiles (fewer tiles than ranks) decodes nothing."""
         vae = self.vae
@@ -320,7 +325,7 @@ class H3ImageDecoderSubmodule(BatchedRows, NodeSubmodule):
             first = tiles[0]
             mine = first.new_zeros(0, first.shape[0], vae.decoder.out_channels, first.shape[-2] * vae.ratio,
                                    first.shape[-1] * vae.ratio, dtype=vae.decoder.proj_out.weight.dtype)
-        gathered = iter(shard.gather(self.TILES, mine, dim=0).unbind(0))
+        gathered = iter(gather(self.shard, mine, dim=0).unbind(0))
         return stitch_tiles([[next(gathered) for _ in row] for row in grid], y_overlaps, x_overlaps)
 
 

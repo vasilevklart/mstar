@@ -262,6 +262,7 @@ def _sp_decode(rank: int, world: int, store: str, out: str) -> None:
     import torch.distributed as dist
 
     from mstar.distributed.communication import CommGroup
+    from mstar.engine.state.adapters import node_handles
     from mstar.model.minimax_h3.config import VAE_SHARD
     from mstar.model.minimax_h3.tests.test_model import _plan, _sp_resources
     from mstar.model.minimax_h3_image.submodules import IMAGE_OUTPUT, H3ImageDecoderSubmodule
@@ -279,7 +280,9 @@ def _sp_decode(rank: int, world: int, store: str, out: str) -> None:
             split = H3ImageDecoderSubmodule(vae, config)
             model = _model()
             model.set_config(config)
-            _plan(split, _sp_resources(model, [VAE_SHARD], group), ["r0", "r1"], layout)
+            res = _sp_resources(model, [VAE_SHARD], group)
+            split.bind_node_state(node_handles(model, "vae_decoder", res))
+            _plan(split, res, ["r0", "r1"], layout).begin_calls()
             image = split.run_batch(rows, layout)[IMAGE_OUTPUT]
             torch.save(len(calls), f"{out}.{rank}.calls")
             if rank == 0:  # at the same thread count: CPU reductions round by it
