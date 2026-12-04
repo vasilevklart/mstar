@@ -65,6 +65,10 @@ def stack(args) -> int:
 
     devices = [f"cuda:{i}" for i in range(args.devices)] if args.device == "cuda" else [args.device]
     config, model = build(args.ckpt, devices, args.pack_experts, getattr(torch, args.dtype))
+    if args.plant_bug:
+        # the check's own control: with one loop layer's MoE message gain zeroed, the run must report differences
+        model.layers[config.loop_start].controllers.mlp.gain_weight.zero_()
+        print("planted: the first loop layer's MoE message gain is zero", flush=True)
     oracle = json.load(open(args.oracle))
     failed, report = 0, []
     for row in oracle["rows"]:
@@ -98,7 +102,7 @@ def stack(args) -> int:
         left = next((i for i, token in enumerate(own) if token != reply[i]), None)
         report.append({
             "prompt_tokens": len(prompt), "reply_tokens": len(reply), "top1_agree": agree,
-            "max_abs_logit_diff_top5": round(worst, 4), "flips": flips, "greedy_leaves_at": left,
+            "max_abs_logit_diff_top5": float(f"{worst:.3e}"), "flips": flips, "greedy_leaves_at": left,
             "prefill_s": round(prefill_s, 2), "decode_s_per_token": round(decode_s, 3),
         })
         print(json.dumps(report[-1]), flush=True)
@@ -157,6 +161,7 @@ def main() -> None:
         run.add_argument("--pack-experts", action="store_true", help="keep NVFP4/MXFP8 experts packed on the device")
         if name == "stack":
             run.add_argument("--oracle", required=True)
+            run.add_argument("--plant-bug", action="store_true", help="break one message gate: differences must show")
         else:
             run.add_argument("--prompt", action="append", required=True)
             run.add_argument("--max-new-tokens", type=int, default=32)
