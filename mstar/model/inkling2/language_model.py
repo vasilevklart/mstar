@@ -283,11 +283,12 @@ class Experts(nn.Module):
     to as it runs them, which is what fits Small on one node: its experts are 587B of its 594B parameters.
     """
 
-    def __init__(self, config: Inkling2Config):
+    def __init__(self, config: Inkling2Config, allocate: bool = True):
         super().__init__()
         experts, hidden, mid = config.n_routed_experts, config.hidden_size, config.intermediate_size
-        self.w13_weight = nn.Parameter(torch.empty(experts, 2 * mid, hidden))
-        self.w2_weight = nn.Parameter(torch.empty(experts, hidden, mid))
+        # unallocated, the two wait empty for the loader, which then never holds a dense copy it is about to pack
+        self.w13_weight = nn.Parameter(torch.empty(experts, 2 * mid, hidden) if allocate else torch.empty(0))
+        self.w2_weight = nn.Parameter(torch.empty(experts, hidden, mid) if allocate else torch.empty(0))
         self.packed: dict[str, str] = {}
 
     def pack(self, name: str, kind: str, weight: torch.Tensor, scale: torch.Tensor, factor: torch.Tensor | None):
@@ -322,10 +323,10 @@ class Experts(nn.Module):
 
 
 class Inkling2MoE(nn.Module):
-    def __init__(self, config: Inkling2Config):
+    def __init__(self, config: Inkling2Config, allocate_experts: bool = True):
         super().__init__()
         self.gate = Router(config)
-        self.experts = Experts(config)
+        self.experts = Experts(config, allocate_experts)
         self.gate_cap, self.up_cap = config.mlp_gate_softcap, config.mlp_up_softcap
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -343,14 +344,14 @@ class Inkling2MoE(nn.Module):
 
 
 class Inkling2Layer(nn.Module):
-    def __init__(self, config: Inkling2Config, layer: int):
+    def __init__(self, config: Inkling2Config, layer: int, allocate_experts: bool = True):
         super().__init__()
         hidden, eps, kernel = config.hidden_size, config.rms_norm_eps, config.sconv_kernel_size
         self.layer = layer
         self.sliding = config.is_sliding[layer]
         self.block_boundary = layer % config.n_layers_per_attn_res_block == 0
         self.attn = Inkling2Attention(config, self.sliding)
-        self.mlp = Inkling2MoE(config)
+        self.mlp = Inkling2MoE(config, allocate_experts)
         if self.sliding:
             self.attn_norm = RMSNorm(hidden, eps)
         else:
@@ -423,13 +424,15 @@ class AttnRes(nn.Module):
 class Inkling2TextModel(nn.Module):
     """The checkpoint's ``model.llm``."""
 
-    def __init__(self, config: Inkling2Config):
+    def __init__(self, config: Inkling2Config, allocate_experts: bool = True):
         super().__init__()
         hidden = config.hidden_size
         self.config = config
         self.embed = nn.Embedding(config.vocab_size, hidden)
         self.embed_norm = RMSNorm(hidden, config.rms_norm_eps)
-        self.layers = nn.ModuleList(Inkling2Layer(config, layer) for layer in range(config.num_hidden_layers))
+        self.layers = nn.ModuleList(
+            Inkling2Layer(config, layer, allocate_experts) for layer in range(config.num_hidden_layers)
+        )
         self.attn_res = AttnRes(config)
         self.norm = RMSNorm(hidden, config.rms_norm_eps)
         self.unembed = Linear(hidden, config.unpadded_vocab_size)
@@ -448,10 +451,15 @@ class Inkling2TextModel(nn.Module):
         return torch.cat([own[:1], kv, own[1:]], dim=0)
 
     def _run(self, layer: int, x, block_states, messages, state: LoopState, loop_pass: int = 0) -> torch.Tensor:
-        attn_query = self.attn_res.attn_queries[layer - 1] if layer else None
+        # a reference run may spread the layers over devices; everything a layer reads follows it to its own
+        device = self.layers[layer].mlp_norm.weight.device
+        if x.device != device:
+            x = x.to(device)
+            block_states[:] = [block.to(device) for block in block_states]
+        attn_query = self.attn_res.attn_queries[layer - 1].to(device) if layer else None
         return self.layers[layer](
-            x, block_states, attn_query, self.attn_res.mlp_queries[layer], messages, state,
-            self.config.visit(layer, loop_pass),
+            x, block_states, attn_query, self.attn_res.mlp_queries[layer].to(device),
+            None if messages is None else messages.to(device), state, self.config.visit(layer, loop_pass),
         )
 
     def forward(self, embeds: torch.Tensor, state: LoopState) -> torch.Tensor:
@@ -469,12 +477,15 @@ class Inkling2TextModel(nn.Module):
             for layer in range(start, end):
                 messages = None
                 if loop_pass:
-                    messages = attention_residual(self._message_query(layer - start), sources, last)
+                    at = last.device
+                    messages = attention_residual(
+                        self._message_query(layer - start).to(at), [source.to(at) for source in sources], last,
+                    )
                 x = self._run(layer, x, block_states, messages, state, loop_pass)
         for layer in range(end, config.num_hidden_layers):
             x = self._run(layer, x, block_states, None, state)
-        out = attention_residual(self.attn_res.output_query.view(1, -1), block_states, x)[:, 0]
-        return self.norm(out).to(embeds.dtype)
+        out = attention_residual(self.attn_res.output_query.view(1, -1).to(x.device), block_states, x)[:, 0]
+        return self.norm(out.to(self.norm.weight.device)).to(embeds.dtype)
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
         return softcap(self.unembed(hidden).float(), self.config.final_logit_softcapping)
