@@ -20,6 +20,12 @@ mstar serve qwen3_8b
 
 [Send the request](#reply).
 
+#### Speculative decoding {#qwen3-8b-dspark}
+
+`configs/qwen3_8b_dspark.yaml` (1 GPU) and `configs/qwen3_8b_dspark_tp2.yaml` (2 GPUs) add DeepSeek's DSpark drafter (`deepseek-ai/dspark_qwen3_8b_block7`) under `model_kwargs.draft`. Each decode step drafts `num_draft_tokens` (`k`) tokens and verifies them in the same step. A sampled reply is distributed as the plain model's; a greedy reply is the plain model's up to near ties. Serve it with `mstar serve qwen3_8b --config configs/qwen3_8b_dspark.yaml --gpus 0`.
+
+The drafter's five layers are layers of the target's KV pool (36 + 5), so `resources.kv_cache.max_num_pages` sizes both, and a cached prompt carries the drafter's context. A request gets `k` fewer tokens of room under the context. While drafting, a `repetition_penalty` other than 1 is a 400, and the node runs no mixed prefill/decode step and drops no request.
+
 ### `qwen3_5_0.8b` {#run-qwen3-5-0-8b}
 
 Text, image, video → text. The default `qwen3_5_0.8b.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3.5-0.8B) use Apache-2.0.
