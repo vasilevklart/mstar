@@ -24,6 +24,7 @@ from test_kv_preemption import (  # noqa: F401
     _admitted,
     _ctx,
     _drop,
+    _hit,
     _offload,
     _pool,
     _preempt,
@@ -994,3 +995,46 @@ def test_requests_short_of_pages_all_finish_and_each_goes_to_the_host_at_most_tw
 
     assert not kv._streams, "a request never finished"
     assert max(moves.values()) <= 2, f"a request went to the host more than twice: {dict(moves)}"
+
+
+def test_requests_that_share_most_of_their_prompt_on_a_pool_with_no_host_all_finish_and_none_runs_short():
+    """The prefix cache on, no host pool, and requests no drop can free, each reading 3 of its 4 prompt pages from
+    the index. When admission allotted only a hit's tail, such requests decoded into the pool together, ran short
+    with nothing to move, and held until they timed out, and startup warned about it. Each now reserves its whole
+    footprint before it runs, so admission bounds how many decode at once, and no step of theirs runs short."""
+    kv = _pool()
+    w = _worker(kv)
+    shared = list(range(3 * PAGE_SIZE))
+    rids = [f"r{i}" for i in range(6)]
+    for arrival, rid in enumerate(rids):
+        own = list(range(1000 * (arrival + 1), 1000 * (arrival + 1) + PAGE_SIZE))
+        _request(kv, rid, 4, arrival, keyed=shared + own, rebuildable=False, decodes=2 * PAGE_SIZE)
+    tokens, refusals = Counter(), []
+    for _ in range(300):
+        ready = [rid for rid in rids if rid in kv._streams and _ready(kv, rid)]
+        if not ready:
+            continue
+        for rid in ready:
+            if not tokens[rid]:
+                _hit(kv, rid, 4)
+        ctx = _ctx(*ready)
+        step = KVStep(tuple(
+            Segment(rid, "main", 1 if tokens[rid] else 4 * PAGE_SIZE - kv._streams[rid]["main"].lease_len)
+            for rid in ready
+        ))
+        outcome = kv.admit(step, ctx)
+        if not outcome.ok:
+            kv.rollback_admit(step, ctx)
+            refusals.append(outcome.reason)
+            batch = ScheduledBatch(node_name=NODE, graph_walk="decode", request_to_worker_graph=dict.fromkeys(ready, 0))
+            w.pipeline._handle_admit_failure(batch, _refused(batch, outcome.reason))
+            continue
+        kv.plan(step, ctx)
+        kv.commit(step, ctx)
+        for rid in ready:
+            tokens[rid] += 1
+            if tokens[rid] == 2 * PAGE_SIZE:
+                _remove(kv, rid)
+
+    assert not kv._streams, "a request never finished"
+    assert not refusals, f"a step of requests that reserved their footprint ran short: {refusals[0]}"

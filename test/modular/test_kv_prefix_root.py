@@ -326,19 +326,15 @@ def test_a_keyed_node_with_host_pages_says_what_opened_and_no_more(caplog):
     assert warnings == [], "a cache with host pages to offload to was warned it had none"
 
 
-def test_a_keyed_node_without_host_pages_is_warned_its_decode_can_hold(caplog):
+def test_a_keyed_node_without_host_pages_says_what_opened_and_no_more(caplog):
+    """With no host pages, a request no drop can free reserves its whole footprint, so a full pool holds no decode
+    (`test_requests_that_share_most_of_their_prompt_on_a_pool_with_no_host_all_finish_and_none_runs_short`)."""
     info, warnings = _said_at_load(caplog, _kv(prefix_cache_salt="deployment"), _Declaring())
 
     assert len(info) == 1 and "main" in info[0] and "LLM" in info[0], (
         "the cache opened without saying which label it keys on which node"
     )
-    assert len(warnings) == 1 and "cpu_offload_pages" in warnings[0], (
-        "a cache with nothing to offload opened without saying a full pool "
-        "holds its decode until the requests time out"
-    )
-    assert "max_concurrent_requests" in warnings[0], (
-        "the warning names one way out of a full pool and not the other"
-    )
+    assert warnings == [], f"a cache with no host pages was warned at load: {warnings}"
 
 
 @pytest.mark.parametrize("overrides, model", [
