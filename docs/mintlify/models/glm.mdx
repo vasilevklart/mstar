@@ -1,6 +1,6 @@
 ---
 title: "GLM-5.2 and GLM-5.3-Flash"
-description: "Size an eight-GPU deployment and choose standard, long-context or greedy speculative decoding."
+description: "Size an eight-GPU deployment and choose standard, long-context or speculative decoding."
 ---
 
 Both GLM checkpoints serve text-only chat on eight GPUs. Pick `glm52` for GLM-5.2 FP8 or `glm5_next` for GLM-5.3-Flash. The latter combines MLA with recurrent Kimi Delta Attention (KDA), so its concurrency depends on both KV pages and KDA slots. The default `glm5_next_tp8.yaml` caps concurrent requests at 64 to fit its recurrent-state pool.
@@ -72,7 +72,7 @@ print(text.decode())
 | File | GPUs | Parallelism | When to use |
 |---|---|---|---|
 | `configs/glm52_tp8.yaml` | 8 | TP8 | The default: contexts up to 2048 tokens, captured decode. |
-| `configs/glm52_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. Greedy only. |
+| `configs/glm52_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. |
 | `configs/glm52_tp8_longctx.yaml` | 8 | TP8 | Eager DSA decode to 8192 tokens, with at most 24 concurrent requests. |
 | `configs/glm5_next_tp8.yaml` | 8 | TP8 | The default: contexts up to 2048 tokens. |
 | `configs/glm5_next_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. Greedy only. |
@@ -98,6 +98,6 @@ Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `
 
 - Contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` above 2048 is a 400, and under MTP so is one past the room the prompt leaves.
 - With `dsa_long_context`, a prompt must still fit in 2048 tokens; decode runs past it. The path is eager, and it cannot be combined with MTP.
-- With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
+- With MTP drafting, a request with a repetition penalty is refused. On `glm5_next` so is a `temperature` above 0; `glm52` verifies its drafts at the request's own sampling settings.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs; a request that sets `return_logprobs` is refused.

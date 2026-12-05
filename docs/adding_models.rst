@@ -877,13 +877,17 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   separate from log positions: a kept step advances it by each row's advance, a fork copies
   it, and a prefix hit advances it over the skipped spans.
 - ``Sampler(name, nodes=, vocab_size=, penalty=, min_p=, eos_ids=, draws=, repetition_window=,
-  top_p_first=)``. ``penalty`` and ``min_p`` declare capabilities, not intentions: each selects
+  top_p_first=, verify=)``. ``penalty`` and ``min_p`` declare capabilities, not intentions: each selects
   which kernel variant is recorded into the captured graph. So do ``repetition_window``, the
   longest window a request's ``repetition_window`` may count, and ``top_p_first``, which lets a
   request set ``top_p_first`` and ``top_p_min_keep``. ``draws`` is how many draws each step that lists the
-  sampler makes, by ``sample`` or ``drew``. Each is a fresh draw that advances each kept row's
-  sampling state. Log-probs and a device loop-back take one token per step, so loading refuses both
-  above one draw.
+  sampler makes, by ``sample``, ``drew`` or ``verify``. Each is a fresh draw that advances each kept
+  row's sampling state. Log-probs and a device loop-back take one token per step, so loading refuses both
+  above one draw. ``verify=k`` lets a verify step check ``k`` drafts a row with ``verify``, at each
+  request's own sampling settings (GLM-5.2's MTP does), and the step settles its arrays with the
+  accepted counts plus one. A verify draw emits several tokens a row, so such a sampler takes no
+  ``penalty``, ``eos_ids`` or ``repetition_window`` and reports no log-probs, and each of its nodes
+  needs an array whose ``verify_span`` is at least ``k + 1``.
 - ``SeqShard(name, nodes=, labels=, walks=, exchange=, independent=)``: the node's steps may split over its
   SP ranks. It extends the state contract of #1232 to sequence parallelism, and the engine
   builds a ``SeqShardSpec`` from it under ``name`` (see **Sequence and context parallelism**
@@ -2629,6 +2633,8 @@ The rest are free functions in ``mstar.engine.state``:
    needed = selects(self.index)               # whether some row reaches more than TopK picks
    settle(self.kv, kept)                      # end a verify step: row r keeps kept[r] adds
    tokens = sample(self.sampler, logits)      # one token per row, each a fresh draw
+   tokens, accepted = verify(self.sampler, logits, drafts)  # [n, k] drafts against [n * (k + 1)] rows of
+                                              # logits: rank 0's tokens [n, k + 1] and accepted counts [n]
    last = at_last_token(self.kv, hidden)      # each row's last token in this step
    ids  = last_sampled(self.sampler)          # each row's last sampled token, for a DeviceLoopback
    x, cos, sin = scatter(self.shard, x, cos, sin)  # this rank's share where the step splits, else as they are
