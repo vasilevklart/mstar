@@ -181,7 +181,7 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 
 | Knob | Default | Effect |
 |---|---|---|
-| `enable_thinking` | `true` | `false` writes an empty, closed `<think>` block, which turns reasoning off. `chat_template_kwargs.enable_thinking` works too. |
+| `enable_thinking` | `true` | `false` writes an empty, closed `<think>` block, which turns reasoning off. On the OpenAI route `chat_template_kwargs.enable_thinking` works too. |
 | `top_k`, `min_p` | the checkpoint's | A `min_p` above 0 is refused unless the checkpoint's `generation_config.json` sets one. |
 | `repetition_penalty`, `penalize_prompt` | the checkpoint's, `true` | With `penalize_prompt: false` the penalty counts generated tokens only. |
 | `max_output_tokens` | 2048 | At most the checkpoint's `max_position_embeddings`. |

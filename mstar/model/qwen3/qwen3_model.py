@@ -60,10 +60,6 @@ class Qwen3Model(DeclaredDecoderModel):
                 ids.update(source if isinstance(source, list) else [source])
         return frozenset(int(i) for i in ids)
 
-    def request_kwargs(self) -> frozenset[str]:
-        # /generate may nest enable_thinking as OpenAI clients send it
-        return super().request_kwargs() | {"chat_template_kwargs"}
-
     def declare_state(self) -> list[Array | Sampler]:
         cfg, nodes = self.config, {LLM_NODE}
         return [
@@ -85,20 +81,15 @@ class Qwen3Model(DeclaredDecoderModel):
     def _prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs,
     ) -> torch.Tensor:
-        """The chat through the checkpoint's template, the assistant turn opened.
-        ``enable_thinking``, flat or in ``chat_template_kwargs``, reaches the template."""
+        """The chat through the checkpoint's template, the assistant turn opened, with ``enable_thinking``
+        (the OpenAI adapters flatten ``chat_template_kwargs`` onto it)."""
         messages = [
             {"role": turn.role, "content": "\n".join(p.text or "" for p in turn.parts if p.modality == TEXT)}
             for turn in chat_turns(parts)
         ]
-        template_kwargs = kwargs.get("chat_template_kwargs")
-        if template_kwargs is not None and not isinstance(template_kwargs, dict):
-            # a ValueError is a 400; anything else reaching the data worker is a 500
-            raise ValueError("chat_template_kwargs must be an object")
         thinking = kwargs.get("enable_thinking")
-        if thinking is None and template_kwargs is not None:
-            thinking = template_kwargs.get("enable_thinking")
         if thinking is not None and not isinstance(thinking, bool):
+            # a ValueError is a 400; anything else reaching the data worker is a 500
             raise ValueError(f"enable_thinking must be a boolean; got {thinking!r}")
         extra = {} if thinking is None else {"enable_thinking": thinking}
         try:
