@@ -773,7 +773,9 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   own layer ids. Layer sets of different arrays may overlap. ``labels`` names the streams a
   request may open, ``{"main"}`` by default.
   ``verify_span``, 1 by default, is the most entries one verify step adds per row (see
-  ``ArrayStep``).
+  ``ArrayStep``). Such an array's label may key its prompt for prefix reuse
+  (``PrefixKeys`` without ``growth``), which a prefill writes and no settle reaches, but not its
+  growth, which verify steps add.
 - ``Entry({field: TensorType(shape, dtype=, shard=)})``: what one entry holds. Shapes are
   global, before sharding. ``dtype=None`` is the engine's compute dtype, and ``shard`` is
   the axis split across TP ranks, ``None`` when every GPU holds all of it.

@@ -204,12 +204,16 @@ def test_a_verify_span_refuses_a_bidirectional_read():
     ], "keeping some of a step's adds changes what a read that saw the step whole saw"
 
 
-def test_a_verify_span_refuses_prefix_keys():
-    labels = {"kv": {"main": KVLabel(keys=PrefixKeys("text_inputs", ("prefill",)))}}
-    assert state_declaration_problems(_StubModel(_array(), kv_labels=labels)) == [
-        "Array 'kv'.verify_span: 4, and kv_labels()['kv']['main'] keys for prefix reuse, which would key the entries "
-        "a settle drops"
+def test_a_verify_span_refuses_prefix_keys_on_its_growth_only():
+    """A verify step adds the label's growth, so keys that run on into it would key entries a settle drops; the prompt
+    alone a prefill writes, and no settle reaches it."""
+    growth = {"kv": {"main": KVLabel(keys=PrefixKeys("text_inputs", ("prefill",), growth=True))}}
+    assert state_declaration_problems(_StubModel(_array(), kv_labels=growth)) == [
+        "Array 'kv'.verify_span: 4, and kv_labels()['kv']['main'] keys its growth for prefix reuse, which would key "
+        "the entries a settle drops"
     ]
+    prompt = {"kv": {"main": KVLabel(keys=PrefixKeys("text_inputs", ("prefill",)))}}
+    assert state_declaration_problems(_StubModel(_array(), kv_labels=prompt)) == []
 
 
 def _host_value(**entry) -> Array:
