@@ -580,7 +580,8 @@ class Correction(Protocol):
     rids: Collection[str]
 
     def delta(self, rid: str) -> int:
-        """The tokens the request's stream moves by, which waits for the step's counts to reach the host."""
+        """The tokens the request's stream moves by, which waits for the step's counts to reach the host. The counts
+        are read once, so a later call answers the same after another step reused their table."""
 
 
 class KVManager(AttentionResource):
@@ -3141,7 +3142,8 @@ class KVManager(AttentionResource):
 
     def defer_correct_len(self, correction: Correction) -> None:
         """Move each of the correction's streams through `correct_len` before anything next reads its length: at the
-        next `admit`, `offload` or `check_drop`. The pool holds the step's one correction under each of its requests."""
+        next `admit`, `offload` or `check_drop`, or, for a stream an offload took first, at the first admit after its
+        reload. The pool holds the step's one correction under each of its requests."""
         with self._lock:
             for rid in correction.rids:
                 assert rid not in self._deferred, (
@@ -3152,14 +3154,23 @@ class KVManager(AttentionResource):
     def _apply_deferred(self, rids: Collection[str] | None = None) -> None:
         """Apply the held corrections of ``rids``, or every one. An admit applies every one, not only its step's
         rows, so a request the next steps leave out can't find its verify step's count table reused. A correction
-        whose count read raises stays held, and the next admit raises again."""
+        whose count read raises stays held, and the next admit raises again.
+
+        The engine commits a step's resources before its handles, and the verify run hands its count over in the
+        second, so an offload can take the stream in between with the whole verify block in its host copy. Its count
+        is read here all the same and stays held until the stream is back on device: applied to the stream the offload
+        emptied, it would be lost, and the reload would restore the rejected entries."""
         with self._lock:
             for rid in list(self._deferred) if rids is None else rids:
                 correction = self._deferred.get(rid)
-                if correction is not None:
-                    delta = correction.delta(rid)
-                    del self._deferred[rid]
-                    self.correct_len(rid, correction.label, delta)
+                if correction is None:
+                    continue
+                delta = correction.delta(rid)
+                stream = self._streams.get(rid, {}).get(correction.label)
+                if stream is not None and stream.offloaded:
+                    continue
+                del self._deferred[rid]
+                self.correct_len(rid, correction.label, delta)
 
     def correct_len(self, rid: str, label: str, delta: int) -> None:
         """Move a stream's stored length by ``delta`` tokens, pages kept: a

@@ -29,8 +29,9 @@ from test_kv_prefix_lease import NODE, PAGE_SIZE
 from test_resident_delta import _admits, _ingest, _pool_rank, _rebuilds_none
 from test_state_declaration_checks import _StubModel
 
-from mstar.engine.resources import Residency, Segment, StepContext
+from mstar.engine.resources import RequestOffloading, Residency, Segment, StepContext
 from mstar.engine.resources.base import EngineResourceInfo
+from mstar.engine.resources.kv import arena as arena_mod
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
@@ -551,6 +552,10 @@ class _StubTransferManager:
 
 @pytest.fixture
 def _kv(monkeypatch):
+    return _new_kv(monkeypatch)
+
+
+def _new_kv(monkeypatch):
     monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransferManager)
     cfg = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=4, max_seq_len=64, max_num_pages=16, page_size=4)
     kv = KVManager(cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None,
@@ -628,6 +633,61 @@ def test_a_victim_s_count_is_applied_before_its_offload_or_drop(_kv):
     assert _stored(_kv, "a") == SPAN, "an offload copies the stream at its settled length"
     _kv.check_drop("b", SPAN + 1)
     assert _stored(_kv, "b") == SPAN + 1, "a drop is checked against the settled length"
+
+
+def test_a_count_handed_over_after_an_offload_took_the_stream_applies_once_it_is_back(_kv):
+    """The engine commits a step's resources and then its handles (`Engine._drive_step`), and the verify run hands
+    its count over in the second. Between the two the stream has no step in flight, so an offload on the scheduler
+    thread, or a TP follower replaying rank 0's, can take it with the whole verify block in its host copy. The admit
+    that finds the count while the stream is on the host reads it, before two later verify steps reuse its table,
+    and the first admit after the reload applies it."""
+    _kv._cpu_pool = host._HostPool(64)
+    stub = _StubKV()
+    h = _handle(kv=stub)
+    _verify(h, [2, 1])
+    count = _Count(_Row(stub.corrections[0], 1), "a")
+    _grow(_kv, SPAN + 2, SPAN + 2)
+    assert _kv.offload("a")
+    _kv.defer_correct_len(count)
+    _grow_b(_kv)
+    for kept in ([1, 1], [1, 1]):
+        _verify(h, kept)
+    assert _kv.reload("a")
+    _grow_b(_kv)
+    assert _stored(_kv) == SPAN, "the stream came back with the entries its verify step rejected"
+
+
+def _grow_b(kv):
+    step = KVStep(segments=(Segment("b", "main", 1),))
+    ctx = StepContext(request_ids=("b",), graph_walk="decode", slot=0, capture=False)
+    assert kv.admit(step, ctx).ok
+    kv.plan(step, ctx)
+    kv.commit(step, ctx)
+
+
+@pytest.mark.parametrize("arena", ["rust", "python"])
+def test_an_offload_never_takes_a_stream_a_step_is_admitted_on(monkeypatch, arena):
+    """So a verify step's commit never meets its stream on the host, where `KVManager.commit` would drop the block
+    and the held count would then take back entries that were never added. A claim refuses a stream with a step
+    admitted on it, and an admit refuses a claimed stream, a row whose pages already cover it included."""
+    if arena == "python":
+        monkeypatch.setattr(arena_mod, "RustPageArena", None)
+    elif arena_mod.RustPageArena is None:
+        pytest.skip("no mstar_rust extension")
+    kv = _new_kv(monkeypatch)
+    kv._cpu_pool = host._HostPool(64)
+    _grow(kv, 2)
+    step = KVStep(segments=(Segment("a", "main", SPAN - 2),))
+    ctx = StepContext(request_ids=("a",), graph_walk="decode", slot=0, capture=False)
+    assert kv.admit(step, ctx).ok
+    assert kv.offload("a") == 0 and not kv.is_offloaded("a"), "the offload took a stream a step is admitted on"
+    kv.rollback_admit(step, ctx)
+    claimed, _ = kv._claim_for_offload("a")
+    assert claimed
+    outcome = kv.admit(step, ctx)
+    assert not outcome.ok and isinstance(outcome.reason, RequestOffloading), (
+        "a row its pages cover was admitted on a stream an offload holds"
+    )
 
 
 def test_a_32_row_correction_is_held_with_no_object_per_row(_kv):

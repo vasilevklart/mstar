@@ -1379,8 +1379,8 @@ class _CountTable:
 
 class _Counts:
     """A verify step's `Correction`: each request of ``rows`` moves back by the entries of its row's verify block it
-    didn't keep. The counts are read from the step's table when the first request is applied. A read that raises
-    keeps nothing, so every later read of the step's rows raises too."""
+    didn't keep. The counts are read from the step's table the first time a resource asks for one. A read that
+    raises keeps nothing, so every later read of the step's rows raises too."""
 
     def __init__(self, table: _CountTable, number: int, label: str, spans: tuple[int, ...], rows: dict[Any, int]):
         self._table, self._number, self._spans, self._done = table, number, spans, table.landed
