@@ -3,12 +3,15 @@
 import fnmatch
 import re
 import runpy
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
+
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SELECTOR = REPO_ROOT / "scripts/ci/select_cpu_tests.py"
@@ -217,6 +220,13 @@ def repo_test_modules():
     )
 
 
+def pytest_command(script):
+    """The words of the one ``python -m pytest`` command in a shell script, its continued lines joined."""
+    commands = [shlex.split(line) for line in script.replace("\\\n", " ").splitlines() if "python -m pytest" in line]
+    assert len(commands) == 1, f"{len(commands)} pytest commands in {script!r}"
+    return commands[0]
+
+
 class CpuSelectionTests(unittest.TestCase):
     def test_no_hand_kept_cpu_test_list(self):
         self.assertFalse(
@@ -341,6 +351,26 @@ class CpuSelectionTests(unittest.TestCase):
         self.assertTrue(IS_COLLECTED(TP_SIM, EXPANDED_PATHS))
         self.assertIn(f"--ignore={TP_SIM}", workflow)
         self.assertIn(f"args: -n 3 {TP_SIM}", workflow)
+
+    def test_every_leg_and_the_local_command_keep_one_per_test_limit(self):
+        # the run step every leg shares: plugin autoload is off there, so it loads pytest-timeout itself, and
+        # faulthandler ends a worker the timeout can't interrupt, past the limit
+        jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+        steps = [step["run"] for job in jobs.values() for step in job["steps"] if step.get("name") == "Run CPU tests"]
+        self.assertEqual(len(steps), 1, "every CPU leg runs one step")
+        run = pytest_command(steps[0])
+        self.assertIn(("-p", "timeout"), list(zip(run, run[1:], strict=False)), "the legs wouldn't load pytest-timeout")
+        limits = [arg.removeprefix("--timeout=") for arg in run if arg.startswith("--timeout=")]
+        self.assertEqual(len(limits), 1, f"the run step sets the per-test limit once: {limits}")
+        options = dict(arg.partition("=")[::2] for flag, arg in zip(run, run[1:], strict=False) if flag == "-o")
+        self.assertEqual(options.get("faulthandler_exit_on_timeout"), "true",
+                         "a test the timeout can't interrupt would hold its shard")
+        self.assertGreater(int(options.get("faulthandler_timeout", 0)), int(limits[0]),
+                           "faulthandler would end a worker before the timeout names its test")
+        testing = (REPO_ROOT / "AGENTS.md").read_text().partition("\n## Testing\n")[2]
+        local = pytest_command(testing.partition("```bash\n")[2].partition("```")[0])
+        self.assertEqual([arg.removeprefix("--timeout=") for arg in local if arg.startswith("--timeout=")], limits,
+                         "AGENTS.md's local command would keep another per-test limit than CI's")
 
     def test_real_manifest_excludes_only_documented_incompatible_modules(self):
         excluded = manifest_lines("test/cpu-mac-exclude.txt")
