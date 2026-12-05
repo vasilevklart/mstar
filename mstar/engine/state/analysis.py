@@ -183,10 +183,11 @@ def _kv_label_problems(kv_labels: Mapping[str, Mapping[str, object]], arrays: Se
             for label in sorted(labels.keys() - by_name[key].labels)
         ]
         if by_name[key].verify_span > 1:
+            # a verify step adds the label's growth, and keys its prompt alone without `growth`, which no settle drops
             problems += [
-                f"Array {key!r}.verify_span: {by_name[key].verify_span}, and kv_labels()[{key!r}][{label!r}] keys for "
-                "prefix reuse, which would key the entries a settle drops"
-                for label, kv_label in sorted(labels.items()) if kv_label.keys is not None
+                f"Array {key!r}.verify_span: {by_name[key].verify_span}, and kv_labels()[{key!r}][{label!r}] keys its "
+                "growth for prefix reuse, which would key the entries a settle drops"
+                for label, kv_label in sorted(labels.items()) if kv_label.keys is not None and kv_label.keys.growth
             ]
     return problems
 
