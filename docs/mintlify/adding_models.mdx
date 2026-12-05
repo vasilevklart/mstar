@@ -292,6 +292,8 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `checkpoint_path() → str | None`. Return the on-disk checkpoint identity or None. Prefix reuse needs a stable identity.
 
+- `extra_checkpoints() → tuple[str, ...]`. Return the directories of other weights the cached pages depend on, such as a drafter whose layers are layers of the target's array. Each is hashed into the prefix root beside the checkpoint. The default, none, keeps the root as it was.
+
 - `preprocess_fingerprint() → str`. Return the preprocessing identity mixed into a cached prefix root. Change it when identical bytes would produce different inputs.
 
 - `kv_labels() → dict[str, dict[str, KVLabel]]`. Return the writable KV labels per paged resource, including each label’s reads and keying policy.
