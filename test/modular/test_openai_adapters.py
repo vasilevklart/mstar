@@ -165,7 +165,10 @@ def test_extra_body_non_standard_knobs_pass_through(tmp_path):
     assert mk["talker_top_k"] == 50 and mk["talker_repetition_penalty"] == 1.05
 
 
-@pytest.mark.parametrize("adapter", [adapters.Qwen3_5Adapter, adapters.Cosmos3EdgeAdapter], ids=lambda a: a.__name__)
+_TEMPLATE_KWARGS_ADAPTERS = [adapters.Qwen3_5Adapter, adapters.Cosmos3EdgeAdapter, adapters.TextChatAdapter]
+
+
+@pytest.mark.parametrize("adapter", _TEMPLATE_KWARGS_ADAPTERS, ids=lambda a: a.__name__)
 @pytest.mark.parametrize(("fields", "want"), [
     ({"chat_template_kwargs": {"enable_thinking": False}}, {"enable_thinking": False}),
     # every key, as Muse Glimmer reads reasoning_strength and current_date; a flat key wins
@@ -177,6 +180,14 @@ def test_a_thinking_chat_reads_the_template_kwargs_flat(adapter, fields, want, t
     req = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], **fields)
     mk = adapter().chat_to_request(req, tmp_path).model_kwargs
     assert mk == want
+
+
+@pytest.mark.parametrize("adapter", _TEMPLATE_KWARGS_ADAPTERS, ids=lambda a: a.__name__)
+@pytest.mark.parametrize("template_kwargs", [["enable_thinking"], "enable_thinking=1", True, 1.5])
+def test_chat_template_kwargs_that_isnt_an_object_is_a_400(adapter, template_kwargs, tmp_path):
+    req = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], chat_template_kwargs=template_kwargs)
+    with pytest.raises(ValueError, match="chat_template_kwargs must be an object"):
+        adapter().chat_to_request(req, tmp_path)
 
 
 def test_text_chat_maps_text_and_sampling(tmp_path):

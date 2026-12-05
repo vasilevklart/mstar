@@ -214,7 +214,9 @@ fn a_qwen3_5_chat_maps_the_standard_fields_and_passes_the_rest_through() {
 
 #[test]
 fn a_thinking_chat_reads_the_template_kwargs_flat() {
-    for (name, adapter) in [("Qwen3_5", &Qwen3_5 as &dyn OpenAIAdapter), ("Cosmos3Edge", &Cosmos3Edge)] {
+    for (name, adapter) in
+        [("Qwen3_5", &Qwen3_5 as &dyn OpenAIAdapter), ("Cosmos3Edge", &Cosmos3Edge), ("TextChat", &TextChat)]
+    {
         let chat = |fields: &str| adapter.chat_to_request(&chat_with(fields), Path::new("/unused"), false);
         let thinking = |fields: &str| chat(fields).unwrap().model_kwargs.get("enable_thinking").cloned();
         for (fields, want) in [

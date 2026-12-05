@@ -641,8 +641,8 @@ Qwen3-8B (``qwen3_8b``)
 -----------------------
 
 Text-only chat on ``Qwen/Qwen3-8B`` (``Qwen3ForCausalLM``) on the shared decoder
-scaffold, its state declared on the state contract, through the checkpoint's chat template (``enable_thinking``, flat or in
-``chat_template_kwargs``, reaches it); other sizes aren't registered. Prefill, the
+scaffold, its state declared on the state contract, through the checkpoint's chat template (``enable_thinking`` reaches it;
+the OpenAI route also reads it from ``chat_template_kwargs``); other sizes aren't registered. Prefill, the
 mixed prefill/decode step and decode are captured. Sampling defaults come from the
 checkpoint's ``generation_config.json``. A request is bounded by the checkpoint's
 context: one that asks no length decodes at most 2048 tokens (the server's default output

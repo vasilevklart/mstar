@@ -1662,7 +1662,8 @@ class HiggsAudioAdapter(OpenAIAdapter):
 
 class TextChatAdapter(OpenAIAdapter):
     """Text-only LLMs: chat messages in, text out. The model's ``process_prompt``
-    applies its own chat template; sampling fields reach it as model_kwargs."""
+    applies its own chat template; sampling fields reach it as model_kwargs, and
+    ``chat_template_kwargs`` keys as flat ones (a flat key wins)."""
 
     supports_chat = True
 
@@ -1682,6 +1683,7 @@ class TextChatAdapter(OpenAIAdapter):
             if value is not None and value < 1:
                 raise ValueError(f"{name} must be at least 1, got {value}")
         _apply_sampling(req, mk)
+        _flatten_template_kwargs(mk)
         # extra_body can override max_tokens with anything; a string reached the
         # conductor's min() and took its whole message batch down
         mk = normalize_generation_kwargs(mk)

@@ -185,20 +185,33 @@ pub(super) fn text_chat(
 /// value refuses the request.
 pub(super) fn template_kwargs_chat(req: &ChatCompletionRequest, upload_dir: &Path, allow_remote: bool) -> Result<SubmitArgs, String> {
     let mut req = req.clone();
-    let template_kwargs = match req.extra.remove("chat_template_kwargs") {
-        Some(Value::Object(m)) => m,
-        Some(v) if truthy(&v) => return Err("chat_template_kwargs must be an object".to_string()),
-        _ => Map::new(),
-    };
+    let template_kwargs = template_kwargs(req.extra.remove("chat_template_kwargs"))?;
     let mut args = text_chat(&req, upload_dir, allow_remote)?;
-    for (key, value) in template_kwargs {
-        set_default(&mut args.model_kwargs, &key, value);
-    }
+    set_flat(&mut args.model_kwargs, template_kwargs);
     Ok(args)
 }
 
+/// `chat_template_kwargs` as `_flatten_template_kwargs` reads it: an object, nothing when absent or off, and
+/// refused otherwise.
+fn template_kwargs(value: Option<Value>) -> Result<Map<String, Value>, String> {
+    match value {
+        Some(Value::Object(m)) => Ok(m),
+        Some(v) if truthy(&v) => Err("chat_template_kwargs must be an object".to_string()),
+        _ => Ok(Map::new()),
+    }
+}
+
+/// Each template key onto a flat one of `mk`, which wins.
+fn set_flat(mk: &mut Map<String, Value>, template_kwargs: Map<String, Value>) {
+    for (key, value) in template_kwargs {
+        set_default(mk, &key, value);
+    }
+}
+
 /// `TextChatAdapter.chat_to_request`: text-only LLMs, which refuse what they
-/// cannot serve rather than dropping it. Remote media is never fetched.
+/// cannot serve rather than dropping it. Remote media is never fetched. The
+/// `chat_template_kwargs` keys are read as flat ones, as `template_kwargs_chat`
+/// reads them.
 pub(super) fn text_only_chat(req: &ChatCompletionRequest, upload_dir: &Path) -> Result<SubmitArgs, String> {
     let (text, file_paths, in_mods, parts) = flatten_messages(&req.messages, upload_dir, false)?;
     let refuse = |message: String| {
@@ -236,6 +249,10 @@ pub(super) fn text_only_chat(req: &ChatCompletionRequest, upload_dir: &Path) -> 
             max_tokens_key: Some("max_output_tokens"),
         },
     );
+    match template_kwargs(mk.remove("chat_template_kwargs")) {
+        Ok(template_kwargs) => set_flat(&mut mk, template_kwargs),
+        Err(message) => return refuse(message),
+    }
     Ok(SubmitArgs {
         tokens: None,
         report_usage: false,

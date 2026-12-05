@@ -448,6 +448,10 @@ TEXT_CHAT_CASES = {
     "best-of": _text(best_of=2),
     "json-format": _text(response_format={"type": "json_object"}),
     "tool-call": _text(tool_choice="required"),
+    # each key read as a flat one, a flat key winning; one named like a refused field, which was dropped as off
+    "template-kwargs": _text(chat_template_kwargs={"enable_thinking": False, "current_date": "2026-11-08",
+                                                   "logprobs": True}, current_date="2026-12-05", logprobs=False),
+    "template-kwargs-not-an-object": _text(chat_template_kwargs=["enable_thinking"]),
 }
 
 
