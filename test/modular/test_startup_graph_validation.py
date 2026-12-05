@@ -966,13 +966,17 @@ SHIPPED_CONFIGS = sorted((ROOT / "configs").glob("*.yaml"))
 
 @pytest.fixture
 def _drop_stubbed_imports():
-    """Modules imported against the flashinfer stub must not outlive it."""
+    """Modules imported against the flashinfer stub must not outlive it, nor the state ops they registered: the next
+    import registers them again, and a name already held is refused."""
     yield
+    ops = sys.modules["mstar.engine.state.state_op"].STATE_OPS
     while _STUBBED_IMPORTS:
         before = _STUBBED_IMPORTS.pop()
-        for mod in set(sys.modules) - before:
-            if mod.startswith("mstar.model.qwen3_omni"):
-                del sys.modules[mod]
+        dropped = {mod for mod in set(sys.modules) - before if mod.startswith("mstar.model.qwen3_omni")}
+        for mod in dropped:
+            del sys.modules[mod]
+        for name in [name for name, op in ops.items() if op.fused.__module__ in dropped]:
+            del ops[name]
 
 
 def test_qwen3_5s_prefix_caches_open_beside_its_sequence_shard(tmp_path, monkeypatch):
