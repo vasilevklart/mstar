@@ -148,32 +148,21 @@ class _Tokenizer:
         return SimpleNamespace(input_ids=[1, 2, 3])
 
 
-def test_enable_thinking_reaches_the_template_flat_or_as_chat_template_kwargs(tmp_path):
+def test_enable_thinking_reaches_the_template(tmp_path):
     model = _model(tmp_path)
     model.tokenizer = tokenizer = _Tokenizer()
-    cases = (
-        ({"enable_thinking": False}, False), ({"chat_template_kwargs": {"enable_thinking": True}}, True), ({}, None),
-    )
-    for kwargs, want in cases:
+    for kwargs, want in (({"enable_thinking": False}, False), ({"enable_thinking": True}, True), ({}, None)):
         model.process_prompt("hi", ["text"], ["text"], **kwargs)
         assert tokenizer.seen[-1][1] is want
 
 
-@pytest.mark.parametrize("kwargs", [{"enable_thinking": "no"}, {"chat_template_kwargs": {"enable_thinking": 0}}])
-def test_an_enable_thinking_that_isnt_a_boolean_is_a_400(tmp_path, kwargs):
-    model = _model(tmp_path)
-    model.tokenizer = _Tokenizer()
-    with pytest.raises(ValueError, match="enable_thinking must be a boolean"):
-        model.process_prompt("hi", ["text"], ["text"], **kwargs)
-
-
-@pytest.mark.parametrize("template_kwargs", ["enable_thinking", ["enable_thinking"], 1])
-def test_chat_template_kwargs_that_isnt_an_object_is_a_400(tmp_path, template_kwargs):
+@pytest.mark.parametrize("thinking", ["no", 0])
+def test_an_enable_thinking_that_isnt_a_boolean_is_a_400(tmp_path, thinking):
     """A ValueError, which the data worker answers with a 400, not an AttributeError (a 500)."""
     model = _model(tmp_path)
     model.tokenizer = _Tokenizer()
-    with pytest.raises(ValueError, match="chat_template_kwargs must be an object"):
-        model.process_prompt("hi", ["text"], ["text"], chat_template_kwargs=template_kwargs)
+    with pytest.raises(ValueError, match="enable_thinking must be a boolean"):
+        model.process_prompt("hi", ["text"], ["text"], enable_thinking=thinking)
 
 
 def test_a_messages_text_parts_are_joined_by_newlines(tmp_path):
