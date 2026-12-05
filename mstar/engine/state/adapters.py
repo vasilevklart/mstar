@@ -890,11 +890,12 @@ class PagedAttend(OpBinding):
                 sliding_window=read.mask.size if windowed else None,
                 layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read))) if windowed else None,
                 sm_scale=read.op.scale,
+                verify_span=array.verify_span,
             ),
         )]
 
     def steps(self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any]) -> None:
-        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position)
+        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position, verify=declared.verify)
 
     def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
         """The decode keys go through the spec's own YAML path and its checks, as they do under `resources:`."""
