@@ -7,7 +7,16 @@ import torch
 
 from mstar.engine.resources.attn import flashinfer_mla as fm
 from mstar.engine.resources.attn.base import AttentionManager
-from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttnBackend
+from mstar.engine.resources.attn.block_causal import BlockCausalAttentionManager
+from mstar.engine.resources.attn.config import (
+    AttentionConfig,
+    AttentionSpec,
+    AttnBackend,
+    BlockCausalAttentionSpec,
+    CrossAttentionConfig,
+    CrossAttentionSpec,
+)
+from mstar.engine.resources.attn.cross import CrossAttentionManager
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig
 from mstar.engine.resources.step import SlotLease
@@ -57,6 +66,45 @@ def test_build_takes_the_mla_backend_on_a_paged_cache():
         config=AttentionConfig(kv_cache="kv", backend=AttnBackend.FLASHINFER_MLA, sm_scale=0.1),
     )
     assert isinstance(AttentionManager.build(spec, info), fm.FlashInferMLAManager)
+
+
+def _pool_info(layout: KVLayout) -> EngineResourceInfo:
+    mla = {"layout": KVLayout.MLA, "kv_lora_rank": 32, "qk_rope_head_dim": 0} if layout is KVLayout.MLA else {}
+    kv = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=32, max_seq_len=64, page_size=16, max_num_pages=8,
+                       num_qo_heads=2, **mla)
+    return EngineResourceInfo(
+        device=torch.device("cpu"), compute_dtype=torch.bfloat16,
+        dependencies={"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=kv)},
+    )
+
+
+@pytest.mark.parametrize("backend", [AttnBackend.AUTO, AttnBackend.FLASHINFER, AttnBackend.DENSE,
+                                     AttnBackend.XPU_PAGED, AttnBackend.AITER], ids=str)
+def test_a_backend_that_reads_k_and_v_refuses_a_latent_cache(backend):
+    """An MLA page holds one latent a token, which a K/V kernel would index as a token's K and V."""
+    spec = AttentionSpec(resource_key="attn", nodes={"LLM"}, config=AttentionConfig(kv_cache="kv", backend=backend))
+    with pytest.raises(TypeError, match=r"reads NHD pages, but KV resource 'kv' holds MLA pages"):
+        AttentionManager.build(spec, _pool_info(KVLayout.MLA))
+
+
+def test_the_mla_backend_refuses_a_k_and_v_cache():
+    spec = AttentionSpec(resource_key="attn", nodes={"LLM"},
+                         config=AttentionConfig(kv_cache="kv", backend=AttnBackend.FLASHINFER_MLA, sm_scale=0.1))
+    with pytest.raises(TypeError, match=r"'flashinfer_mla' reads MLA pages, but KV resource 'kv' holds NHD pages"):
+        AttentionManager.build(spec, _pool_info(KVLayout.NHD))
+
+
+def test_cross_attention_refuses_a_latent_cache():
+    spec = CrossAttentionSpec(resource_key="cross", nodes={"LLM"}, config=CrossAttentionConfig(kv_cache="kv"))
+    with pytest.raises(TypeError, match=r"reads NHD pages, but KV resource 'kv' holds MLA pages"):
+        CrossAttentionManager.build(spec, _pool_info(KVLayout.MLA))
+
+
+def test_block_causal_attention_refuses_a_latent_cache():
+    spec = BlockCausalAttentionSpec(resource_key="attn", nodes={"LLM"}, block_size=8,
+                                    config=AttentionConfig(kv_cache="kv"))
+    with pytest.raises(TypeError, match=r"'flashinfer' reads NHD pages, but KV resource 'kv' holds MLA pages"):
+        BlockCausalAttentionManager.build(spec, _pool_info(KVLayout.MLA))
 
 
 def test_eager_wrappers_are_per_slot():

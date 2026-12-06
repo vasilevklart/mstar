@@ -12,6 +12,7 @@ from mstar.engine.resources.attn.base import (
     captured_page_capacity,
     flashinfer_kwargs,
     refuse_kernel_dtype,
+    refuse_page_layout,
     resolve_attn_backend,
 )
 from mstar.engine.resources.attn.config import (
@@ -78,6 +79,7 @@ class CrossAttentionManager(AttentionResource):
         backend = resolve_attn_backend(
             spec.config.backend, info.device, kv_config.tokens_per_page,
         )
+        refuse_page_layout(backend, kv_config, spec.config.kv_cache)
         kv_config.shard(info.head_shards)
         # planned against the context pages, so their dtype before the nodes'
         dtype = info.resolve_dtype(

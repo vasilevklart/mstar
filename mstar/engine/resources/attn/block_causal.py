@@ -13,7 +13,7 @@ each block's queries, and the pages of its prefix.
 import numpy as np
 import torch
 
-from mstar.engine.resources.attn.base import AttentionManager, refuse_kernel_dtype
+from mstar.engine.resources.attn.base import AttentionManager, refuse_kernel_dtype, refuse_page_layout
 from mstar.engine.resources.attn.config import AttentionStep, AttnBackend
 from mstar.engine.resources.attn.flashinfer import CGSlotKey, EagerSlotKey, FlashInferManager
 from mstar.engine.resources.attn.wrappers import FlashInferPrefillWrapper
@@ -195,6 +195,7 @@ class BlockCausalAttentionManager:
         kv_config = info.dependency(spec.config.kv_cache).config
         if not isinstance(kv_config, PagedKVConfig) or len(kv_config.groups) > 1:
             raise TypeError(f"block-causal attention needs a plain paged KV, not {spec.config.kv_cache!r}'s config")
+        refuse_page_layout(AttnBackend.FLASHINFER, kv_config, spec.config.kv_cache)
         kv_config.shard(info.head_shards)
         dtype = AttentionManager._planned_dtype(spec, info, kv_config)
         refuse_kernel_dtype(dtype, AttnBackend.FLASHINFER, spec.resource_key, info.device)

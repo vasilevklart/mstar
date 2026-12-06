@@ -28,7 +28,7 @@ from mstar.engine.resources.context_parallel import (
     TPContextParallelWrapper,
     TPPlacement,
 )
-from mstar.engine.resources.kv.config import KVConfig, KVGroup, PagedKVConfig, RingKVConfig
+from mstar.engine.resources.kv.config import KVConfig, KVGroup, KVLayout, PagedKVConfig, RingKVConfig
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.plan import HostLens, PagedIndptrs
 from mstar.engine.resources.sequence_shard import (
@@ -61,6 +61,20 @@ _BACKEND_KV_CONFIG: dict[AttnBackend, type[KVConfig]] = {
     AttnBackend.XPU_PAGED: PagedKVConfig,
     AttnBackend.AITER: PagedKVConfig,
 }
+
+
+def refuse_page_layout(backend: AttnBackend, kv_config: KVConfig, kv_cache: str) -> None:
+    """Refuse at load a paged pool whose pages ``backend`` doesn't read: the MLA backend reads one latent a token
+    (``KVLayout.MLA``), and every other backend a token's K and V (``KVLayout.NHD``), as which it would index a
+    latent page."""
+    if not isinstance(kv_config, PagedKVConfig):
+        return
+    reads = KVLayout.MLA if backend is AttnBackend.FLASHINFER_MLA else KVLayout.NHD
+    if kv_config.layout is not reads:
+        raise TypeError(
+            f"attention backend {backend.value!r} reads {reads.value} pages, but KV resource {kv_cache!r} holds "
+            f"{kv_config.layout.value} pages"
+        )
 
 
 def resolve_attn_backend(
@@ -409,6 +423,7 @@ class AttentionManager(AttentionResource):
                 f"{required.__name__}, but KV resource {spec.config.kv_cache!r} "
                 f"holds a {type(kv_config).__name__}. "
             )
+        refuse_page_layout(backend, kv_config, spec.config.kv_cache)
         # `shard` lives on the KVConfig base, so this is unchanged for both.
         kv_config.shard(info.head_shards)
         dtype = cls._planned_dtype(spec, info, kv_config)
