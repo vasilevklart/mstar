@@ -1,6 +1,6 @@
 """Where a retired compile pool can hang the next one (CPython before 3.12.8 and 3.13.1), a
-worker builds Inductor's compile pool without its idle retire, before it touches its model
-(``mstar.platforms.compile.start_compile_pool`` says why).
+worker builds Inductor's compile pool without its idle retire as it starts, before it loads its
+model (``mstar.platforms.compile.start_compile_pool`` says why).
 
 The pool check runs a real sidecar in a process of its own, since torch keeps the first pool a
 process builds. The rest replace the pool or the call."""
@@ -16,7 +16,8 @@ import pytest
 import torch
 
 from mstar.platforms import compile as compile_mod
-from mstar.worker import engine_manager
+from mstar.utils import knobs
+from mstar.worker import worker as worker_mod
 
 
 def _run(code: str, timeout: float = 90) -> None:
@@ -25,9 +26,7 @@ def _run(code: str, timeout: float = 90) -> None:
         env={**os.environ, "TORCHINDUCTOR_COMPILE_THREADS": "4"},
     )
     try:
-        rc = proc.wait(timeout=timeout)
-        assert rc != 3, "a compile job hung"
-        assert rc == 0
+        assert proc.wait(timeout=timeout) == 0
     except subprocess.TimeoutExpired:
         pytest.fail(f"no exit in {timeout} s")
     finally:
@@ -37,14 +36,9 @@ def _run(code: str, timeout: float = 90) -> None:
             pass
 
 
-def test_a_compile_right_after_the_pools_idle_minute_returns():
-    # One worker of the first pool takes 10 s to exit, so a retire would hold the old pool's
-    # shutdown lock that long and the next pool's workers would fork inside that window (idle
-    # workers exit in milliseconds, which makes the race rare but not absent). Then the idle
-    # timer's moment and a job that runs a GC. On a Python that hangs, a pool that retires and
-    # rebuilds hangs here; on any Python, one that would retire fails the timer check.
+def test_the_pool_it_builds_never_retires_and_leaves_the_cache_key_alone():
     _run("""
-import functools, gc, os, time
+import os
 import torch._inductor.config as config
 from torch._inductor.async_compile import AsyncCompile
 from mstar.platforms import compile as compile_mod
@@ -53,43 +47,49 @@ compile_mod.RETIRED_POOL_CAN_HANG = True
 key = config.save_config_portable()
 compile_mod.start_compile_pool()
 assert config.save_config_portable() == key, "a graph's cache key moved"
-pool = AsyncCompile.process_pool()
-slow_exit = "import multiprocessing.util, time; multiprocessing.util.Finalize(None, time.sleep, (10,), exitpriority=1)"
-pool.submit(functools.partial(exec, slow_exit)).result(timeout=30)
-retires = pool.timer is not None
-if retires:
-    pool.timer.call()
-time.sleep(0.5)
-try:
-    pool.submit(gc.collect).result(timeout=20)
-except TimeoutError:
-    os._exit(3)
-assert not retires, "the pool retires after a minute without a compile"
+assert AsyncCompile.process_pool().timer is None, "the pool retires after a minute without a compile"
 os._exit(0)  # skips the exit-time pool shutdown, which waits for every worker
 """)
 
 
-class _ModelTouchedError(Exception):
+@pytest.mark.parametrize("compile_pool", [True, False])
+def test_the_fixes_keep_split_scans_everywhere_and_start_the_pool_where_asked(monkeypatch, compile_pool):
+    calls = []
+    monkeypatch.setattr(compile_mod, "keep_split_scans_in_their_workspace", lambda: calls.append("split scans"))
+    monkeypatch.setattr(compile_mod, "start_compile_pool", lambda: calls.append("pool"))
+    compile_mod.install_inductor_fixes(compile_pool)
+    assert calls == ["split scans"] + ["pool"] * compile_pool
+
+
+class _StoppedError(Exception):
     pass
 
 
-class _Model:
-    def __getattr__(self, name):
-        raise _ModelTouchedError
-
-
 @pytest.mark.parametrize("available", [True, False])
-def test_a_worker_starts_the_compile_pool_before_it_touches_the_model(monkeypatch, available):
-    # a model can compile at load (klein warms its VAE decode), and the first compile builds the pool
-    started = []
-    monkeypatch.setattr(engine_manager, "start_compile_pool", lambda: started.append(True))
-    with pytest.raises(_ModelTouchedError):
-        engine_manager.EngineManager.build(
-            node_names={"node"}, device=torch.device("cpu"), model_config={}, parallel_groups=None,
-            transfer_engine_info=None, model=_Model(), graph_runtime=None,
-            device_capability=SimpleNamespace(is_available=available), conductor_digests={},
+def test_a_worker_installs_the_fixes_before_it_loads_its_model(monkeypatch, available):
+    # a submodule can compile at load (klein warms its VAE decode), and the first compile builds the pool.
+    # The worker stops at its step-CPU plan, which comes before the dist init and the build that loads the model.
+    installed = []
+
+    def install(*, compile_pool):
+        installed.append(compile_pool)
+
+    monkeypatch.setattr(worker_mod, "install_inductor_fixes", install)
+    monkeypatch.setattr(
+        worker_mod.Worker, "device_capability", SimpleNamespace(is_accelerator=False, is_available=available),
+    )
+
+    def cpu_plan(*args):
+        assert installed == [available]
+        raise _StoppedError
+
+    monkeypatch.setattr(worker_mod.Worker, "_plan_step_cpus", cpu_plan)
+    monkeypatch.setattr(knobs, "_CONFIGURED", {})
+    with pytest.raises(_StoppedError):
+        worker_mod.Worker(
+            "w0", ["w0"], None, [], {}, {}, {}, {}, sharding_config=None, parallel_groups=None,
+            device=torch.device("cpu"),
         )
-    assert started == [True] * available
 
 
 def _fake_pool(monkeypatch, timer):

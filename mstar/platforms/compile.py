@@ -46,6 +46,16 @@ def with_inductor_overrides(
     return forward
 
 
+def install_inductor_fixes(compile_pool: bool) -> None:
+    """Both process-wide Inductor fixes, before the process's first compile: split scans kept in
+    their workspace, and with ``compile_pool`` the compile pool built without its idle retire
+    (`start_compile_pool`). A worker calls it once as it starts, before it loads its model, since
+    a submodule can compile at load (klein warms its VAE decode); the test suite, once a session."""
+    keep_split_scans_in_their_workspace()
+    if compile_pool:
+        start_compile_pool()
+
+
 # CPython before 3.12.8 (Ubuntu 24.04's 3.12.3 too) and 3.13.0 hang: a pool's weakref callback takes a lock (gh-125451).
 # Torch can end it on every Python by joining the retired pool before it forks the next (pytorch/pytorch#201530, open);
 # once a release has that, this gate also wants a torch-version condition.
@@ -124,7 +134,7 @@ def _raise_split_scan_blocks(tuner: Any) -> None:
 @functools.cache
 def keep_split_scans_in_their_workspace() -> None:
     """Never launch a split scan with a block size below the one its workspace is sized for.
-    Process-wide; the engine installs it before anything compiles.
+    Process-wide; `install_inductor_fixes` installs it before anything compiles.
 
     A split scan (a long 1-D ``cumsum``) sizes its look-back workspace for blocks of at
     least ``config.triton.min_split_scan_rblock``. Coordinate descent's only lower bound is
