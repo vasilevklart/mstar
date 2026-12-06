@@ -637,3 +637,39 @@ def test_stream_check_batches_at_most_the_codecs_rows(monkeypatch, tmp_path):
     args = SimpleNamespace(device="cpu", captured=False, wavs="in", out=str(tmp_path), compare=None)
     assert check.stream(args)["files"] == 33
     assert max(rows) == max(check.CAPTURE_BATCH_SIZES) and 1 in rows
+
+
+def test_the_checks_captures_are_called_as_the_engine_takes_them(monkeypatch):
+    """``--captured`` builds its runners with ``captured_runners``, whose construction and capture
+    call are checked against the engine runner's own signatures (PR 661's call without the plan
+    raised a TypeError there): no plan, so every bucket. A runner that dropped a shape is refused,
+    since the shape would run eagerly and be timed as captured. Capturing needs CUDA, so the runner
+    is a stand-in."""
+    import inspect
+
+    check = pytest.importorskip("benchmark.audio_watermark_check")
+    runner_module = pytest.importorskip("mstar.engine.accelerator_graph_runner")
+    backend_module = pytest.importorskip("mstar.engine.accelerator_graph_backend")
+    engine_runner = runner_module.PiecewiseAcceleratorGraphRunner
+    build, capture = inspect.signature(engine_runner.__init__), inspect.signature(engine_runner.warmup_and_capture)
+    plans, drop = [], set()
+
+    class _Runner:
+        def __init__(self, *args, **kwargs):
+            self.label, self.dropped_shapes = build.bind(self, *args, **kwargs).arguments["label"], []
+
+        def warmup_and_capture(self, *args, **kwargs):
+            plans.append(capture.bind(self, *args, **kwargs).arguments["planned"])
+            if self.label in drop:
+                self.dropped_shapes.append((8, 200))
+
+    monkeypatch.setattr(runner_module, "PiecewiseAcceleratorGraphRunner", _Runner)
+    monkeypatch.setattr(backend_module, "get_accelerator_graph_backend",
+                        lambda device: SimpleNamespace(graph_pool_handle=lambda: None))
+    wmk = SimpleNamespace(device="cpu", piecewise_configs=lambda lengths, sizes: {
+        f"watermark_{n}": None for n in sorted(lengths)})
+    runners = check.captured_runners(wmk)
+    assert len(runners) > 1 and plans == [None] * len(runners)
+    drop.add(sorted(runners)[-1])
+    with pytest.raises(RuntimeError, match=f"{sorted(runners)[-1]}: capture dropped shapes"):
+        check.captured_runners(wmk)
