@@ -47,7 +47,9 @@ from mstar.model.qwen3_5.config import (
 class RopeCache:
     """This step's cos/sin, shared by every full-attention layer.
 
-    Set once per step, so cos/sin need not be threaded through ``DecoderLayer.forward``.
+    Set once per step, so cos/sin need not be threaded through ``DecoderLayer.forward``,
+    and cleared after it: held into the next step, they were freed inside it, which took
+    them off that step's measured peak (``MSTAR_CHECK_CAPTURE_SIZING``).
     """
 
     def __init__(self):
@@ -251,7 +253,10 @@ class Qwen3_5LanguageModel(nn.Module):
         cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         self.rope_cache.set(*(cos_sin or (None, None)))
-        return run_layers(self.layers, query_sequence, self.norm, no_cursor, self.comm_group)
+        try:
+            return run_layers(self.layers, query_sequence, self.norm, no_cursor, self.comm_group)
+        finally:
+            self.rope_cache.set(None, None)
 
 
 class Qwen3_5ForCausalLM(nn.Module):

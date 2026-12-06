@@ -30,6 +30,35 @@ def test_text_tables_are_the_three_axis_tables_bit_for_bit(dtype, rotary_dim, th
     assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
 
 
+@pytest.mark.parametrize("fails", [False, True], ids=["returns", "raises"])
+def test_the_rope_cache_holds_no_step_past_its_forward(monkeypatch, fails):
+    """Held into the next step, a step's cos and sin were freed inside it, which
+    took them off that step's measured peak: Qwen3.5-9B's decode buckets failed
+    ``MSTAR_CHECK_CAPTURE_SIZING`` by up to 11.25 KiB on H200."""
+    from mstar.model.qwen3_5.components import language_model
+
+    cos, sin = torch.ones(2, 4), torch.zeros(2, 4)
+    model = language_model.Qwen3_5LanguageModel.__new__(language_model.Qwen3_5LanguageModel)
+    torch.nn.Module.__init__(model)
+    model.rope_cache, model.layers, model.norm, model.comm_group = language_model.RopeCache(), [], None, None
+
+    def run_layers(*_):
+        assert model.rope_cache.cos is cos and model.rope_cache.sin is sin, "the layers read this step's cos and sin"
+        if fails:
+            raise RuntimeError("a layer failed")
+        return torch.zeros(2, 8)
+
+    monkeypatch.setattr(language_model, "run_layers", run_layers)
+
+    if fails:
+        with pytest.raises(RuntimeError, match="a layer failed"):
+            model(torch.zeros(2, 8), cos_sin=(cos, sin))
+    else:
+        model(torch.zeros(2, 8), cos_sin=(cos, sin))
+
+    assert model.rope_cache.cos is None and model.rope_cache.sin is None
+
+
 def _cuda_reason() -> str | None:
     if not torch.cuda.is_available():
         return "needs CUDA"

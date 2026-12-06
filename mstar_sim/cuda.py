@@ -202,7 +202,10 @@ def memory_limit(index: int) -> int:
 
 
 def memory_stats(device=None) -> dict:
-    """The figures the emulator keeps; every other stat torch's allocator reports reads 0."""
+    """The figures the emulator keeps; every other stat torch's allocator reports reads 0.
+    It keeps no requested bytes: its counts of equal forwards differ by 512 bytes to 4 KiB
+    (Qwen3-8B), where an H200's requested bytes do not, so MSTAR_CHECK_CAPTURE_SIZING,
+    which compares them with no slack, refuses to run here rather than fail a sound boot."""
     return collections.defaultdict(int, {"allocated_bytes.all.current": memory_allocated(device),
                                          "allocated_bytes.all.peak": max_memory_allocated(device),
                                          "reserved_bytes.all.current": memory_reserved(device),
@@ -659,6 +662,7 @@ def install() -> None:
         "memory_reserved": memory_reserved,
         "max_memory_reserved": max_memory_reserved,
         "reset_peak_memory_stats": reset_peak_memory_stats,
+        "memory_stats": memory_stats,
         "empty_cache": empty_cache,
         "get_memory_info": mem_get_info,
     }.items():
