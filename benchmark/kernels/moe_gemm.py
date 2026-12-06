@@ -153,8 +153,9 @@ class MoeGemmSweep:
         amd = current_platform.is_rocm()
         # GEMM -> BLOCK_SIZE_M -> the fastest tiles, best first (several on AMD, for the option sweep)
         ranked: dict[str, dict[int, list[tuple[float, dict]]]] = {"up": {}, "down": {}}
-        # On AMD the plain tiles only seed the option sweep and never become a row: both GEMMs then
-        # carry HIP options that were timed for them (a row's "down" inherits the gate/up's keys).
+        # On AMD the plain tiles only seed the option sweep and are never the best candidate: both
+        # its GEMMs carry HIP options that were timed for them (a row's "down" inherits the gate/up's
+        # keys). What runs now, plain or not, keeps its bucket unless the best beats it (pick_row).
         seeds = {"up": {}, "down": {}} if amd else ranked
         tried = rejected = 0
 

@@ -305,12 +305,13 @@ def test_the_moe_gemm_sweep_searches_amd_tiles_at_two_stages_and_their_hip_optio
         assert all(v["matrix_instr_nonkdim"] <= min(cfg["BLOCK_SIZE_M"], cfg["BLOCK_SIZE_N"]) for v in variants)
 
 
-def test_on_amd_a_moe_gemm_row_takes_hip_options_timed_for_each_gemm(monkeypatch):
-    """On AMD GPUs the plain tiles only seed the HIP-option sweep: a row's gate/up and its down
-    each carry options that were timed for that GEMM, even when a plain tile is the fastest
-    down. Otherwise the down would inherit the gate/up's options, which nobody timed for it.
-    The GPU work is faked on CPU: a plain tile times fastest, then the variant with each GEMM's
-    own waves_per_eu (2 for gate/up, 0 for down)."""
+def test_on_amd_the_best_moe_gemm_candidate_takes_hip_options_timed_for_each_gemm(monkeypatch):
+    """On AMD GPUs the plain tiles only seed the HIP-option sweep: the best candidate's gate/up
+    and its down each carry options that were timed for that GEMM, even when a plain tile is the
+    fastest down. Otherwise the down would inherit the gate/up's options, which nobody timed for
+    it. Whether the best replaces what runs now is pick_row's call. The GPU work is faked on CPU:
+    a plain tile times fastest, then the variant with each GEMM's own waves_per_eu (2 for
+    gate/up, 0 for down)."""
     pytest.importorskip("triton")
     from benchmark.kernels import moe_gemm
     from mstar import platforms
