@@ -1057,3 +1057,44 @@ def test_an_eager_prefill_of_more_rows_than_the_state_has_keeps_off_aiters_hip_s
     state = torch.zeros(8, 1)  # only its row count matters here
     kernel.run(plan, q, q, q, gate, gate, state, torch.zeros(1), torch.zeros(1))
     assert calls[0]["use_chunk_hip"] is hip
+
+
+@pytest.mark.parametrize("flydsl", [False, True], ids=["without", "with"])
+def test_a_refused_bucket_warms_up_on_the_eager_prefill_without_flydsl(
+    on_platform, aiter_installed, monkeypatch, flydsl,
+):
+    """With ``max_captured_prefill_tokens: 0`` every prefill bucket is refused and warms up on the eager kernel.
+    AITER 0.1.25 imports flydsl to check whether FlyDSL's prepare serves, so without flydsl the eager kernel must
+    not ask for it, or startup stops there; with flydsl it asks. The stand-in for AITER's entry point imports what
+    AITER's does when asked."""
+    import importlib
+
+    on_platform(_Mi300x())
+    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: flydsl or name != "flydsl")
+    manager = build(device=torch.device("cuda"), max_captured_prefill_tokens=0)
+    spec = packed(2, 64)
+    manager.build_accelerator_graph_buffers([spec], max_bs=2, max_seq_len=64)
+    assert spec.bucket in manager._eager_buckets
+    kernel = manager._get_wrapper("main", False, lease=SlotLease(0, spec.bucket))._kernel
+    assert type(kernel) is AiterChunkedPrefill
+
+    asked = []
+
+    def chunk_gated_delta_rule_opt_vk(*, v, use_prepare_flydsl, **kwargs):
+        asked.append(use_prepare_flydsl)
+        if use_prepare_flydsl and not flydsl:
+            # chunk.py imports aiter.ops.flydsl.linear_attention_prefill_kernels, which imports this first
+            importlib.import_module("flydsl.runtime.device")
+        return torch.zeros_like(v), None
+
+    aiter_gdn = ModuleType("aiter.ops.triton.gated_delta_net")
+    aiter_gdn.build_gated_delta_rule_prefill_metadata = lambda *args, **kwargs: None
+    aiter_gdn.chunk_gated_delta_rule_opt_vk = chunk_gated_delta_rule_opt_vk
+    monkeypatch.setitem(sys.modules, aiter_gdn.__name__, aiter_gdn)
+
+    plan = _prefill_plan((40, 24), [1, 2], [False, False])
+    kernel.plan(plan)
+    q = torch.zeros(64, 1, 128, dtype=torch.bfloat16)
+    gate = torch.zeros(64, 1, dtype=torch.bfloat16)
+    kernel.run(plan, q, q, q, gate, gate, torch.zeros(8, 1), torch.zeros(1), torch.zeros(1))
+    assert asked == [flydsl]

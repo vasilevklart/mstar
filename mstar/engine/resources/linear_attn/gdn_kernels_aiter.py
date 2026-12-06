@@ -183,6 +183,7 @@ class AiterGDNKernels(GDNKernels):
         flydsl_decode: bool,
         chunked_capture: bool = False,
         pool_rows: int | None = None,
+        flydsl_prepare: bool = False,
     ):
         self.geometry = geometry
         self.state_dtype = state_dtype
@@ -200,6 +201,9 @@ class AiterGDNKernels(GDNKernels):
         # `captured_prefill`)
         self.chunked_capture = chunked_capture
         self.pool_rows = pool_rows
+        # whether the eager prefill asks AITER for FlyDSL's prepare: AITER
+        # imports flydsl to check whether it serves, so not without flydsl
+        self.flydsl_prepare = flydsl_prepare
         # dt_bias in the activations' dtype, which FlyDSL's decode takes; see
         # `dt_bias_as`
         self._dt_bias: dict[int, tuple[torch.Tensor, int, torch.Tensor]] = {}
@@ -263,6 +267,7 @@ class AiterGDNKernels(GDNKernels):
             flydsl_decode=reason is None,
             chunked_capture=chunked is None,
             pool_rows=pool_rows,
+            flydsl_prepare=_installed("flydsl"),
         )
 
     @staticmethod
@@ -496,8 +501,9 @@ class AiterChunkedPrefill(GDNPrefillKernel):
                 and geometry.head_k_dim == 128 and geometry.head_v_dim == 128
                 and plan.num_rows <= state.shape[0]
             ),
-            # AITER falls back to Triton where FlyDSL's prepare cannot serve
-            use_prepare_flydsl=True,
+            # AITER falls back to Triton where FlyDSL's prepare cannot serve,
+            # but (0.1.25) imports flydsl to find out
+            use_prepare_flydsl=self._kernels.flydsl_prepare,
             prefill_metadata=self._schedule,
             initial_state_indices=plan.slots,
             inplace_final_state=True,
