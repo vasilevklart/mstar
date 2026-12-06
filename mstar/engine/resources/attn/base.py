@@ -507,10 +507,11 @@ class AttentionManager(AttentionResource):
             )
 
         if backend == AttnBackend.AITER:
-            if not current_platform.is_rocm():
+            platform = platform_of(info.device)
+            if not platform.is_rocm():
                 raise RuntimeError(
-                    "attention backend 'aiter' runs on AMD GPUs (ROCm); this "
-                    f"process runs on {current_platform.name}"
+                    "attention backend 'aiter' runs on AMD GPUs (ROCm); device "
+                    f"{info.device} is on {platform.name}"
                 )
             from mstar.engine.resources.attn.aiter import AiterPagedAttentionManager
 
