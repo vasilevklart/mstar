@@ -32,12 +32,14 @@ from mstar.engine.accelerator_graph_config import (
     geometric_batch_sizes,
 )
 from mstar.engine.accelerator_graph_runner import (
+    LEFT_OUT_OF_PLAN,
     AcceleratorGraphRunner,
     CaptureCost,
     PiecewiseAcceleratorGraphRunner,
     PiecewiseGraphData,
     capture_into_graph,
     fail_if_graphs_required,
+    fail_if_required_regions_dropped,
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, SlotLease
 
@@ -458,6 +460,55 @@ def test_required_graphs_turn_a_dropped_bucket_into_a_startup_failure(monkeypatc
     fail_if_graphs_required([])
     with pytest.raises(RuntimeError, match="node decode"):
         fail_if_graphs_required(["node decode[bs=1]"])
+
+
+def test_required_graphs_say_which_buckets_failed_and_why_the_others_were_skipped(monkeypatch):
+    """A bucket a resource refuses, or the capture plan leaves out, is no
+    capture failure: the error counts both kinds, names the failures first,
+    then the skipped buckets by reason, and shortens a long group."""
+    monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
+    refused = "resource linear_attn can't run its step in a graph"
+    skipped = {f"LLM prefill[bs=1,tokens={256 * i}]": refused for i in range(1, 11)} | {
+        "LLM decode[bs=64,tokens=64]": LEFT_OUT_OF_PLAN,
+    }
+    with pytest.raises(RuntimeError) as raised:
+        fail_if_graphs_required(["LLM decode[bs=8,tokens=8]"], skipped)
+    message = str(raised.value)
+    assert message.startswith(
+        "Accelerator graphs are required (MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1), but 12 buckets would run "
+        "eagerly: 1 failed to capture, 11 skipped. Failed to capture: LLM decode[bs=8,tokens=8]. "
+        f"Skipped ({refused}): LLM prefill[bs=1,tokens=256], "
+    )
+    assert "LLM prefill[bs=1,tokens=2048] and 2 more (listed above)." in message
+    assert "tokens=2304" not in message
+    assert f"Skipped ({LEFT_OUT_OF_PLAN}): LLM decode[bs=64,tokens=64]." in message
+    assert message.endswith("Unset MSTAR_REQUIRE_ACCELERATOR_GRAPHS to serve them eagerly.")
+
+    with pytest.raises(RuntimeError) as raised:
+        fail_if_graphs_required([], {"LLM decode[bs=64,tokens=64]": LEFT_OUT_OF_PLAN})
+    message = str(raised.value)
+    assert "1 bucket would run eagerly: 0 failed to capture, 1 skipped" in message
+    assert "Failed to capture" not in message
+
+    monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "0")
+    fail_if_graphs_required(["LLM decode[bs=8,tokens=8]"], skipped)
+
+
+def test_a_required_region_skipped_by_a_resource_gets_no_memory_advice():
+    """Memory advice fits a region shape that failed or that the plan left
+    out, not one a resource can't run in a graph."""
+    left_out = {"flow est bs=1 total_tokens=128": LEFT_OUT_OF_PLAN}
+    with pytest.raises(RuntimeError) as raised:
+        fail_if_required_regions_dropped(["flow est bs=1 total_tokens=64"], left_out)
+    assert "Failed to capture: flow est bs=1 total_tokens=64." in str(raised.value)
+    assert str(raised.value).endswith("Free GPU memory, or capture fewer of their shapes.")
+
+    refused = "resource attention can't run its step in a graph"
+    with pytest.raises(RuntimeError) as raised:
+        fail_if_required_regions_dropped([], {"flow est bs=1 total_tokens=128": refused})
+    assert f"Skipped ({refused}): flow est bs=1 total_tokens=128." in str(raised.value)
+    assert "Free GPU memory" not in str(raised.value)
+    fail_if_required_regions_dropped([], {})
 
 
 def test_accelerator_graph_requirement_can_be_disabled_explicitly(monkeypatch):

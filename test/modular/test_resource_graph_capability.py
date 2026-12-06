@@ -10,6 +10,7 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseBatchedConfig,
 )
 from mstar.engine.accelerator_graph_runner import (
+    LEFT_OUT_OF_PLAN,
     AcceleratorGraphRunner,
     PiecewiseAcceleratorGraphRunner,
     blocked_capture_resources,
@@ -89,9 +90,68 @@ def test_resource_capability_filters_recipes_and_preserves_strict_mode(
         assert "resources cannot capture: ['attention']" in caplog.text
         missing = runner.dropped_shapes if piecewise else runner.dropped_buckets
         assert len(missing) == 2
+        # dropped by design, and said why: nothing failed to capture
+        refused = runner.refused_shapes if piecewise else runner.refused_buckets
+        assert set(refused) == set(missing)
+        assert set(refused.values()) == {"resource attention can't run its step in a graph"}
         monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
-        with pytest.raises(RuntimeError, match="accelerator graphs are required"):
-            fail_if_graphs_required([str(bucket) for bucket in missing])
+        with pytest.raises(RuntimeError, match="Accelerator graphs are required") as raised:
+            fail_if_graphs_required([], {str(bucket): reason for bucket, reason in refused.items()})
+        message = str(raised.value)
+        assert "0 failed to capture, 2 skipped" in message
+        assert "Skipped (resource attention can't run its step in a graph)" in message
+
+
+def test_the_engine_tells_skipped_buckets_from_failed_captures(monkeypatch):
+    """With graphs required, the engine's startup error gives each bucket a
+    resource refused, or the capture plan left out, with its reason, and
+    only the others as failed captures."""
+    from mstar.engine import engine as engine_mod
+    from mstar.testing_utils.engine import make_engine, make_mgmt
+
+    attn = "resource attention can't run its step in a graph"
+
+    class _Runner:
+        any_graphs = True
+        recompile_limit = None
+        dropped_buckets = ["decode[bs=1,tokens=1]", "prefill[bs=1,tokens=2048]", "decode[bs=64,tokens=64]"]
+        refused_buckets = {"prefill[bs=1,tokens=2048]": attn}
+        unplanned_buckets = {"decode[bs=64,tokens=64]"}
+
+        def __init__(self, **kwargs):
+            pass
+
+        def prepare_for_capture(self):
+            pass
+
+        def warmup_and_capture(self, planned):
+            pass
+
+    class _Region(_Runner):
+        eager_fallback = False
+        required = False
+        dropped_shapes = [(4, 512), (4, 1024)]
+        refused_shapes = {(4, 1024): attn}
+        unplanned_shapes = set()
+
+    mgmt = make_mgmt(SimpleNamespace(warmup_compiles=lambda: None, resident_walks=frozenset))
+    mgmt._slots.num_slots = 2
+    engine = make_engine(_resources={}, _submodules={"LLM": mgmt})
+    monkeypatch.setattr(engine_mod, "AcceleratorGraphRunner", _Runner)
+    for name, value in {
+        "_compile_regions": lambda: None, "_plan_captures": lambda *args: None,
+        "_compile_submodules": lambda limits: None,
+        "_build_piecewise_runners": lambda *args: {"attn": _Region()},
+    }.items():
+        monkeypatch.setattr(engine, name, value, raising=False)
+    monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
+    with pytest.raises(RuntimeError) as raised:
+        engine.warmup()
+    message = str(raised.value)
+    assert "5 buckets would run eagerly: 2 failed to capture, 3 skipped" in message
+    assert "Failed to capture: LLM decode[bs=1,tokens=1], LLM attn bs=4 total_tokens=512." in message
+    assert f"Skipped ({attn}): LLM prefill[bs=1,tokens=2048], LLM attn bs=4 total_tokens=1024." in message
+    assert f"Skipped ({LEFT_OUT_OF_PLAN}): LLM decode[bs=64,tokens=64]." in message
 
 
 def test_a_config_a_resource_blocks_neither_replays_its_walk_nor_caps_its_batch():

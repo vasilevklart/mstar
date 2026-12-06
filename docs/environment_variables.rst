@@ -38,9 +38,12 @@ Communication
    * - ``MSTAR_REQUIRE_ACCELERATOR_GRAPHS``
      - ``0``
      - ``1`` makes a worker fail at startup when any accelerator graph bucket
-       could not be captured, instead of serving that bucket eagerly at
-       10-20x the latency. Off by default: a failed capture is logged at
-       ERROR with a per-runner summary and the rest keeps running.
+       would run eagerly, instead of serving it at 10-20x the latency: its
+       capture failed, or it was skipped because a resource can't run it in a
+       graph or the capture plan left it out to fit GPU memory. The error
+       lists the failures first, then the skipped buckets by reason (read by
+       ``fail_if_graphs_required``). Off by default: a dropped bucket is
+       logged with a per-runner summary and the rest keeps running.
    * - ``MSTAR_DEPLOYMENT_TOKEN``
      - random per launch
      - Mixed into the namespace of the SHM tensor files and arena segments,

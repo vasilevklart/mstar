@@ -262,16 +262,50 @@ def capture_with_static_outputs(
     return graph, static_outputs
 
 
-def fail_if_graphs_required(missing: list[str]) -> None:
+def _cannot_capture(resources: list[str]) -> str:
+    """Why a bucket whose step drives ``resources`` (`blocked_capture_resources`) runs eagerly."""
+    return f"resource{'s' * (len(resources) > 1)} {', '.join(resources)} can't run its step in a graph"
+
+
+# why a bucket the capture plan left out runs eagerly (`plan_captures`)
+LEFT_OUT_OF_PLAN = "left out by the capture plan to fit GPU memory"
+
+
+def skip_reason(refused: Mapping, unplanned: Collection, key) -> str | None:
+    """Why a runner's dropped bucket or shape ``key`` was never attempted, from its
+    ``refused_*`` and ``unplanned_*``; None if its capture failed."""
+    return refused.get(key) or (LEFT_OUT_OF_PLAN if key in unplanned else None)
+
+
+def _eager_groups(failed: list[str], skipped: Mapping[str, str], shown: int = 8) -> str:
+    """The failed captures, then the buckets never attempted, by why; at most
+    ``shown`` names a group, as the runners' own errors list them all."""
+    groups: dict[str, list[str]] = {"Failed to capture": failed} if failed else {}
+    for name, reason in skipped.items():
+        groups.setdefault(f"Skipped ({reason})", []).append(name)
+    return " ".join(
+        f"{label}: {', '.join(names[:shown])}"
+        + (f" and {len(names) - shown} more (listed above)" if len(names) > shown else "") + "."
+        for label, names in groups.items()
+    )
+
+
+def fail_if_graphs_required(failed: list[str], skipped: Mapping[str, str] | None = None) -> None:
     """MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1 turns a dropped bucket into a startup
     failure, for deployments that would rather not come up than serve the
-    eager path at 10-20x the latency."""
+    eager path at 10-20x the latency. ``failed`` names the buckets whose
+    capture failed; ``skipped`` maps the ones never attempted to why: a
+    resource can't run them in a graph, or the capture plan left them out."""
+    skipped = skipped or {}
     required = os.environ.get("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "0")
-    if not missing or required != "1":
+    if not (failed or skipped) or required != "1":
         return
+    total = len(failed) + len(skipped)
     raise RuntimeError(
-        "accelerator graph capture failed for " + ", ".join(missing)
-        + " and accelerator graphs are required"
+        f"Accelerator graphs are required (MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1), but {total} "
+        f"bucket{'s' * (total != 1)} would run eagerly: {len(failed)} failed to capture, "
+        f"{len(skipped)} skipped. {_eager_groups(failed, skipped)} "
+        "Unset MSTAR_REQUIRE_ACCELERATOR_GRAPHS to serve them eagerly."
     )
 
 
@@ -290,13 +324,18 @@ def _beside_plain(buckets: Collection) -> set:
     return {key for key in buckets if (plain := _plain_twin(key)) is None or plain in buckets}
 
 
-def fail_if_required_regions_dropped(missing: list[str]) -> None:
+def fail_if_required_regions_dropped(failed: list[str], skipped: Mapping[str, str] | None = None) -> None:
     """A ``required`` region's shapes left out of capture, which no environment
-    allows: such a region has no eager path to serve them."""
-    if missing:
+    allows: such a region has no eager path to serve them. ``failed`` and
+    ``skipped`` as in `fail_if_graphs_required`; freeing memory or capturing
+    fewer shapes helps all but a shape a resource can't run in a graph."""
+    skipped = skipped or {}
+    if failed or skipped:
+        refused = any(reason != LEFT_OUT_OF_PLAN for reason in skipped.values())
         raise RuntimeError(
-            "accelerator graph capture left out " + ", ".join(missing) + ", which their regions "
-            "require (no eager path serves them): free GPU memory, or capture fewer of their shapes"
+            "Accelerator graph capture left out shapes their regions require (no eager path serves them). "
+            + _eager_groups(failed, skipped)
+            + ("" if refused else " Free GPU memory, or capture fewer of their shapes.")
         )
 
 
@@ -792,9 +831,14 @@ class AcceleratorGraphRunner:
         self._twins: dict[BucketKey, dict[frozenset[str], BucketKey]] = {}
 
         self._memory_pool: AcceleratorGraphPool | None = None
-        # buckets that failed to capture (here or on a peer rank) and run eagerly
+        # buckets that run eagerly: refused by a resource, left out by the capture plan, or failed to
+        # capture (here or on a peer rank)
         self.dropped_buckets: list[BucketKey] = []
         self._blocked_buckets: list[BucketKey] = []
+        # the dropped buckets a resource refused by design, each with why
+        self.refused_buckets: dict[BucketKey, str] = {}
+        # the dropped buckets the capture plan left out (`LEFT_OUT_OF_PLAN`); one it couldn't size failed
+        self.unplanned_buckets: set[BucketKey] = set()
         # the configs a resource blocked, which capture nothing, so they neither replay a walk nor cap its batch
         self._blocked_configs: frozenset[int] = frozenset()
         # set by prepare_for_capture; capture reuses it rather than re-deriving
@@ -935,7 +979,8 @@ class AcceleratorGraphRunner:
             # every plain bucket before any lean twin, each by batch size, then total
             # tokens (largest first), so sizing and capture place the plain ones first
             slot_specs.sort(key=lambda s: (not s.bucket.lean, s.bs, s.num_tokens), reverse=True)
-            blocked_configs = set()
+            # config -> why its resources refuse it
+            blocked_configs: dict[int, str] = {}
             checked_configs = set()
             # config -> the lean resources its step drives: a twin leaving lean one it
             # doesn't would record the plain bucket's kernels again
@@ -964,7 +1009,7 @@ class AcceleratorGraphRunner:
                         "resources cannot capture: %s",
                         spec.config_idx, self._submodule_name, blocked,
                     )
-                    blocked_configs.add(spec.config_idx)
+                    blocked_configs[spec.config_idx] = _cannot_capture(blocked)
                 # the config's widest capture, as the specs run widest first; one row never pads
                 elif spec.bs > 1 and (pools := placed_combined_pools(step, self._resources)):
                     raise ValueError(
@@ -977,6 +1022,10 @@ class AcceleratorGraphRunner:
                 spec.bucket for spec in slot_specs if spec.config_idx in blocked_configs and not spec.bucket.lean
             ))
             self.dropped_buckets = list(self._blocked_buckets)
+            self.refused_buckets = {
+                spec.bucket: blocked_configs[spec.config_idx]
+                for spec in slot_specs if spec.config_idx in blocked_configs and not spec.bucket.lean
+            }
             self._blocked_configs = frozenset(blocked_configs)
             slot_specs = [
                 spec for spec in slot_specs
@@ -1098,6 +1147,12 @@ class AcceleratorGraphRunner:
             bucket: range(self._num_slots)
             for bucket in (planned if sized else {spec.bucket for spec in slot_specs})
         }))
+        # left out for memory, here or on a peer; one whose sizing capture failed here failed
+        self.unplanned_buckets = {
+            spec.bucket for spec in slot_specs
+            if not spec.bucket.lean and spec.bucket not in planned
+            and (cost := self._capture_costs.get(spec.bucket)) is not None and cost.graph is not None
+        }
         # costliest first, so the graphs after it fit in what it leaves free; by
         # the most each costs on any rank, so every rank warms up in one order
         buckets = list(dict.fromkeys(spec.bucket for spec in slot_specs))
@@ -2013,8 +2068,13 @@ class PiecewiseAcceleratorGraphRunner:
 
         self._graphs: dict[PiecewiseGraphKey, PiecewiseGraphData] = {}
         self._memory_pool = memory_pool
-        # (bs, total_tokens) shapes that failed to capture and run eagerly
+        # (bs, total_tokens) shapes that run eagerly: refused by a resource, left out by the capture
+        # plan, or failed to capture
         self.dropped_shapes: list[tuple[int, int]] = []
+        # the dropped shapes a resource refused by design, each with why
+        self.refused_shapes: dict[tuple[int, int], str] = {}
+        # the dropped shapes the capture plan left out (`LEFT_OUT_OF_PLAN`); one it couldn't size failed
+        self.unplanned_shapes: set[tuple[int, int]] = set()
         # bucket -> what it costs, from size_captures
         self._capture_costs: dict[BucketKey, CaptureCost] = {}
         # the buckets of them sized by a lender's capture, not their own
@@ -2103,6 +2163,7 @@ class PiecewiseAcceleratorGraphRunner:
                         "resources cannot capture: %s", self._label, blocked,
                     )
                     self.dropped_shapes = [(s.bs, s.total_tokens) for s in shapes]
+                    self.refused_shapes = dict.fromkeys(self.dropped_shapes, _cannot_capture(blocked))
                     shapes = []
             if shapes:
                 self._size_slots()
@@ -2233,6 +2294,10 @@ class PiecewiseAcceleratorGraphRunner:
             [not sized or self._bucket(shape) in planned for shape in ordered],
             ReduceOp.MIN,
         )
+        self.unplanned_shapes = {
+            (shape.bs, shape.total_tokens) for shape, ok in zip(ordered, planned_everywhere, strict=True)
+            if not ok and (cost := self._capture_costs.get(self._bucket(shape))) is not None and cost.graph is not None
+        }
         costs = self._comm_group.agree([
             self._capture_costs[self._bucket(shape)].graph if sized and ok else 0
             for shape, ok in zip(ordered, planned_everywhere, strict=True)

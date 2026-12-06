@@ -30,6 +30,7 @@ from mstar.engine.accelerator_graph_runner import (
     fail_if_graphs_required,
     fail_if_required_regions_dropped,
     plan_captures,
+    skip_reason,
 )
 from mstar.engine.chunking import DEFAULT_MIN_CHUNK_TOKENS, ChunkingManagement, ChunkRange
 from mstar.engine.fp32_precision import Fp32Precision, cudnn_benchmark, fp32_precision_scope, node_fp32_precision
@@ -1233,22 +1234,30 @@ class Engine:
                 self._device, free / 2**20, plan.floor / 2**20,
             )
 
-        fail_if_required_regions_dropped([
-            f"{node_name} {label} bs={bs} total_tokens={tokens}"
-            for node_name, runners in piecewise.items()
-            for label, runner in runners.items() if runner.required
-            for bs, tokens in runner.dropped_shapes
-        ])
-        fail_if_graphs_required([
-            f"{node_name} {key}"
-            for node_name, runner in ag_runners.items()
-            for key in runner.dropped_buckets
-        ] + [
-            f"{node_name} {label} bs={bs} total_tokens={tokens}"
+        # region shape -> (whether its region requires it, why it was never attempted or None for a failed capture)
+        shapes = {
+            f"{node_name} {label} bs={bs} total_tokens={tokens}": (
+                runner.required, skip_reason(runner.refused_shapes, runner.unplanned_shapes, (bs, tokens)),
+            )
             for node_name, runners in piecewise.items()
             for label, runner in runners.items()
             for bs, tokens in runner.dropped_shapes
-        ])
+        }
+        required = {name: reason for name, (needed, reason) in shapes.items() if needed}
+        fail_if_required_regions_dropped(
+            [name for name, reason in required.items() if reason is None],
+            {name: reason for name, reason in required.items() if reason is not None},
+        )
+        # every dropped bucket and shape -> the same
+        dropped = {
+            f"{node_name} {key}": skip_reason(runner.refused_buckets, runner.unplanned_buckets, key)
+            for node_name, runner in ag_runners.items()
+            for key in runner.dropped_buckets
+        } | {name: reason for name, (_, reason) in shapes.items()}
+        fail_if_graphs_required(
+            [name for name, reason in dropped.items() if reason is None],
+            {name: reason for name, reason in dropped.items() if reason is not None},
+        )
 
         # torch.compile applied after CUDA graph capture because the cuda
         # graph runner compiles internally

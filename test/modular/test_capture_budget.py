@@ -27,12 +27,14 @@ from mstar.distributed.communication import CommGroup, JointGroups
 from mstar.engine import accelerator_graph_runner
 from mstar.engine.accelerator_graph_backend import AcceleratorGraphPool
 from mstar.engine.accelerator_graph_runner import (
+    LEFT_OUT_OF_PLAN,
     AcceleratorGraphRunner,
     CaptureCost,
     ExecutableMemory,
     GraphMemory,
     WarmedSpec,
     plan_captures,
+    skip_reason,
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, SubmoduleStep
 from mstar.testing_utils.engine import make_engine, make_mgmt
@@ -833,6 +835,23 @@ def test_a_tp_runner_captures_only_what_every_rank_planned():
     runner.warmup_and_capture({_DECODE, _PREFILL})
 
     assert runner.tried == [_DECODE], "a bucket the peer did not plan must not be captured here"
+
+
+def test_a_bucket_the_plan_left_out_is_skipped_not_failed():
+    """MSTAR_REQUIRE_ACCELERATOR_GRAPHS's error gives a bucket the plan left out,
+    here or on a peer, as skipped for memory, not as a failed capture. One this
+    rank couldn't size to plan did fail."""
+    for planned, peer in [({_DECODE}, [True, True]), ({_DECODE, _PREFILL}, [True, False])]:
+        runner = _StubPlannedRunner([_DECODE, _PREFILL], peer=peer)
+        runner.warmup_and_capture(planned)
+        assert runner.dropped_buckets == [_PREFILL]
+        assert skip_reason({}, runner.unplanned_buckets, _PREFILL) == LEFT_OUT_OF_PLAN
+
+    runner = _StubPlannedRunner([_DECODE, _PREFILL], peer=[True, True])
+    runner._capture_costs[_PREFILL] = runner._capture_costs[_PREFILL]._replace(graph=None)
+    runner.warmup_and_capture({_DECODE})
+    assert runner.dropped_buckets == [_PREFILL]
+    assert skip_reason({}, runner.unplanned_buckets, _PREFILL) is None
 
 
 def test_a_runner_captures_its_costliest_bucket_first():
