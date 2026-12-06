@@ -47,6 +47,8 @@ Keep these directories on writable persistent storage. The conductor logs the re
 | Triton kernels | `<Inductor cache>/triton` | `TRITON_CACHE_DIR` |
 | FlashInfer JIT builds | `~/.cache/flashinfer` | `FLASHINFER_WORKSPACE_BASE` (default: home) |
 | Weights | `$XDG_CACHE_HOME/huggingface` | `HF_HOME` |
+| MIOpen convolution database and kernels (ROCm) | `~/.config/miopen` and `~/.cache/miopen` | `MIOPEN_USER_DB_PATH` and `MIOPEN_CUSTOM_CACHE_DIR` |
+| AITER and FlyDSL modules (ROCm) | AITER's package directory and `~/.aiter` | `AITER_JIT_DIR` and `FLYDSL_RUNTIME_CACHE_DIR` ([AITER's builds](/installation#aiter-cache)) |
 
 `XDG_CACHE_HOME` defaults to `~/.cache`. In a container with a persistent `/cache` mount, set the paths before starting the server:
 
@@ -58,6 +60,41 @@ mstar serve qwen3_5_0.8b
 ```
 
 Use a separate compile cache for each GPU model and software stack. After a driver or `ptxas` change, choose a fresh cache or change `TORCH_COMPILE_CACHE_KEY_TAG`. On a shared filesystem, copy a matching warm cache to node-local storage at job start. Changing `HF_HOME` alone moves the weights, not the compiled kernels.
+
+On ROCm, MIOpen searches for the fastest kernel the first time it sees each convolution shape, and records the result in its database. Models with convolutions, such as vocoders and VAEs, spend much of a first start in that search. A start from a saved MIOpen database skips the search for the shapes it holds, so keep one copy per GPU model and per PyTorch and ROCm version, as for the Inductor cache. Setting `MIOPEN_FIND_MODE=FAST` instead skips the search for shapes the database doesn't hold by taking MIOpen's [immediate-mode fallback](https://rocm.docs.amd.com/projects/MIOpen/en/latest/how-to/find-and-immediate.html), whose kernels can be slower.
+
+On a cluster, give each job its own node-local copy of the saved caches. Let one job, such as a warmup job, save them, and let every other job only read them. A save replaces the saved copy rather than merging into it, so of two jobs that save, the last one wins.
+
+At job start, before M\* starts:
+
+```bash
+# one saved copy per GPU model and PyTorch, ROCm and Triton version
+SAVED=/shared/compile-cache/mi300x-torch2.12.1-rocm7.2-triton3.7.1
+# a new directory for this job, named for it when Slurm runs it
+L=$(mktemp -d "/tmp/compile-cache-${SLURM_JOB_ID:-$USER}.XXXXXX") || exit 1
+export TORCHINDUCTOR_CACHE_DIR="$L/inductor" MIOPEN_USER_DB_PATH="$L/miopen" MIOPEN_CUSTOM_CACHE_DIR="$L/miopen"
+for d in inductor miopen; do
+  mkdir -p "$L/$d" || { rm -rf "$L"; exit 1; }
+  if [ -f "$SAVED/$d.tar" ] && ! tar -xf "$SAVED/$d.tar" -C "$L/$d"; then rm -rf "$L"; exit 1; fi
+done
+```
+
+At job end, after M\* exits:
+
+```bash
+# only the job that saves sets SAVE_CACHES=1
+if [ "${SAVE_CACHES:-0}" = 1 ]; then
+  mkdir -p "$SAVED" || { echo "can't make $SAVED; keeping $L" >&2; exit 1; }
+  for d in inductor miopen; do
+    tmp=$(mktemp "$SAVED/$d.tar.XXXXXX") &&
+      tar -cf "$tmp" --exclude=./triton -C "$L/$d" . && chmod a+r "$tmp" && mv "$tmp" "$SAVED/$d.tar" ||
+      { rm -f "$tmp"; echo "saving $d failed; keeping $L" >&2; exit 1; }
+  done
+fi
+rm -rf "$L"
+```
+
+The start block ends the job script if it can't make or fill the job's directory, rather than start M\* without the caches. The save writes a new file and renames it over the old one, so a job never unpacks a half-written copy. If a save fails, the end block keeps the job's directory, names it and ends the script with an error, so the failure shows and the caches stay on the node. Each job gets a new directory, so jobs on one node never share one or delete each other's files. A job that ends before its end block runs saves nothing and leaves its directory in `/tmp` until the node clears it: one cancelled or stopped at its time limit, or, in a script run with `set -e`, one whose M\* command exits with an error. Triton's cache records each kernel's absolute path, so Triton would ignore its files under another job's directory, and the save leaves `triton` out. Inductor keeps its own copy of the Triton kernels it generates with each compiled graph and writes them back under the new directory. Triton kernels that run outside Inductor's graphs, such as many of M\*'s and AITER's, build again in each job. AMD FlashInfer builds into `~/.cache/flashinfer`, and AITER into the directories in [AITER's builds](/installation#aiter-cache).
 
 ## Diagnose a failed start {#startup-errors}
 
