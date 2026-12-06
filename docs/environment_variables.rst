@@ -37,10 +37,14 @@ Communication
        = base, ``conductor`` = base+1, ``worker_<rank>`` = base+100+rank).
    * - ``MSTAR_REQUIRE_ACCELERATOR_GRAPHS``
      - ``0``
-     - ``1`` makes a worker fail at startup when any accelerator graph bucket
-       could not be captured, instead of serving that bucket eagerly at
-       10-20x the latency. Off by default: a failed capture is logged at
-       ERROR with a per-runner summary and the rest keeps running.
+     - ``1`` makes a worker fail at startup when a requested accelerator
+       graph bucket has no graph on it (a resource refused it, the capture
+       plan left it out, its capture failed on this rank or a peer, or the
+       device has no graph backend), instead of serving its steps eagerly at
+       10-20x the latency or from a larger bucket's graph. Off by default: the
+       worker logs it and keeps running, except for a shape of a model's
+       required region, which fails startup either way unless the device has
+       no graph backend at all.
    * - ``MSTAR_DEPLOYMENT_TOKEN``
      - random per launch
      - Mixed into the namespace of the SHM tensor files and arena segments,

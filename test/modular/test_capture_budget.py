@@ -995,6 +995,6 @@ def test_a_twin_left_out_is_not_a_dropped_bucket(caplog, monkeypatch, fewer):
     assert [(r.levelname, r.getMessage()) for r in caplog.records if "lean twin" in r.getMessage()] == [
         ("INFO", f"AcceleratorGraphRunner[Thinker]: {line}"),
     ]
-    assert "these run eagerly" not in caplog.text
+    assert "have no graph" not in caplog.text
     assert both not in runner._buckets and _DECODE in runner._buckets
     assert runner._twins == ({_DECODE: {sampler.lean: sampler}} if fewer else {})

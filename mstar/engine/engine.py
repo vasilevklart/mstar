@@ -27,6 +27,7 @@ from mstar.engine.accelerator_graph_runner import (
     CapturePlan,
     PiecewiseAcceleratorGraphRunner,
     autocast_scope,
+    buckets_without_graphs,
     fail_if_graphs_required,
     fail_if_required_regions_dropped,
     plan_captures,
@@ -1239,16 +1240,7 @@ class Engine:
             for label, runner in runners.items() if runner.required
             for bs, tokens in runner.dropped_shapes
         ])
-        fail_if_graphs_required([
-            f"{node_name} {key}"
-            for node_name, runner in ag_runners.items()
-            for key in runner.dropped_buckets
-        ] + [
-            f"{node_name} {label} bs={bs} total_tokens={tokens}"
-            for node_name, runners in piecewise.items()
-            for label, runner in runners.items()
-            for bs, tokens in runner.dropped_shapes
-        ])
+        fail_if_graphs_required(buckets_without_graphs(ag_runners, piecewise))
 
         # torch.compile applied after CUDA graph capture because the cuda
         # graph runner compiles internally

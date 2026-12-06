@@ -460,6 +460,77 @@ def test_required_graphs_turn_a_dropped_bucket_into_a_startup_failure(monkeypatc
         fail_if_graphs_required(["node decode[bs=1]"])
 
 
+def test_required_graphs_dont_call_every_dropped_bucket_a_failed_capture(monkeypatch):
+    """A bucket without a graph may be one a resource refused here, one the
+    capture plan left out or that failed to capture here or on a peer rank,
+    or one asked of a device with no graph backend, so the error counts the
+    buckets this worker asked for and names every way. It says neither that
+    they run eagerly (a step may replay a larger bucket's graph) nor that this
+    worker's log holds the reason (a peer's may), and it names the capture
+    plan's INFO lines, as the plan logs only how many buckets it leaves out,
+    at INFO (unless it leaves out every one)."""
+    monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
+    with pytest.raises(RuntimeError) as raised:
+        fail_if_graphs_required(["LLM decode[bs=8]", "LLM attn bs=4 total_tokens=512"])
+    assert str(raised.value) == (
+        "accelerator graphs are required (MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1), but 2 requested buckets have no "
+        "graph on this worker (refused by a resource, left out of the capture plan, failed to capture here or "
+        "on a peer rank, or no graph backend on the device; each worker logs why, its capture plan at INFO and "
+        "the rest at WARNING or above): LLM decode[bs=8], LLM attn bs=4 total_tokens=512"
+    )
+    with pytest.raises(RuntimeError, match=r"but 1 requested bucket has no graph on this worker \("):
+        fail_if_graphs_required(["LLM decode[bs=8]"])
+
+
+@pytest.mark.parametrize("required", ["0", "1"])
+def test_the_engine_warmup_hands_every_bucket_without_a_graph_to_the_strict_check(monkeypatch, required):
+    """``Engine.warmup`` names each runner's dropped buckets and each region's
+    dropped shapes and shapes with no graph backend; strict mode fails on
+    them, and off it the worker comes up, a required region with no graph
+    backend included (its node serves it eagerly, as CosyVoice3's HiFT)."""
+    from mstar.engine import engine as engine_mod
+    from mstar.testing_utils.engine import make_engine, make_mgmt
+
+    class _Runner:
+        any_graphs = False
+        dropped_buckets = ("decode[bs=2]",)
+        recompile_limit = None
+
+        def __init__(self, **kwargs):
+            pass
+
+        def prepare_for_capture(self):
+            pass
+
+        def warmup_and_capture(self, planned):
+            pass
+
+    def region(required, dropped, unbacked):
+        return SimpleNamespace(
+            any_graphs=False, eager_fallback=False, required=required, dropped_shapes=dropped,
+            unbacked_shapes=unbacked, prepare_for_capture=lambda: None, warmup_and_capture=lambda planned: None,
+        )
+
+    regions = {"blocks": region(False, [(4, 16)], [(1, 4)]), "hift": region(True, [], [(2, 8)])}
+    engine = make_engine(_submodules={"vocoder": make_mgmt(
+        SimpleNamespace(warmup_compiles=lambda: None, resident_walks=frozenset),
+    )})
+    monkeypatch.setattr(engine_mod, "AcceleratorGraphRunner", _Runner)
+    monkeypatch.setattr(engine, "_compile_regions", lambda: None, raising=False)
+    monkeypatch.setattr(engine, "_build_piecewise_runners", lambda *args: regions, raising=False)
+    monkeypatch.setattr(engine, "_plan_captures", lambda *args: None, raising=False)
+    monkeypatch.setattr(engine, "_compile_submodules", lambda limits: None, raising=False)
+    monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", required)
+    if required == "0":
+        engine.warmup()
+        return
+    with pytest.raises(RuntimeError, match=(
+        r"but 4 requested buckets have no graph on this worker \(.*\): vocoder decode\[bs=2\], "
+        r"vocoder blocks bs=4 total_tokens=16, vocoder blocks bs=1 total_tokens=4, vocoder hift bs=2 total_tokens=8$"
+    )):
+        engine.warmup()
+
+
 def test_accelerator_graph_requirement_can_be_disabled_explicitly(monkeypatch):
     monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "0")
     fail_if_graphs_required(["node decode[bs=1]"])
