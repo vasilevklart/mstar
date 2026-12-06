@@ -740,23 +740,28 @@ MIXED_REPLAYS = [
 ]
 
 
-def test_a_captured_mixed_bucket_replays_decode_runs_it_never_saw():
+MIXED_SLOTS, MIXED_ROWS, MIXED_TOKENS = 129, 128, 2048
+
+
+def capture_mixed_bucket():
     """Qwen3.5's mixed bucket as the runner captures it on the chunked kernel:
     128 rows and 2048 tokens on 129 slots, captured on `decode_rows_then_prompt`
-    (127 one-token rows and a 1921-token prompt). A step holds at most 4 prompt
-    rows (``max_rows_in_combined``), so the chunked half plans 5 rows on one
-    bucket schedule: the decode run as one sequence on the sink, then the
-    prompts. The bucket captures only because a mixed step fills it
-    (`note_capture_buckets`); past 512 tokens it would run eagerly otherwise.
-    Decode runs of 0 to 127 rows beside up to four prompts, one step at the
-    most chunks the bucket holds, replay with an eager prefill between them;
-    each row matches the reference, no other slot moves and the tail stays
-    zero."""
+    (127 one-token rows and a 1921-token prompt), its inputs column views of one
+    fused projection as the model's are. A step holds at most 4 prompt rows
+    (``max_rows_in_combined``), so the chunked half plans 5 rows on one bucket
+    schedule: the decode run as one sequence on the sink, then the prompts. The
+    bucket captures only because a mixed step fills it (`note_capture_buckets`);
+    past 512 tokens it would run eagerly otherwise. Returns the pool, the
+    manager, the weights, ``plan(rows)``, which plans ``rows`` on the bucket
+    (padded with its dummy rows, each row the pool holds keeping its slot), and
+    ``replay(x)``, which replays it on ``x`` and returns the output."""
     if (why := chunked_unsupported(QWEN35)) is not None:
         pytest.skip(f"production captures the sequential kernel here: {why}")
-    max_slots, bs, tokens = 129, 128, 2048
+    bs, tokens = MIXED_ROWS, MIXED_TOKENS
     split = CombinedSplit("mixed", prefill_walks=("prefill_text",))
-    pool, manager = build(QWEN35, max_slots=max_slots, splits=(split,), max_rows_in_combined={"prefill_text": 4})
+    pool, manager = build(
+        QWEN35, max_slots=MIXED_SLOTS, splits=(split,), max_rows_in_combined={"prefill_text": 4},
+    )
     bucket = BucketKey("mixed", bs=bs, num_tokens=tokens)
     config = PackedAcceleratorGraphConfig(
         capture_graph_walk="mixed", capture_token_lengths=[tokens], make_node_input=None,
@@ -769,7 +774,7 @@ def test_a_captured_mixed_bucket_replays_decode_runs_it_never_saw():
 
     w = weights(QWEN35)
     lease = SlotLease(slot=0, bucket=bucket)
-    static = inputs(tokens, QWEN35, seed=99)
+    static = fused_views(inputs(tokens, QWEN35, seed=99))
     dummies = [f"__cg_{i}" for i in range(bs)]
     for rid in dummies:
         pool.ingest_request(rid)
@@ -781,6 +786,24 @@ def test_a_captured_mixed_bucket_replays_decode_runs_it_never_saw():
     graph, out = capture(lambda: run(manager, pool, static, w))
     torch.cuda.synchronize()
 
+    def plan(rows):
+        return plan_step(pool, manager, rows, walk="mixed", lease=lease, padding=dummies[len(rows):], resume=True)
+
+    def replay(x):
+        for name, t in static.items():
+            t.copy_(x[name])
+        graph.replay()
+        return out
+
+    return pool, manager, w, plan, replay
+
+
+def test_a_captured_mixed_bucket_replays_decode_runs_it_never_saw():
+    """Qwen3.5's mixed bucket (`capture_mixed_bucket`): decode runs of 0 to
+    127 rows beside up to four prompts, one step at the most chunks the bucket
+    holds, replay with an eager prefill between them; each row matches the
+    reference, no other slot moves and the tail stays zero."""
+    pool, manager, w, plan, replay = capture_mixed_bucket()
     state = pool.block("state", 0)
     for step, rows in enumerate(MIXED_REPLAYS):
         # an eager prefill leaves each decode row a state to carry
@@ -789,24 +812,58 @@ def test_a_captured_mixed_bucket_replays_decode_runs_it_never_saw():
             rstep, ctx = plan_step(pool, manager, prompts, walk="prefill_text")
             run(manager, pool, inputs(sum(s for _, s in prompts), QWEN35, seed=100 + step), w)
             pool.commit(rstep, ctx)
-        rstep, ctx = plan_step(
-            pool, manager, rows, walk="mixed", lease=lease, padding=dummies[len(rows):], resume=True,
-        )
+        rstep, ctx = plan(rows)
         carried = [r.startswith("d") for r, _ in rows]
         # the decode rows carry their states, so they are the run the decode half takes
         assert int(manager.current_plan()._idx["dec_mask"].sum()) == sum(carried)
-        x = inputs(tokens, QWEN35, seed=step)
-        for name, t in static.items():
-            t.copy_(x[name])
+        x = inputs(MIXED_TOKENS, QWEN35, seed=step)
         before = state.clone()
-        graph.replay()
+        out = replay(x)
         torch.cuda.synchronize()
         real = sum(s for _, s in rows)
         live = slots_of(pool, [r for r, _ in rows])
         check_rows(out, state, before, rows, live, carried, x, w, torch.float32, 128 ** -0.5)
         assert torch.equal(out[real:], torch.zeros_like(out[real:])), "tail must be zero"
-        others = [s for s in range(max_slots) if s not in live and s != SINK_SLOT]
+        others = [s for s in range(MIXED_SLOTS) if s not in live and s != SINK_SLOT]
         assert torch.equal(state[others], before[others])
         pool.commit(rstep, ctx)
         for rid, _ in rows:
             pool.remove_request(rid)
+
+
+# A prompt prefilled over five steps, as chunked prefill splits a long one: on its own walk's eager kernel and on
+# the captured mixed bucket's chunked half, beside decode rows and a fresh prompt
+CARRIED_STEPS = [
+    ("prefill_text", [("c", 300), ("d0", 3), ("d1", 4), ("d2", 2)]),
+    ("mixed", [*decode_run(3), ("c", 700), ("p0", 40)]),
+    ("prefill_text", [("c", 129)]),
+    ("mixed", [*decode_run(3), ("c", 1500), ("p1", 9)]),
+    ("prefill_text", [("c", 64)]),
+]
+
+
+def test_a_prompt_carries_its_state_through_eager_steps_and_captured_mixed_ones():
+    """Each step's rows match the reference from the state the step before
+    left: the captured chunked half continues a prompt from its slot, and the
+    eager kernel continues from what a replay left. No other slot moves."""
+    pool, manager, w, plan, replay = capture_mixed_bucket()
+    state = pool.block("state", 0)
+    held: set[str] = set()
+    for step, (walk, rows) in enumerate(CARRIED_STEPS):
+        carried = [rid in held for rid, _ in rows]
+        if walk == "mixed":
+            rstep, ctx = plan(rows)
+            assert int(manager.current_plan()._idx["dec_mask"].sum()) == 3
+            x = inputs(MIXED_TOKENS, QWEN35, seed=step)
+        else:
+            rstep, ctx = plan_step(pool, manager, rows, walk=walk, resume=True)
+            x = inputs(sum(s for _, s in rows), QWEN35, seed=step)
+        before = state.clone()
+        out = replay(x) if walk == "mixed" else run(manager, pool, x, w)
+        torch.cuda.synchronize()
+        live = slots_of(pool, [r for r, _ in rows])
+        check_rows(out, state, before, rows, live, carried, x, w, torch.float32, 128 ** -0.5)
+        others = [s for s in range(MIXED_SLOTS) if s not in live and s != SINK_SLOT]
+        assert torch.equal(state[others], before[others])
+        pool.commit(rstep, ctx)
+        held.update(rid for rid, _ in rows)
