@@ -46,7 +46,7 @@ def with_inductor_overrides(
     return forward
 
 
-# CPython 3.12.8 and 3.13.1 stopped a pool's weakref callback taking its shutdown lock (gh-125451)
+# CPython before 3.12.8 (Ubuntu 24.04's 3.12.3 too) and 3.13.0 hang: a pool's weakref callback takes a lock (gh-125451)
 RETIRED_POOL_CAN_HANG = sys.version_info < (3, 12, 8) or (3, 13) <= sys.version_info < (3, 13, 1)
 
 
