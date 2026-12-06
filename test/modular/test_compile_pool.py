@@ -1,29 +1,27 @@
-"""Where a retired compile pool can hang the next one (CPython before 3.12.8 and 3.13.1), a
-worker builds Inductor's compile pool without its idle retire as it starts, before it loads its
-model (``mstar.platforms.compile.start_compile_pool`` says why).
+"""Inductor's compile pool is built without its idle retire, on every Python, before anything
+compiles: `EngineManager.build` installs the fixes before it loads a node
+(``mstar.platforms.compile.start_compile_pool`` says why).
 
-The pool check runs a real sidecar in a process of its own, since torch keeps the first pool a
-process builds. The rest replace the pool or the call."""
+The pool checks run a real sidecar in a fresh process of their own, since torch keeps the first
+pool a process builds and the session has installed the fixes in this one already."""
 
-import logging
 import os
 import signal
 import subprocess
 import sys
-from types import SimpleNamespace
 
 import pytest
-import torch
 
 from mstar.platforms import compile as compile_mod
-from mstar.utils import knobs
-from mstar.worker import worker as worker_mod
+
+FORCE = "TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL"
 
 
-def _run(code: str, timeout: float = 90) -> None:
+def _run(code: str, env: dict[str, str] | None = None, timeout: float = 90) -> None:
+    base = {k: v for k, v in os.environ.items() if k != FORCE}  # unforced unless a test forces it
     proc = subprocess.Popen(
         [sys.executable, "-c", code], start_new_session=True,
-        env={**os.environ, "TORCHINDUCTOR_COMPILE_THREADS": "4"},
+        env={**base, "TORCHINDUCTOR_COMPILE_THREADS": "4", **(env or {})},
     )
     try:
         assert proc.wait(timeout=timeout) == 0
@@ -43,12 +41,76 @@ import torch._inductor.config as config
 from torch._inductor.async_compile import AsyncCompile
 from mstar.platforms import compile as compile_mod
 
-compile_mod.RETIRED_POOL_CAN_HANG = True
 key = config.save_config_portable()
 compile_mod.start_compile_pool()
 assert config.save_config_portable() == key, "a graph's cache key moved"
+assert AsyncCompile.process_pool.cache_info().currsize == 1, "it built no pool"
 assert AsyncCompile.process_pool().timer is None, "the pool retires after a minute without a compile"
 os._exit(0)  # skips the exit-time pool shutdown, which waits for every worker
+""")
+
+
+# torch reads "1" and "0" as booleans and keeps any other value as it is, so only "0" and "" are off
+@pytest.mark.parametrize(
+    ("forced", "built_first", "retires"),
+    [("0", False, False), ("", False, False), ("1", False, True), ("false", False, True), (None, True, True)],
+    ids=["0", "empty", "1", "false", "built-first"],
+)
+def test_a_pool_that_still_retires_is_named(forced, built_first, retires):
+    _run(f"""
+import logging
+import os
+from torch._inductor.async_compile import AsyncCompile
+from mstar.platforms import compile as compile_mod
+
+records = []
+handler = logging.Handler()
+handler.emit = records.append
+logging.getLogger(compile_mod.__name__).addHandler(handler)
+if {built_first}:
+    AsyncCompile.warm_pool()  # something compiled first
+compile_mod.start_compile_pool()
+assert AsyncCompile.process_pool.cache_info().currsize == 1, "no pool"
+assert (AsyncCompile.process_pool().timer is not None) is {retires}, "the pool's retire"
+assert any("retires after a minute" in r.getMessage() for r in records) is {retires}, records
+os._exit(0)
+""", env=None if forced is None else {FORCE: forced})
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_engine_manager_build_installs_the_fixes_before_it_loads_a_node(available):
+    # in a fresh process, which the session's fixture never reached; the node's load checks them
+    _run(f"""
+import os
+import types
+import torch
+from torch._inductor.async_compile import AsyncCompile
+from torch._inductor.runtime.coordinate_descent_tuner import CoordescTuner
+from mstar.communication.tensors import LocalTransferEngine
+from mstar.distributed.communication import WorkerParallelGroups
+from mstar.engine.resources.kv.transfer import TransferEngineInfo
+from mstar.testing_utils.model import make_model
+from mstar.worker.engine_manager import EngineManager
+
+tuned = CoordescTuner.value_too_small
+
+
+def get_submodule(self, name, *args, **kwargs):
+    assert CoordescTuner.value_too_small is not tuned, "split scans unguarded at load"
+    pools = AsyncCompile.process_pool.cache_info().currsize
+    assert pools == {int(available)}, f"{{pools}} compile pools at load"
+    assert not pools or AsyncCompile.process_pool().timer is None, "the pool retires"
+    os._exit(0)
+
+
+EngineManager.build(
+    {{"n"}}, torch.device("cpu"), {{"node_groups": [{{"node_names": ["n"], "ranks": [0]}}]}},
+    WorkerParallelGroups(num_workers=1, global_rank=0),
+    TransferEngineInfo(my_entity_id="t", my_session_id="t", transfer_engine=LocalTransferEngine("t")),
+    make_model(get_submodule=get_submodule), types.SimpleNamespace(),
+    device_capability=types.SimpleNamespace(is_available={available}, is_accelerator=False),
+)
+raise SystemExit("the node never loaded")
 """)
 
 
@@ -61,79 +123,30 @@ def test_the_fixes_keep_split_scans_everywhere_and_start_the_pool_where_asked(mo
     assert calls == ["split scans"] + ["pool"] * compile_pool
 
 
-class _StoppedError(Exception):
-    pass
+def test_one_compile_thread_builds_no_pool_and_warns_of_none():
+    # a compile subprocess reads the same thread count, so it builds no pool to retire either
+    _run("""
+import logging
+import os
+from torch._inductor.async_compile import AsyncCompile
+from mstar.platforms import compile as compile_mod
+
+records = []
+handler = logging.Handler()
+handler.emit = records.append
+logging.getLogger(compile_mod.__name__).addHandler(handler)
+compile_mod.start_compile_pool()
+assert AsyncCompile.process_pool.cache_info().currsize == 0, "a pool"
+assert not records, records
+os._exit(0)
+""", env={"TORCHINDUCTOR_COMPILE_THREADS": "1", "TORCHINDUCTOR_FX_COMPILE_MODE": "subprocess"})
 
 
-@pytest.mark.parametrize("available", [True, False])
-def test_a_worker_installs_the_fixes_before_it_loads_its_model(monkeypatch, available):
-    # a submodule can compile at load (klein warms its VAE decode), and the first compile builds the pool.
-    # The worker stops at its step-CPU plan, which comes before the dist init and the build that loads the model.
-    installed = []
+@pytest.mark.parametrize(("mode", "warns"), [("SUBPROCESS", True), ("NORMAL", False)])
+def test_a_compile_subprocess_is_named(monkeypatch, caplog, mode, warns):
+    from torch._inductor import compile_fx
 
-    def install(*, compile_pool):
-        installed.append(compile_pool)
-
-    monkeypatch.setattr(worker_mod, "install_inductor_fixes", install)
-    monkeypatch.setattr(
-        worker_mod.Worker, "device_capability", SimpleNamespace(is_accelerator=False, is_available=available),
-    )
-
-    def cpu_plan(*args):
-        assert installed == [available]
-        raise _StoppedError
-
-    monkeypatch.setattr(worker_mod.Worker, "_plan_step_cpus", cpu_plan)
-    monkeypatch.setattr(knobs, "_CONFIGURED", {})
-    with pytest.raises(_StoppedError):
-        worker_mod.Worker(
-            "w0", ["w0"], None, [], {}, {}, {}, {}, sharding_config=None, parallel_groups=None,
-            device=torch.device("cpu"),
-        )
-
-
-def _fake_pool(monkeypatch, timer):
-    from torch._inductor.async_compile import AsyncCompile
-    from torch._inductor.compile_worker.subproc_pool import SubprocPool
-
-    pool = SubprocPool.__new__(SubprocPool)
-    pool.timer = timer
-    warmed = []
-    monkeypatch.setattr(AsyncCompile, "warm_pool", classmethod(lambda cls: warmed.append(pool)))
-    monkeypatch.setattr(AsyncCompile, "process_pool", _Getter(warmed))
-    return warmed
-
-
-class _Getter:
-    """``AsyncCompile.process_pool`` as the code reads it: an lru_cache'd builder."""
-
-    def __init__(self, built):
-        self.built = built
-
-    def cache_info(self):
-        return SimpleNamespace(currsize=len(self.built))
-
-    def __call__(self):
-        return self.built[0]
-
-
-def test_a_python_that_cant_hang_keeps_inductors_pool(monkeypatch):
-    monkeypatch.setattr(compile_mod, "RETIRED_POOL_CAN_HANG", False)
-    warmed = _fake_pool(monkeypatch, timer=None)
-    compile_mod.start_compile_pool()
-    assert warmed == []
-
-
-def test_a_pool_that_still_retires_is_named(monkeypatch, caplog):
-    # built before the worker's call, or the setting forced from the environment
-    monkeypatch.setattr(compile_mod, "RETIRED_POOL_CAN_HANG", True)
-    _fake_pool(monkeypatch, timer=object())
-    with caplog.at_level(logging.WARNING, logger=compile_mod.__name__):
-        compile_mod.start_compile_pool()
-    assert "retires after a minute" in caplog.text
-
-    caplog.clear()
-    _fake_pool(monkeypatch, timer=None)
-    with caplog.at_level(logging.WARNING, logger=compile_mod.__name__):
-        compile_mod.start_compile_pool()
-    assert caplog.text == ""
+    monkeypatch.setattr(compile_fx, "fx_compile_mode", compile_fx.FxCompileMode[mode])
+    with caplog.at_level("WARNING", logger=compile_mod.__name__):
+        compile_mod._warn_on_a_compile_subprocess()
+    assert ("compile pool still retires" in caplog.text) is warns

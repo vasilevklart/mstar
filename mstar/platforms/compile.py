@@ -6,8 +6,6 @@ from __future__ import annotations
 import copy
 import functools
 import logging
-import platform
-import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -49,38 +47,37 @@ def with_inductor_overrides(
 def install_inductor_fixes(compile_pool: bool) -> None:
     """Both process-wide Inductor fixes, before the process's first compile: split scans kept in
     their workspace, and with ``compile_pool`` the compile pool built without its idle retire
-    (`start_compile_pool`). A worker calls it once as it starts, before it loads its model, since
-    a submodule can compile at load (klein warms its VAE decode); the test suite, once a session."""
+    (`start_compile_pool`). `EngineManager.build` calls it before it loads a node, since a
+    submodule can compile at load (klein warms its VAE decode), and so does a test session, once,
+    and a spawned test rank that compiles. Each fix is installed once per process, however often
+    this is called."""
     keep_split_scans_in_their_workspace()
     if compile_pool:
         start_compile_pool()
 
 
-# CPython before 3.12.8 (Ubuntu 24.04's 3.12.3 too) and 3.13.0 hang: a pool's weakref callback takes a lock (gh-125451).
-# Torch can end it on every Python by joining the retired pool before it forks the next (pytorch/pytorch#201530, open);
-# once a release has that, this gate also wants a torch-version condition.
-RETIRED_POOL_CAN_HANG = sys.version_info < (3, 12, 8) or (3, 13) <= sys.version_info < (3, 13, 1)
-
-
+@functools.cache
 def start_compile_pool() -> None:
-    """Where a retired compile pool can hang the next one, build Inductor's compile pool without
-    its idle retire, before the process's first compile.
+    """Build Inductor's compile pool without its idle retire, before the process's first compile.
 
     Inductor's compile sidecar retires a pool that returned nothing for a minute with
-    ``shutdown(wait=False)``, and builds a new one for the next compile. Until the old workers
-    exit, the old pool's manager thread holds its shutdown lock. Before CPython 3.12.8 and 3.13.1,
-    a worker that frees the old pool (a GC that collects it, in a new worker that inherited it)
-    runs a callback that takes that lock, so a worker of the new pool forked in that window waits
-    on it forever, and so does the compile that gave it a job (pytorch/pytorch#200848).
+    ``shutdown(wait=False)``, and forks a new one for the next compile. A worker of the new pool
+    forked while a thread of the old pool holds one of its locks inherits that lock held, and
+    when it frees the old pool (multiprocessing drops it right after the fork) the pool's weakref
+    callback waits on the lock forever, and so does the compile that gave the worker a job
+    (pytorch/pytorch#200848). Before CPython 3.12.8 and 3.13.1 the callback took the shutdown
+    lock, which the old pool's manager thread holds while it joins the old workers. Since then it
+    takes the lock of the pool's wakeup pipe, which the manager thread holds while it closes the
+    pipe: a shorter window, not none. So the pool never retires, on every Python, until a torch
+    release joins the retired pool before it forks the next (pytorch/pytorch#201530, open), which
+    is when this wants a torch-version gate.
 
     The pool reads ``quiesce_async_compile_pool`` once, when it is built, so the setting is
     patched only around the build: as a config value it is part of every graph's cache key. The
     first caller builds the one pool, so this must run before anything compiles. It warns when the
     pool still retires, which happens if one was built first or the setting is forced from the
-    environment.
+    environment, and when another process compiles the graphs (`_warn_on_a_compile_subprocess`).
     """
-    if not RETIRED_POOL_CAN_HANG:
-        return
     import torch._inductor.config as inductor_config
     from torch._inductor.async_compile import AsyncCompile
     from torch._inductor.compile_worker.subproc_pool import SubprocPool
@@ -88,14 +85,34 @@ def start_compile_pool() -> None:
     with inductor_config.patch(quiesce_async_compile_pool=False):
         AsyncCompile.warm_pool()
     if not AsyncCompile.process_pool.cache_info().currsize:
-        return  # one compile thread: no pool
+        return  # one compile thread: no pool, nor in a compile subprocess, which decides it alike
+    _warn_on_a_compile_subprocess()
     pool = AsyncCompile.process_pool()
     if isinstance(pool, SubprocPool) and pool.timer is not None:
         logger.warning(
-            "Inductor's compile pool retires after a minute without a compile, and on Python %s a "
-            "compile after that can hang (pytorch/pytorch#200848). Either something compiled before "
-            "this process built its pool, or TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL is set to something "
-            "other than 0. Python 3.12.8+ and 3.13.1+ don't hang.", platform.python_version(),
+            "Inductor's compile pool retires after a minute without a compile, and a compile after "
+            "that can hang (pytorch/pytorch#200848). Either something compiled before this process "
+            "built its pool, or TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL forces the retire: torch "
+            "reads any value but 0 or an empty one as on.",
+        )
+
+
+def _warn_on_a_compile_subprocess() -> None:
+    """With ``TORCHINDUCTOR_FX_COMPILE_MODE=subprocess`` a child process compiles each graph, and
+    it builds a compile pool of its own from the config this process sends it, where the retire
+    is on: the patch around this process's build doesn't reach it. Turning the retire off in the
+    config this process keeps would move every graph's cache key, and an environment variable
+    set for the child would reach every process this one starts, so this only says so."""
+    try:
+        from torch._inductor import compile_fx
+    except ImportError:  # then Inductor compiles nothing here either
+        return
+    if getattr(getattr(compile_fx, "fx_compile_mode", None), "name", None) == "SUBPROCESS":
+        logger.warning(
+            "TORCHINDUCTOR_FX_COMPILE_MODE has Inductor compile in a child process, whose compile "
+            "pool still retires after a minute without a compile, so a compile after that can hang "
+            "(pytorch/pytorch#200848). Unset it, or set TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL=0 "
+            "for every process, which moves every graph's cache key.",
         )
 
 

@@ -25,6 +25,7 @@ from mstar.graph.runtime.base import GraphRuntime, inline_column
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
 from mstar.model.base import Model, deployment_setup, node_moe_parallel_configs, serving_resources
 from mstar.model.submodule_base import NodeSubmodule
+from mstar.platforms.compile import install_inductor_fixes
 from mstar.utils.device import DeviceCapability
 from mstar.utils.streams import reset_device_scheduling
 
@@ -448,6 +449,8 @@ class EngineManager:
         ``conductor_digests`` are the conductor's `declaration_digests`, which this
         worker's must equal.
         """
+        # before any node loads, since a submodule can compile at load; once per process
+        install_inductor_fixes(compile_pool=(device_capability or DeviceCapability.of(device)).is_available)
         if conductor_digests is not None:
             mismatch = digest_mismatch(
                 declaration_digests(model.declare_state(), model.kernel_settings()), conductor_digests,

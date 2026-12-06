@@ -30,7 +30,6 @@ from mstar.graph.runtime.base import (
 )
 from mstar.graph.runtime.utils import require_rust_extension
 from mstar.model.base import Model, WorkerGraph
-from mstar.platforms.compile import install_inductor_fixes
 from mstar.profile.worker import WorkerProfileInfo
 from mstar.utils import cpus, knobs
 from mstar.utils.device import DeviceCapability
@@ -241,8 +240,6 @@ class Worker:
 
         if self.device_capability.is_accelerator and self.device.index is not None:
             torch.accelerator.set_device_index(self.device)
-        # once per process, before the model loads: a submodule can compile at load
-        install_inductor_fixes(compile_pool=self.device_capability.is_available)
         step_cpus, process_cpus = self._plan_step_cpus(worker_ids, local_worker_devices)
 
         # ``dist_init_method`` is normally provided by the conductor — it

@@ -156,8 +156,10 @@ def _gpu_worker(rank: int, store_path: str, out_dir: str) -> None:
     import torch.distributed as dist
 
     from mstar.distributed.communication import CommGroup
+    from mstar.platforms.compile import install_inductor_fixes
 
     torch.cuda.set_device(rank)
+    install_inductor_fixes(compile_pool=True)  # a spawned rank starts without the session's fixes
     dist.init_process_group("nccl", init_method=f"file://{store_path}", rank=rank, world_size=2,
                             device_id=torch.device("cuda", rank), timeout=datetime.timedelta(seconds=90))
     group = CommGroup(my_global_rank=rank, my_group_rank=rank, group_members=[0, 1])
