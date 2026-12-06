@@ -663,20 +663,21 @@ the order they were written::
 
     mstar serve qwen3_5_4b --gpus 0
 
-Video follows transformers' ``Qwen3VLProcessor`` exactly: frames are decoded
-with torchcodec on the host (FFmpeg's shared libraries must be installed;
-without them a video request gets a 400, as there is no fallback decoder),
-sampled at the checkpoint's ``video_preprocessor_config.json`` rate (2 fps,
-4 to 768 frames for the released checkpoints), resized within its pixel
-budget, and paired into temporal groups of two frames. Each group is preceded
+Video follows transformers' ``Qwen3VLProcessor`` (5.25 and later) exactly:
+frames are decoded with torchcodec on the host (FFmpeg's shared libraries must
+be installed; without them a video request gets a 400, as there is no fallback
+decoder), sampled at the checkpoint's ``video_preprocessor_config.json`` rate
+(2 fps, 4 to 768 frames for the released checkpoints), resized within its
+pixel budget, and paired into temporal groups of two frames. Each group is preceded
 by a ``<t seconds>`` timestamp in the prompt and placed in MRoPE like a
-one-frame image. The prompt layout is the one transformers uses from 5.10
-(and vLLM and SGLang): the template's ``<|vision_start|>``/``<|vision_end|>``
-around a video stay, with each group's own pair inside. Earlier transformers
-replaced the outer pair too; mstar keeps the 5.10 layout whatever version is
-installed. Resizing follows the installed transformers version:
-transformers 5.22 turns on the per-frame pixel cap of qwen-vl-utils by
-default, which lowers the token count of short clips. Notes:
+one-frame image. The template's ``<|vision_start|><|video_pad|><|vision_end|>``
+is replaced by each group's own ``<t seconds><|vision_start|>...<|vision_end|>``,
+with no pair around the groups: the layout the checkpoints were trained on.
+mstar writes it whatever transformers version is installed (5.10 to 5.24
+kept the template's pair too, a bug 5.25 fixed). Resizing follows the
+installed transformers version: transformers 5.22 turns on the per-frame
+pixel cap of qwen-vl-utils by default, which lowers the token count of short
+clips. Notes:
 
 - The vision encoder attends within each image and each video frame group
   separately, and its captured CUDA graphs hold up to 16384 patches and 64 such

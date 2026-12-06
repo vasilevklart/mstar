@@ -41,17 +41,11 @@ from mstar.model.qwen3_5.video import (
 
 transformers = pytest.importorskip("transformers")
 
-# transformers 5.10 changed how Qwen3VLProcessor lays out a video: it replaces
-# only the pad and keeps the template's outer sentinels (vLLM and SGLang do the
-# same); earlier versions replaced the whole triple. mstar follows >= 5.10, and
-# `Qwen3_5Model` (for `get_rope_index`) only exists from 5.x.
-_NEW_LAYOUT = int(transformers.__version__.split(".")[0]) >= 6 or tuple(
-    int(v) for v in transformers.__version__.split(".")[:2]
-) >= (5, 10)
-needs_new_layout = pytest.mark.skipif(
-    not _NEW_LAYOUT,
-    reason=f"transformers {transformers.__version__} predates 5.10's video layout and Qwen3.5 classes",
-)
+# transformers 5.10 to 5.24 replaced only a video's pad and kept the template's
+# <|vision_start|>/<|vision_end|> around its frame groups, a bug 5.25 fixed
+# (huggingface/transformers#51229). Their processor lays a bare pad out right,
+# so the reference gets one there.
+OUTER_PAIR = (5, 10) <= tuple(int(v) for v in transformers.__version__.split(".")[:2]) < (5, 25)
 
 SPECIAL_TOKENS = [
     "<|endoftext|>", "<|im_start|>", "<|im_end|>",
@@ -179,6 +173,8 @@ def processor(ckpt):
 def rope_model():
     """``get_rope_index`` is a method; only the vision config's merge size
     is read, so a tiny random model stands in for any checkpoint."""
+    if not hasattr(transformers, "Qwen3_5Model"):
+        pytest.skip(f"transformers {transformers.__version__} has no Qwen3_5Model")
     from transformers import Qwen3_5Config, Qwen3_5Model
 
     config = Qwen3_5Config(**tiny_config(
@@ -262,6 +258,8 @@ def run_both(model, processor, layout: str):
         [{"role": "user", "content": content}],
         tokenize=False, add_generation_prompt=True, enable_thinking=True,
     )
+    if OUTER_PAIR:
+        text = text.replace("<|vision_start|><|video_pad|><|vision_end|>", "<|video_pad|>")
     ref = processor(
         text=[text],
         images=[as_uint8_chw(i, truncate=True).permute(1, 2, 0).numpy() for i in images] or None,
@@ -333,9 +331,11 @@ def test_expand_video_pads_writes_a_triple_per_group():
     out = expand_video_pads(
         text, "<|video_pad|>", "<|vision_start|>", "<|vision_end|>", [[0.25, 1.5], [3.0]],
     )
+    # no pair around the groups; on 5.10-5.24 the processor comparison sees
+    # only a bare pad (`OUTER_PAIR`), so this literal pins the layout there
     assert out == (
-        "a<|vision_start|><0.2 seconds><|vision_start|><|video_pad|><|vision_end|>"
-        "<1.5 seconds><|vision_start|><|video_pad|><|vision_end|><|vision_end|>b"
+        "a<0.2 seconds><|vision_start|><|video_pad|><|vision_end|>"
+        "<1.5 seconds><|vision_start|><|video_pad|><|vision_end|>b"
         "<3.0 seconds><|vision_start|><|video_pad|><|vision_end|>c"
     )
     with pytest.raises(ValueError, match="2 video placeholders for 1 videos"):
@@ -358,7 +358,6 @@ def normalized(model, patches: torch.Tensor) -> torch.Tensor:
     return VisionEncoderSubmodule._normalize(encoder, patches)
 
 
-@needs_new_layout
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_prompt_ids_match_processor(model, processor, layout):
     _, out, ref = run_both(model, processor, layout)
@@ -401,7 +400,6 @@ def test_patches_and_grids_match_processor(model, processor, layout):
 IMAGE_MARK, VIDEO_MARK = -1.0, -2.0
 
 
-@needs_new_layout
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_vision_walk_matches_get_rope_index(model, processor, rope_model, layout):
     """The schedule and the LLM's media row, against transformers: the

@@ -210,8 +210,8 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
     # Model ABC: I/O
     # ------------------------------------------------------------------
     # The chat template writes each image as `<|vision_start|><|image_pad|>
-    # <|vision_end|>`; a video's triple is first written out per temporal
-    # group (`expand_video_pads`). Each pad then expands to its tokens.
+    # <|vision_end|>`; a video's triple is first replaced by one triple per
+    # temporal group (`expand_video_pads`). Each pad then expands to its tokens.
     _PAD_TOKENS: dict[str, str] = {"image": "<|image_pad|>", VIDEO: "<|video_pad|>"}
 
     def _pad_ids(self) -> dict[str, int]:
@@ -326,8 +326,8 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
     def _prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs,
     ) -> torch.Tensor:
-        """The chat template's prompt, each video's pad written out as one
-        ``<t seconds>``-stamped pad per temporal group (`expand_video_pads`)."""
+        """The chat template's prompt, each video's triple replaced by one
+        ``<t seconds>``-stamped triple per temporal group (`expand_video_pads`)."""
         enable_thinking = kwargs.get("enable_thinking", True)
         if not isinstance(enable_thinking, bool):
             raise ValueError(f"enable_thinking must be a boolean; got {enable_thinking!r}")
