@@ -27,6 +27,7 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseCaptureShape,
     PiecewiseConfigType,
     apply_token_ladders,
+    replayed_step_tokens,
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, KVStep, Resource, SlotLease, StepContext, StepRunner
 from mstar.engine.resources.resident import ResidentPlanner
@@ -776,6 +777,7 @@ class AcceleratorGraphRunner:
             apply_token_ladders(
                 submodule_name, self._capture_configs, token_ladders, step_tokens, self._batch_sizes,
             )
+        self._step_tokens = step_tokens
         self._resources = resources
         self._step_runner = step_runner
         self._device = device
@@ -939,6 +941,12 @@ class AcceleratorGraphRunner:
             # every plain bucket before any lean twin, each by batch size, then total
             # tokens (largest first), so sizing and capture place the plain ones first
             slot_specs.sort(key=lambda s: (not s.bucket.lean, s.bs, s.num_tokens), reverse=True)
+            step_tokens = {
+                idx: replayed_step_tokens(self._capture_configs[idx], self._step_tokens, self._batch_sizes)
+                for idx in {spec.config_idx for spec in slot_specs}
+            }
+            for resource in self._resources.values():
+                resource.note_capture_buckets(slot_specs, lambda spec: step_tokens[spec.config_idx])
             blocked_configs = set()
             refused: set[BucketKey] = set()
             checked_configs = set()
@@ -2145,11 +2153,13 @@ class PiecewiseAcceleratorGraphRunner:
                 )
                 # each shape asked over the region's step at its first (smallest) shape: an answer read off
                 # the step holds for the whole region, and one that depends on the shape reads its spec
+                specs = [CGSlotSpec(bucket=self._bucket(s), slot=0, config=self._config) for s in shapes]
+                for resource in self._resources.values():
+                    # a region's steps run under no budget the runner knows
+                    resource.note_capture_buckets(specs, lambda spec: None)
                 blocked = {
-                    (s.bs, s.total_tokens): keys for s in shapes
-                    if (keys := blocked_capture_resources(
-                        step, self._resources, CGSlotSpec(bucket=self._bucket(s), slot=0, config=self._config),
-                    ))
+                    (s.bs, s.total_tokens): keys for s, spec in zip(shapes, specs, strict=True)
+                    if (keys := blocked_capture_resources(step, self._resources, spec))
                 }
                 # (a batch size listed twice is one shape)
                 if len(blocked) == len({(s.bs, s.total_tokens) for s in shapes}):

@@ -3,15 +3,18 @@
 ``AUTO`` (the default) resolves through ``current_platform``: FlashInfer's
 kernels everywhere they ran before ``AUTO`` existed, AITER's on AMD GPUs. A
 backend named in a spec or a deployment's YAML is built as named, and fails at
-build where it cannot run. AITER's chunked prefill cannot be captured, so its
-resource refuses prefill buckets past a token bound (the CUDA graph runner
-then never captures them; see test_accelerator_graph_capture.py).
+build where it cannot run. AITER's captured prefill runs the chunked kernel on
+a schedule the bucket bounds, or a sequential one whose cost grows with the
+row; the resource refuses prefill buckets past the bound of the kernel that
+serves them (the graph runner then runs them eagerly; see
+test_resource_graph_capability.py).
 
 Everything here runs on the CPU: ``current_platform`` is pointed at a chosen
 ``Platform``, builds touch no device, and no kernel launches.
 """
 
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -101,12 +104,15 @@ def pool_spec(
     )
 
 
-def build(device=CPU, pool=None, compute_dtype=torch.bfloat16, **config):
+def build(device=CPU, pool=None, compute_dtype=torch.bfloat16, max_rows_in_combined=None, **config):
     pool = pool or pool_spec()
     config.setdefault("variant", LinearAttnVariant.GDN)
     return LinearAttnManager.build(
         LinearAttnSpec(BACKEND, {"llm"}, LinearAttnConfig(recurrent_state=POOL, **config)),
-        EngineResourceInfo(device=device, dependencies={POOL: pool}, compute_dtype=compute_dtype),
+        EngineResourceInfo(
+            device=device, dependencies={POOL: pool}, compute_dtype=compute_dtype,
+            max_rows_in_combined=max_rows_in_combined or {},
+        ),
     )
 
 
@@ -114,13 +120,13 @@ def lease(walk: str, bs: int, num_tokens: int) -> SlotLease:
     return SlotLease(slot=0, bucket=BucketKey(graph_walk=walk, bs=bs, num_tokens=num_tokens))
 
 
-def packed(bs: int, num_tokens: int) -> CGSlotSpec:
+def packed(bs: int, num_tokens: int, walk: str = "prefill_text", config_idx: int | None = None) -> CGSlotSpec:
     """A packed prefill bucket, whose one row may hold every token."""
     config = PackedAcceleratorGraphConfig(
-        capture_graph_walk="prefill_text", capture_token_lengths=[num_tokens],
+        capture_graph_walk=walk, capture_token_lengths=[num_tokens],
         make_node_input=None,
     )
-    return CGSlotSpec(BucketKey(graph_walk="prefill_text", bs=bs, num_tokens=num_tokens), 0, config)
+    return CGSlotSpec(BucketKey(graph_walk=walk, bs=bs, num_tokens=num_tokens), 0, config, config_idx)
 
 
 def batched(bs: int, tokens_per_row: int = 1) -> CGSlotSpec:
@@ -300,11 +306,13 @@ def test_flydsl_decode_needs_flydsl_and_its_architectures(on_platform, monkeypat
 
 def test_aiter_refuses_prefill_buckets_past_its_bound(on_platform, aiter_installed, caplog):
     on_platform(_Mi300x())
-    manager = build(device=torch.device("cuda"))
-    bound = DEFAULT_MAX_CAPTURED_PREFILL_TOKENS
+    bound = 512
+    manager = build(device=torch.device("cuda"), max_captured_prefill_tokens=bound)
     assert captures(manager, packed(16, bound))
     assert not captures(manager, packed(1, 2 * bound))
-    assert "max_captured_prefill_tokens" in manager._kernels.uncapturable_prefill(2 * bound)
+    assert "past the captured bound of 512 (linear_attn.max_captured_prefill_tokens)" in (
+        manager._kernels.uncapturable_prefill(2 * bound, 1, None)
+    )
     # a batched bucket's row holds only its share of the tokens
     assert captures(manager, batched(16, tokens_per_row=bound // 16))
     # decode is never refused, however wide its bucket
@@ -322,6 +330,232 @@ def test_aiter_refuses_prefill_buckets_past_its_bound(on_platform, aiter_install
     assert type(manager._get_wrapper("main", False, lease=SlotLease(0, big.bucket))._kernel) is AiterChunkedPrefill
     small_kernel = manager._get_wrapper("main", False, lease=SlotLease(0, small.bucket))._kernel
     assert type(small_kernel) is AiterCapturedChunkedPrefill
+
+
+def test_the_default_bound_follows_the_kernel_that_serves_the_bucket(on_platform, aiter_installed):
+    """Unset, the bound is the kernel's. Where the chunked kernel serves a
+    bucket, whose cost has no slope in the row's length, it is the longest
+    bucket a step of a mixed step's walks replays (the next test), and with
+    none known 512. Where the sequential one does, 512. A deployment's bound
+    holds for both."""
+    on_platform(_Mi300x())
+    cuda = torch.device("cuda")
+    seq = DEFAULT_MAX_CAPTURED_PREFILL_TOKENS
+    assert seq == 512
+    # the chunked kernel: bf16 on an 8-slot pool, so buckets of up to 8 rows; with no split walk known, 512
+    chunked = build(device=cuda)
+    assert chunked._kernels.chunked_capture
+    assert captures(chunked, packed(8, seq)) and not captures(chunked, packed(1, seq + 1))
+    assert "past the chunked kernel's captured bound of 512, which no mixed step's bucket raises" in (
+        chunked._kernels.uncapturable_prefill(seq + 1, 8, None)
+    )
+    # a split walk's buckets set it (the next test), for the chunked kernel only: a bucket of more rows than the
+    # pool's state takes the sequential kernel, and its bound
+    assert chunked._kernels.uncapturable_prefill(2048, 8, 2048) is None
+    assert "past the chunked kernel's captured bound of 2048" in chunked._kernels.uncapturable_prefill(2049, 8, 2048)
+    assert captures(chunked, packed(16, seq)) and not captures(chunked, packed(16, seq + 1))
+    assert "past the sequential kernel's captured bound of 512" in (
+        chunked._kernels.uncapturable_prefill(seq + 1, 16, 2048)
+    )
+
+    # A mixed step's prefill half plans its prompt rows and the decode run. The refusal reads the kernel
+    # the bucket's wrapper builds: an 8-row bucket is 9 rows, past an 8-slot pool and within a 16-slot one,
+    # and with the walk's prompt rows capped at 4 a 16-row bucket is 5.
+    def split_kernel(manager, bs):
+        wrapper = manager._get_wrapper("main", False, lease=lease("mixed", bs, 2048), split=MIXED)
+        return type(wrapper._prefill._kernel)
+
+    for manager, bs, chunked_kernel in [
+        (build(device=cuda, splits=(MIXED,)), 8, False),
+        (build(device=cuda, pool=pool_spec(max_slots=16), splits=(MIXED,)), 8, True),
+        (build(device=cuda, splits=(MIXED,), max_rows_in_combined={"prefill_text": 4}), 16, True),
+    ]:
+        manager.note_capture_buckets([packed(bs, 2048, walk="mixed")], lambda spec: 2048)
+        assert captures(manager, packed(bs, 2048, walk="mixed")) is chunked_kernel
+        assert split_kernel(manager, bs) is (AiterCapturedChunkedPrefill if chunked_kernel else AiterSequentialPrefill)
+    # where the chunked stages don't serve (fp16), every bucket takes the sequential kernel's bound
+    sequential = build(device=cuda, compute_dtype=torch.float16)
+    assert not sequential._kernels.chunked_capture
+    assert captures(sequential, packed(1, seq)) and not captures(sequential, packed(1, seq + 1))
+    # a deployment's bound holds for both kernels
+    assert captures(build(device=cuda, compute_dtype=torch.float16, max_captured_prefill_tokens=2048), packed(1, 2048))
+    assert not captures(build(device=cuda, max_captured_prefill_tokens=64), packed(1, 128))
+
+
+# Qwen3.5's LLM captures, by walk: (config index, batch sizes, token ladder). The model's own, and
+# configs/qwen3_5_9b.yaml's text ladders; test_the_qwen35_captures_here_are_the_models pins both. The LLM's step
+# budget, 2048 tokens, bounds a step of either text walk: a mixed step's decode rows (128 at most) leave its prompts
+# at least min_chunk_tokens (128) of it.
+QWEN35_MODEL = {
+    "prefill_text": (
+        1, (1, 2, 4, 8, 16), [32, 64, 128, 256, 512, 1024, 1152, 1280, 1536, 1792, 2048, 2176, 4096, 8192],
+    ),
+    "mixed": (2, (4, 16, 64, 128), [32, 64, 128, 256, 512, 1024, 2048, 2176, 4096, 8192]),
+    "prefill_vision": (3, (1, 2, 4), [64, 128, 256, 512, 1024, 2048, 4096]),
+}
+QWEN35_9B = {
+    **QWEN35_MODEL,
+    "prefill_text": (1, (1, 2, 4, 8, 16), [32, 64, 128, 256, 512, 1024, 1152, 1280, 1536, 1792, 2048]),
+    "mixed": (2, (4, 16, 64, 128), [32, 64, 128, 256, 512, 1024, 2048]),
+}
+QWEN35_STEP_TOKENS = 2048
+
+
+def qwen35_buckets(ladders) -> set[tuple[str, int, int]]:
+    """(walk, bs, tokens) of every packed bucket, as `get_total_tokens` lists them: none of fewer tokens than rows."""
+    return {
+        (walk, bs, tokens) for walk, (_, batch_sizes, ladder) in ladders.items()
+        for bs in batch_sizes for tokens in ladder if tokens >= bs
+    }
+
+
+def qwen35_refused(manager, ladders, step_tokens=QWEN35_STEP_TOKENS) -> set[tuple[str, int, int]]:
+    """The buckets ``manager`` refuses once the runner gave it every one, with ``step_tokens`` the most tokens a step
+    of any of them runs (a mapping by walk, or one for all; None for no bound), and three decode buckets."""
+    by_walk = step_tokens if isinstance(step_tokens, dict) else dict.fromkeys(ladders, step_tokens)
+    specs = [
+        packed(bs, tokens, walk=walk, config_idx=ladders[walk][0]) for walk, bs, tokens in qwen35_buckets(ladders)
+    ] + [batched(bs) for bs in (1, 32, 128)]
+    manager.note_capture_buckets(specs, lambda spec: by_walk.get(spec.bucket.graph_walk, QWEN35_STEP_TOKENS))
+    return {(s.bucket.graph_walk, s.bs, s.num_tokens) for s in specs if not captures(manager, s)}
+
+
+def qwen35_manager(**config):
+    """As Qwen3.5 builds it: its mixed split, a mixed step's 4 prompt rows, and qwen3_5_9b.yaml's 129 slots."""
+    return build(
+        device=torch.device("cuda"), pool=pool_spec(max_slots=129), splits=(MIXED,),
+        max_rows_in_combined={"prefill_text": 4}, **config,
+    )
+
+
+def test_unset_the_chunked_kernel_captures_the_buckets_a_text_step_fills(on_platform, aiter_installed):
+    """With no bound set, the chunked kernel's bound is the longest bucket a
+    step of a mixed step's walks (``mixed`` and ``prefill_text``) replays: of
+    each capture and batch size, the first that holds the step budget, as the
+    graph runner reports them before asking (`note_capture_buckets`). Those
+    buckets capture, and so does every vision bucket up to it. Longer ones run
+    eagerly: the model's text rungs past 2048, which no step fills, and the
+    4096-token vision buckets, a whole media prompt each (on Qwen3.5-35B-A3B
+    those three added 36-103 s to a cold start). A set bound replaces it."""
+    on_platform(_Mi300x())
+    vision_4096 = {("prefill_vision", bs, 4096) for bs in (1, 2, 4)}
+    # on qwen3_5_9b.yaml's ladders, and on the model's own, every text bucket to 2048 and no 4096 vision bucket
+    manager = qwen35_manager()
+    assert manager._kernels.chunked_capture
+    assert qwen35_refused(manager, QWEN35_9B) == vision_4096
+    assert manager._kernels.uncapturable_prefill(4096, 1, manager._split_walk_tokens) == (
+        "a 4096-token GDN prefill bucket is past the chunked kernel's captured bound of 2048, the longest bucket "
+        "a mixed step's walks replay (linear_attn.max_captured_prefill_tokens)"
+    )
+    assert qwen35_refused(qwen35_manager(), QWEN35_MODEL) == {
+        bucket for bucket in qwen35_buckets(QWEN35_MODEL) if bucket[2] > QWEN35_STEP_TOKENS
+    }
+    # chunking off, a prompt runs whole and fills every text bucket, so the longest bounds it
+    assert qwen35_refused(qwen35_manager(), QWEN35_9B, step_tokens=None) == vision_4096
+    assert qwen35_refused(qwen35_manager(), QWEN35_MODEL, step_tokens=None) == set()
+    # each text walk's steps count: a text prefill longer than any mixed step
+    assert qwen35_refused(
+        qwen35_manager(), {**QWEN35_9B, "prefill_text": QWEN35_MODEL["prefill_text"]}, step_tokens=None,
+    ) == set()
+    assert qwen35_refused(qwen35_manager(), QWEN35_MODEL, step_tokens={"prefill_text": 4096}) == {
+        bucket for bucket in qwen35_buckets(QWEN35_MODEL) if bucket[2] > 4096
+    }
+    # a budget under 512 leaves the bound at 512, which media prompts still fill
+    assert qwen35_refused(qwen35_manager(), QWEN35_9B, step_tokens=256) == {
+        bucket for bucket in qwen35_buckets(QWEN35_9B) if bucket[2] > DEFAULT_MAX_CAPTURED_PREFILL_TOKENS
+    }
+    # and each batch size's own ladder ({min bs: ladder}): steps of 2100 tokens pad to 2176 at 128 rows, and to
+    # 4096 at 16, whose ladder has no 2176, so 4096 captures
+    manager = qwen35_manager()
+    ladder = [packed(16, n, walk="mixed", config_idx=2) for n in (1024, 2048, 4096)]
+    ladder += [packed(128, n, walk="mixed", config_idx=2) for n in (1024, 2048, 2176)]
+    manager.note_capture_buckets(ladder, lambda spec: 2100)
+    assert all(captures(manager, spec) for spec in ladder)
+    # what the warm-up builds agrees: a refused bucket on the eager kernel, a captured one on the bucket's
+    manager = qwen35_manager()
+    qwen35_refused(manager, QWEN35_9B)
+    kept = packed(4, 2048, walk="prefill_vision", config_idx=3)
+    eager = packed(4, 4096, walk="prefill_vision", config_idx=3)
+    manager.build_accelerator_graph_buffers([eager, kept], max_bs=4, max_seq_len=4096)
+    assert manager._eager_buckets == {eager.bucket}
+    assert type(manager._get_wrapper("main", False, lease=SlotLease(0, eager.bucket))._kernel) is AiterChunkedPrefill
+    kept_kernel = manager._get_wrapper("main", False, lease=SlotLease(0, kept.bucket))._kernel
+    assert type(kept_kernel) is AiterCapturedChunkedPrefill
+    # a set bound replaces it, both ways
+    assert qwen35_refused(qwen35_manager(max_captured_prefill_tokens=4096), QWEN35_9B) == set()
+    assert qwen35_refused(qwen35_manager(max_captured_prefill_tokens=1024), QWEN35_9B) == {
+        bucket for bucket in qwen35_buckets(QWEN35_9B) if bucket[2] > 1024
+    }
+
+
+def test_the_qwen35_captures_here_are_the_models():
+    """The ladders and batch sizes above are Qwen3.5's and qwen3_5_9b.yaml's."""
+    import yaml
+
+    from mstar.model.qwen3_5.submodules import LLMSubmodule
+
+    llm = LLMSubmodule
+    assert QWEN35_MODEL == {
+        "prefill_text": (1, tuple(llm.PREFILL_CAPTURE_BATCH_SIZES), llm.PREFILL_TOKEN_BUCKETS),
+        "mixed": (2, tuple(llm.MIXED_CAPTURE_BATCH_SIZES), llm.MIXED_TOKEN_BUCKETS),
+        "prefill_vision": (3, tuple(llm.PREFILL_MEDIA_CAPTURE_BATCH_SIZES), llm.PREFILL_MEDIA_TOKEN_BUCKETS),
+    }
+    with open(Path(__file__).resolve().parents[2] / "configs" / "qwen3_5_9b.yaml") as f:
+        ladders = yaml.safe_load(f)["prefill_token_buckets"]["LLM"]
+    assert {walk: QWEN35_9B[walk][2] for walk in ladders} == ladders
+
+
+@pytest.mark.parametrize("serving", ["default", "chunking off"])
+def test_qwen35s_own_step_budget_bounds_the_chunked_capture(on_platform, aiter_installed, serving):
+    """The step bound the graph runner gives GDN (`replayed_step_tokens`), from Qwen3.5's own chunking policies
+    and combined walk through the scheduler (`ChunkingManagement.max_step_tokens`): 2048 for either text walk, so
+    the bound is 2048 on the model's ladders and qwen3_5_9b.yaml's. With chunking off (as under SP) a prompt runs
+    whole, no step has a bound, and the longest text bucket bounds it."""
+    from functools import partial
+
+    from mstar.engine.accelerator_graph_config import replayed_step_tokens
+    from mstar.engine.chunking import ChunkingManagement
+    from mstar.model.qwen3_5.qwen3_5_model import Qwen3_5DenseModel
+
+    on_platform(_Mi300x())
+    model = object.__new__(Qwen3_5DenseModel)
+    chunking = ChunkingManagement({"LLM": object()})
+    chunking.set_policies({
+        (node, walk): policy
+        for node, policies in model.get_chunking_policies().items() for policy in policies for walk in policy.walks
+    })
+    combined = {
+        (node, walk): name
+        for node, walks in model.get_combined_graph_walks().items() for name, members in walks.items()
+        for walk in members
+    }
+    chunking.set_budgets(
+        {}, {walk for _, walk in combined} | {"prefill_vision"}, combined_walk_of=combined,
+        no_chunking={"LLM"} if serving == "chunking off" else (),
+    )
+    steps = {
+        walk: replayed_step_tokens(
+            PackedAcceleratorGraphConfig(
+                capture_graph_walk=walk, capture_token_lengths=ladder, make_node_input=None,
+                capture_batch_sizes=list(batch_sizes),
+            ),
+            partial(chunking.max_step_tokens, "LLM"), lambda config: config.capture_batch_sizes,
+        )
+        for walk, (_, batch_sizes, ladder) in QWEN35_MODEL.items()
+    }
+    if serving == "chunking off":
+        assert steps == dict.fromkeys(QWEN35_MODEL)
+        assert qwen35_refused(qwen35_manager(), QWEN35_MODEL, steps) == set()
+        assert qwen35_refused(qwen35_manager(), QWEN35_9B, steps) == {("prefill_vision", bs, 4096) for bs in (1, 2, 4)}
+        return
+    # media prompts are prefilled whole, under no budget
+    assert steps == {"prefill_text": QWEN35_STEP_TOKENS, "mixed": QWEN35_STEP_TOKENS, "prefill_vision": None}
+    for ladders in (QWEN35_MODEL, QWEN35_9B):
+        manager = qwen35_manager()
+        assert qwen35_refused(manager, ladders, steps) == {
+            bucket for bucket in qwen35_buckets(ladders) if bucket[2] > QWEN35_STEP_TOKENS
+        }
+        assert manager._split_walk_tokens == QWEN35_STEP_TOKENS
 
 
 def test_a_captured_bucket_of_more_rows_than_the_pools_state_takes_the_sequential_kernel(
@@ -404,8 +638,8 @@ def test_the_bound_is_a_deployment_setting(on_platform, aiter_installed):
     manager = LinearAttnManager.build(
         spec, EngineResourceInfo(device=torch.device("cuda"), dependencies={POOL: pool}),
     )
-    assert manager._kernels.uncapturable_prefill(64) is None
-    assert manager._kernels.uncapturable_prefill(128) is not None
+    assert manager._kernels.uncapturable_prefill(64, 1, None) is None
+    assert manager._kernels.uncapturable_prefill(128, 1, None) is not None
     with pytest.raises(ValueError, match=">= 0"):
         spec.apply_yaml_overrides(max_captured_prefill_tokens=-1)
 
