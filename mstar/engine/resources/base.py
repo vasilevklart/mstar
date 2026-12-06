@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -265,8 +265,20 @@ class Resource(ResidentHooks, ABC):
         warmed up and runs eagerly, even every bucket of a config. Answer from these and the resource's
         configuration alone, never per-rank state, so every rank refuses the same buckets. ``spec`` is None when
         the runner asks about the step alone, first: refusing that drops the whole config, which then captures,
-        warms up and caps nothing."""
+        warms up and caps nothing. An answer may also read the buckets `note_capture_buckets` gave before it, which
+        every rank is given alike."""
         return self.can_capture()
+
+    def note_capture_buckets(
+        self, specs: Sequence[CGSlotSpec], step_tokens: Callable[[CGSlotSpec], int | None],
+    ) -> None:
+        """Every bucket a graph runner may ask `can_capture_step` about, given before it asks about any, for a
+        resource whose answer for one bucket depends on the others: each slot and lean twin, of configs it may still
+        drop. ``step_tokens`` gives the most tokens the scheduler gives a step that replays a bucket's capture
+        (`replayed_step_tokens`), None where the runner knows no bound. Each runner gives its own buckets as it
+        prepares (the engine prepares node by node, each node's whole-forward runner before its piecewise ones), so
+        when a runner asks, the resource has seen that runner's buckets and those of every runner prepared before
+        it."""
 
     @property
     def deferred_bytes(self) -> int:

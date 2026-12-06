@@ -10,7 +10,7 @@ block as a plain tensor argument to ``run``.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 import torch
 
@@ -93,6 +93,9 @@ class GDNManager(LinearAttnManager):
         self._cg_wrappers: dict[CGSlotKey, GDNWrapper] = {}
         # buckets `can_capture_step` refuses: warmed on the eager wrappers, which run them when serving
         self._eager_buckets: set[BucketKey] = set()
+        # the longest row of a capture bucket a step of a split's walks replays (`note_capture_buckets`),
+        # None before any
+        self._split_walk_tokens: int | None = None
         # The prefills' state checkpoints, sized once to the largest bucket and
         # shared: one forward runs at a time, and each graph holds the address.
         # An eager step fits it (`RecurrentStatePool._checkpoint_every`), and
@@ -487,9 +490,12 @@ class GDNManager(LinearAttnManager):
         eager = [spec for spec in slots if not self._captures(spec)]
         if eager:
             # the runners name the buckets; this says why, once, with the setting that moves the bound
+            first = min(eager, key=lambda spec: spec.max_row_tokens)
             logger.info(
                 "GDN runs %d capture buckets eagerly: %s", len({spec.bucket for spec in eager}),
-                self._kernels.uncapturable_prefill(min(spec.max_row_tokens for spec in eager)),
+                self._kernels.uncapturable_prefill(
+                    first.max_row_tokens, self._prefill_rows(first), self._split_walk_tokens,
+                ),
             )
         self._eager_buckets.update(spec.bucket for spec in eager)
         # A floor under every capture wrapper's row count, so none reallocates
@@ -500,11 +506,48 @@ class GDNManager(LinearAttnManager):
     def can_capture_step(self, step: LinearAttnStep, spec: CGSlotSpec | None = None) -> bool:
         return super().can_capture_step(step, spec) and (spec is None or self._captures(spec))
 
+    def note_capture_buckets(
+        self, specs: Sequence[CGSlotSpec], step_tokens: Callable[[CGSlotSpec], int | None],
+    ) -> None:
+        """Keep the longest row of a bucket that a step of a split's walks
+        replays: a mixed step's and its prompts' own (Qwen3.5's ``mixed`` and
+        ``prefill_text``). Of each capture and batch size, that is the first
+        bucket that holds the most tokens such a step runs (``step_tokens``,
+        the step budget), as `apply_token_ladders` trims a ladder, or the
+        longest where the steps have no bound. It is the chunked kernel's
+        default captured bound (`AiterGDNKernels.captured_prefill_bound`), so
+        a longer bucket, one no text step fills or a media prompt prefilled
+        whole as one row, runs eagerly."""
+        walks = {walk for split in self._splits.values() for walk in (split.combined_walk, *split.prefill_walks)}
+        ladders: dict[tuple[int | None, int], list[CGSlotSpec]] = {}
+        for spec in specs:
+            if spec.bucket.graph_walk in walks:
+                ladders.setdefault((spec.config_idx, spec.bs), []).append(spec)
+        tops = []
+        for ladder in ladders.values():
+            # a bucket's tokens are its rung's, as no GDN model's capture sets a total_tokens_multiplier
+            rows = sorted({spec.max_row_tokens for spec in ladder})
+            most = step_tokens(ladder[0])
+            tops.append(rows[-1] if most is None else next((n for n in rows if n >= most), rows[-1]))
+        if tops:
+            self._split_walk_tokens = max(self._split_walk_tokens or 0, *tops)
+
     def _captures(self, spec: CGSlotSpec) -> bool:
         # one-token rows take the decode kernel, which every backend captures;
         # a longer row takes the prefill kernel the backend can capture, whose
         # cost may grow with that row
-        return spec.max_row_tokens <= 1 or self._kernels.uncapturable_prefill(spec.max_row_tokens) is None
+        return spec.max_row_tokens <= 1 or self._kernels.uncapturable_prefill(
+            spec.max_row_tokens, self._prefill_rows(spec), self._split_walk_tokens,
+        ) is None
+
+    def _prefill_rows(self, spec: CGSlotSpec) -> int:
+        """How many rows the prefill kernel of a capture of ``spec`` plans, as
+        `_get_wrapper` builds it: a split walk's prefill half
+        (`GDNMixedWrapper.prefill_rows`), otherwise the bucket's rows."""
+        split = self._splits.get(spec.bucket.graph_walk)
+        if split is not None:
+            return GDNMixedWrapper.prefill_rows(split.max_prefill_rows(self._max_rows_in_combined, spec.bs))
+        return spec.bs
 
     def cleanup(self):
         self._cg_wrappers.clear()
@@ -512,5 +555,6 @@ class GDNManager(LinearAttnManager):
         self._eager_wrappers.clear()
         self._current.clear()
         self._split_rows.clear()
+        self._split_walk_tokens = None
         self._checkpoints = None
 

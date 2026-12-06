@@ -777,11 +777,20 @@ at 27B TP4 on H200: 151 against 169) and gains at 4B on B300 (372 against 353); 
 c=4 up it makes no difference.
 
 On AMD GPUs the gated DeltaNet layers run AITER's kernels (``linear_attn.backend:
-auto``): FlyDSL decode and a chunked prefill, captured for prefill buckets up to
-``linear_attn.max_captured_prefill_tokens`` (512 by default) on a chunk schedule
-fixed per bucket (a sequential kernel where the chunked stages don't serve it: other
-head dims, fp16 activations, or a bucket of more rows than ``gdn_state`` has slots);
-text and vision prefill buckets above that run eagerly. Prefix
+auto``): FlyDSL decode and a chunked prefill, captured on a chunk schedule fixed per
+bucket for every text-prefill and mixed bucket up to the step budget (2048 tokens by
+default, so the model's 2176-8192 rungs, which no text step fills, stay eager) and for a
+vision bucket no longer than that. While chunking is on, the 4096-token vision buckets
+run eagerly: on
+Qwen3.5-35B-A3B capturing its three added 36-103 s to a cold start and served text no
+faster. Where the chunked stages don't serve a
+bucket (other head dims, fp16 activations, or more rows than ``gdn_state`` has slots),
+it captures a sequential kernel instead, up to 512 tokens; larger ones run eagerly.
+``linear_attn.max_captured_prefill_tokens`` sets one bound for both kernels, so setting
+it also caps the chunked kernel's buckets. Where the sequential kernel serves and steps
+are host-bound, as on a MoE, a bound past 512 can pay: on Qwen3.5-35B-A3B the sequential
+kernel captured to 2048 gave +5.6% c16 and +4.6% c64 tok/s (one boot each, measured before
+the chunked capture, which serves that model now). Prefix
 caching is off for these layers on AMD GPUs: AITER's kernels keep no state checkpoints,
 so the recurrent pool keeps no snapshot slots and the node's caches stay shut. Their steps
 don't split over SP ranks either: AITER's prefill updates the state pool in place only

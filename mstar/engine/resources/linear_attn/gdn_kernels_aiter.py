@@ -11,7 +11,10 @@ gathered, transposed or scattered:
   (``AiterCapturedChunkedPrefill``), where its stages serve the geometry (K = V
   = 128 on gfx942/gfx950). Elsewhere ``fused_rearrange_sigmoid_gated_delta_rule``,
   which walks each row's tokens in turn: no host schedule, but its cost grows
-  with the longest row. Buckets past ``max_captured_prefill_tokens`` stay eager.
+  with the longest row, so by default its buckets past 512 tokens stay eager.
+  The chunked kernel's default bound is the longest bucket a mixed step's
+  walks replay (``max_captured_prefill_tokens`` sets one bound for both
+  kernels).
 - decode: FlyDSL's ``flydsl_gdr_decode``, or the sequential kernel above where
   FlyDSL cannot serve the geometry or the scale.
 
@@ -42,12 +45,23 @@ from mstar.platforms.compile import compiled
 
 logger = logging.getLogger(__name__)
 
-# The largest prefill capture bucket. The sequential kernel's cost grows with
-# the bucket's longest row (~1.8 us per token per layer on MI300X) while an
-# eager step is host-bound and nearly flat in length; on Qwen3.5 a captured
-# 1024-token bucket beat eager prefill on 0.8B but not on 9B. The captured
-# chunked kernel has no such slope; the bound keeps the set of captured buckets
-# as it was, and deployments can raise it.
+# The largest prefill bucket the sequential kernel captures unless the
+# deployment sets ``max_captured_prefill_tokens``. Its cost grows with the
+# bucket's longest row (~1.8 us per token per layer on MI300X) while an eager
+# step is host-bound and nearly flat in length; on Qwen3.5 a captured
+# 1024-token bucket beat eager prefill on 0.8B but not on 9B. Where steps are
+# host-bound, as on a MoE, an explicit ``max_captured_prefill_tokens`` can pay
+# off on it too: the sequential kernel captured to 2048 on Qwen3.5-35B-A3B gave
+# +5.6% c16 and +4.6% c64 tok/s (one boot each, before the chunked capture
+# served that model). A set bound also caps the chunked kernel's buckets. That
+# kernel has no such slope, so by default it takes every bucket a step of a
+# mixed step's walks replays (Qwen3.5's mixed and prefill_text, up to the
+# 2048-token step budget): past 512 tokens those would run eagerly and
+# host-bound, and every decoding row in a mixed step waits on them. Longer
+# buckets, which no text step fills or a media prompt prefilled whole does,
+# stay eager: on Qwen3.5-35B-A3B its three 4096-token vision buckets added
+# 36-103 s to a cold start and served text no faster. With no mixed step
+# known, the chunked kernel keeps 512 too.
 DEFAULT_MAX_CAPTURED_PREFILL_TOKENS = 512
 
 # Chunk length of AITER's chunked kernels; their HIP and FlyDSL stages are
@@ -110,7 +124,7 @@ class AiterGDNKernels(GDNKernels):
         state_dtype: torch.dtype,
         sm_scale: float | None,
         qk_l2norm: bool,
-        max_captured_prefill_tokens: int,
+        max_captured_prefill_tokens: int | None,
         flydsl_decode: bool,
         chunked_capture: bool = False,
         pool_rows: int | None = None,
@@ -121,6 +135,8 @@ class AiterGDNKernels(GDNKernels):
             sm_scale if sm_scale is not None else geometry.head_k_dim ** -0.5
         )
         self.qk_l2norm = qk_l2norm
+        # the deployment's bound for both captured prefill kernels; None for
+        # each kernel's default (`captured_prefill_bound`)
         self.max_captured_prefill_tokens = max_captured_prefill_tokens
         self.flydsl_decode = flydsl_decode
         # whether a captured prefill bucket may run the chunked kernel
@@ -172,10 +188,6 @@ class AiterGDNKernels(GDNKernels):
                 f"multiple of 32, got K={k} V={v}"
             )
 
-        bound = config.max_captured_prefill_tokens
-        if bound is None:
-            bound = DEFAULT_MAX_CAPTURED_PREFILL_TOKENS
-
         reason = cls._flydsl_decode_unsupported(config, geometry, state_dtype, device)
         if reason is not None:
             logger.info(
@@ -192,7 +204,7 @@ class AiterGDNKernels(GDNKernels):
             state_dtype=state_dtype,
             sm_scale=config.sm_scale,
             qk_l2norm=config.qk_l2norm,
-            max_captured_prefill_tokens=bound,
+            max_captured_prefill_tokens=config.max_captured_prefill_tokens,
             flydsl_decode=reason is None,
             chunked_capture=chunked is None,
             pool_rows=pool_rows,
@@ -247,14 +259,36 @@ class AiterGDNKernels(GDNKernels):
 
     # Kernel objects
 
-    def uncapturable_prefill(self, num_tokens: int) -> str | None:
-        if num_tokens <= self.max_captured_prefill_tokens:
+    def uncapturable_prefill(self, num_tokens: int, rows: int, split_walk_tokens: int | None) -> str | None:
+        bound = self.captured_prefill_bound(rows, split_walk_tokens)
+        if num_tokens <= bound:
             return None
-        return (
-            f"a {num_tokens}-token GDN prefill bucket is past the captured "
-            f"bound of {self.max_captured_prefill_tokens} "
-            "(linear_attn.max_captured_prefill_tokens)"
-        )
+        if self.max_captured_prefill_tokens is not None:
+            whose = f"the captured bound of {bound}"
+        elif not self.captures_chunked(rows):
+            whose = f"the sequential kernel's captured bound of {bound}"
+        elif bound != split_walk_tokens:
+            whose = f"the chunked kernel's captured bound of {bound}, which no mixed step's bucket raises"
+        else:
+            whose = f"the chunked kernel's captured bound of {bound}, the longest bucket a mixed step's walks replay"
+        return f"a {num_tokens}-token GDN prefill bucket is past {whose} (linear_attn.max_captured_prefill_tokens)"
+
+    def captured_prefill_bound(self, rows: int, split_walk_tokens: int | None) -> int:
+        """The most tokens a captured prefill bucket whose steps plan ``rows``
+        rows may hold. The deployment's bound holds for both kernels. Without
+        one, a bucket the chunked kernel serves is bounded by
+        ``split_walk_tokens``, the longest bucket a step of a split's walks
+        replays (a mixed step's and its prompts' own, up to the step budget;
+        `GDNManager.note_capture_buckets`): every such bucket captures, and a
+        longer one, which no text step fills or a media prompt prefilled whole
+        does, runs eagerly. It never drops below 512
+        (`DEFAULT_MAX_CAPTURED_PREFILL_TOKENS`), which is the bound with no
+        split walk known and for a bucket the sequential kernel serves."""
+        if self.max_captured_prefill_tokens is not None:
+            return self.max_captured_prefill_tokens
+        if self.captures_chunked(rows) and split_walk_tokens is not None:
+            return max(split_walk_tokens, DEFAULT_MAX_CAPTURED_PREFILL_TOKENS)
+        return DEFAULT_MAX_CAPTURED_PREFILL_TOKENS
 
     def chunked_prefill(self) -> GDNPrefillKernel:
         return AiterChunkedPrefill(self)
@@ -262,19 +296,20 @@ class AiterGDNKernels(GDNKernels):
     def captured_prefill(
         self, bs: int, num_tokens: int, rows: int | None = None,
     ) -> GDNPrefillKernel:
-        if self.chunked_capture and self.chunked_capture_fits(bs if rows is None else rows):
+        if self.captures_chunked(bs if rows is None else rows):
             return AiterCapturedChunkedPrefill(self, num_tokens=num_tokens)
         return AiterSequentialPrefill(self, bs=bs, num_tokens=num_tokens)
 
-    def chunked_capture_fits(self, rows: int | None) -> bool:
-        """Whether a captured bucket whose steps plan ``rows`` rows fits the
-        chunked kernel's pool check. AITER 0.1.25's hidden-state stage requires
+    def captures_chunked(self, rows: int) -> bool:
+        """Whether a captured bucket whose steps plan ``rows`` rows runs the
+        chunked kernel: where its stages serve (``chunked_capture``) and the
+        rows pass its pool check. AITER 0.1.25's hidden-state stage requires
         ``initial_state.size(0) >= rows``, padding rows included, although
         they all address the sink, so a bucket of more rows than the pool has
         slots runs the sequential kernel. (A layer's state also has the
         snapshot slots after them where the engine opens the prefix cache,
         which this bound leaves out.)"""
-        return rows is not None and self.pool_rows is not None and rows <= self.pool_rows
+        return self.chunked_capture and self.pool_rows is not None and rows <= self.pool_rows
 
     def decode(self, bs: int | None) -> GDNDecodeKernel:
         if self.flydsl_decode:
