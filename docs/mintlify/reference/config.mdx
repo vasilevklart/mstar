@@ -149,7 +149,7 @@ Each declaration in a model's `declare_state` becomes a resource. A deployment t
 <a id="resource-dtype"></a>
 
 <Accordion title="How each resource picks its dtype">
-A KV cache, attention, LoRA pool or recurrent state resolves one dtype at load. A cache or pool stores in it, and an attention plans its kernel in it. The engine takes the first of:
+A KV cache, attention, LoRA pool or recurrent state resolves one dtype at load. A cache or pool stores in it, and an attention plans its kernel in it. The kernel reads the pages in that dtype, so an attention that declares a dtype other than its pages' fails at load. The engine takes the first of:
 
 1. The dtype the resource declares: an entry’s `TensorType` or `KVEntry` dtype, a config’s or `LoraSpec`’s `dtype`, or the YAML `dtype` key.
 2. For an attention or cross-attention, the dtype of the KV cache it reads, since its kernel is planned against those pages.

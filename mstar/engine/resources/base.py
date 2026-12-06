@@ -82,6 +82,8 @@ class EngineResourceInfo:
     compute_dtype: torch.dtype | None = None
     # each of its nodes' resolved dtype, to name them when there is no common one
     node_dtypes: "Mapping[str, torch.dtype | None]" = field(default_factory=dict)
+    # each spec in `dependencies`' ``compute_dtype``, by resource key: what it stores in when it declares no dtype
+    dependency_compute_dtypes: "Mapping[str, torch.dtype | None]" = field(default_factory=dict)
     # Whether this logical resource has consumers in another worker instance.
     needs_remote_transfer: bool = True
     # this resource's local nodes

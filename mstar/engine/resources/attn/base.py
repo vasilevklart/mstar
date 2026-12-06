@@ -45,6 +45,7 @@ from mstar.engine.resources.sequence_shard import (
 from mstar.platforms import current_platform
 
 if TYPE_CHECKING:
+    from mstar.engine.resources.attn.config import CrossAttentionSpec
     from mstar.engine.resources.context_parallel import (
         ContextParallel,
         ContextParallelWrapper,
@@ -198,7 +199,7 @@ def refuse_kernel_dtype(dtype: torch.dtype, backend: AttnBackend, resource_key: 
         raise ValueError(
             f"attention {resource_key!r} is planned in {dtype}, but the {backend.value} backend "
             "has kernels for float16 and bfloat16 only; set `dtype` (bfloat16 or float16) on "
-            "the attention or on its KV cache"
+            "its KV cache"
         )
 
 
@@ -335,10 +336,25 @@ class AttentionManager(AttentionResource):
                 )
 
     @staticmethod
-    def _planned_dtype(spec: AttentionSpec, info: EngineResourceInfo, kv_config) -> torch.dtype:
-        # planned against the pages, so the cache's dtype before the nodes'
-        declared = spec.config.dtype if spec.config.dtype is not None else kv_config.dtype
-        return info.resolve_dtype(declared, spec.resource_key)
+    def _planned_dtype(spec: "AttentionSpec | CrossAttentionSpec", info: EngineResourceInfo, kv_config) -> torch.dtype:
+        """The dtype an attention or cross-attention plans its kernel in: its KV cache's, since its kernels read the
+        pages in the dtype they plan q in. A dtype the attention declares must be the cache's."""
+        # a cache that declares none stores in its own nodes' common dtype, as `KVManager.build` resolves it
+        pages = (
+            kv_config.dtype if kv_config.dtype is not None
+            else info.dependency_compute_dtypes.get(spec.config.kv_cache)
+        )
+        if spec.config.dtype is None:
+            return info.resolve_dtype(pages, spec.resource_key)
+        dtype = info.resolve_dtype(spec.config.dtype, spec.resource_key)
+        # with no common dtype, the cache's own build refuses
+        if pages is not None and dtype != pages:
+            raise ValueError(
+                f"attention {spec.resource_key!r} declares dtype {dtype}, and KV {spec.config.kv_cache!r} stores its "
+                f"pages in {pages}, which its kernels would read as {dtype}; drop the attention's dtype, or set the "
+                "cache's"
+            )
+        return dtype
 
     @classmethod
     def build(cls, spec: AttentionSpec, info: EngineResourceInfo):

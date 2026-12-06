@@ -9,7 +9,7 @@ from mstar.communication.tensors import LocalTransferEngine
 from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import AttentionConfig, AttentionSpec, KVSpec
-from mstar.engine.resources.attn.config import AttnBackend
+from mstar.engine.resources.attn.config import AttnBackend, CrossAttentionConfig, CrossAttentionSpec
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.resources.sampler.config import SamplerSpec
@@ -124,6 +124,58 @@ def test_yaml_sets_the_kv_dtype_per_resource_key():
     assert _dtypes(_Model(torch.float32, {"inherit"}), config) == (
         torch.bfloat16, torch.bfloat16,
     )
+
+
+@pytest.mark.parametrize(("kv_dtype", "node"), [(torch.bfloat16, torch.float32), (None, torch.bfloat16)],
+                         ids=["declared-pool", "node-pool"])
+def test_an_attention_dtype_other_than_its_pages_is_refused_at_load(kv_dtype, node):
+    """The kernel reads the pages in the dtype it plans q in, so an fp16 attention would read bf16 pages as fp16."""
+    model = _Model(node, {"inherit"}, kv_dtype=kv_dtype)
+    with pytest.raises(ValueError, match=r"attention 'attn' declares dtype torch.float16, and KV 'kv' stores its "
+                                         r"pages in torch.bfloat16"):
+        _build(model, {"resources": {"attn": {"dtype": "float16"}}})
+    assert _dtypes(model, {"resources": {"attn": {"dtype": "bfloat16"}}}) == (torch.bfloat16, torch.bfloat16), (
+        "the pages' own dtype, declared again"
+    )
+
+
+class _CrossModel(_Model):
+    """`_Model` with cross-attention over its KV cache."""
+
+    def get_node_resources(self):
+        kv, _ = super().get_node_resources()
+        config = CrossAttentionConfig(kv_cache="kv", backend=AttnBackend.FLASHINFER)
+        return [kv, CrossAttentionSpec(resource_key="attn", nodes=self._nodes, config=config)]
+
+
+class _SplitNodesModel(_Model):
+    """`_Model` whose KV cache serves only its bf16 node, and whose attention serves ``attn_nodes``."""
+
+    def __init__(self, attn_nodes):
+        super().__init__(torch.bfloat16, {"inherit"} | attn_nodes)
+        self._attn_nodes = attn_nodes
+
+    def get_node_resources(self):
+        kv, attn = super().get_node_resources()
+        kv.nodes, attn.nodes = {"inherit"}, self._attn_nodes
+        return [kv, attn]
+
+
+@pytest.mark.parametrize("attn_nodes", [{"inherit", "fp16"}, {"fp16"}], ids=["wider", "disjoint"])
+def test_an_attention_over_other_nodes_than_its_cache_plans_in_the_cache_s_dtype(attn_nodes):
+    """A cache that declares no dtype stores in its own nodes', whatever the attention's nodes compute in."""
+    model = _SplitNodesModel(attn_nodes)
+    with pytest.raises(ValueError, match=r"attention 'attn' declares dtype torch.float16, and KV 'kv' stores its "
+                                         r"pages in torch.bfloat16"):
+        _build(model, {"resources": {"attn": {"dtype": "float16"}}})
+    for config in ({"resources": {"attn": {"dtype": "bfloat16"}}}, None):
+        assert _dtypes(model, config) == (torch.bfloat16, torch.bfloat16)
+
+
+def test_a_cross_attention_dtype_other_than_its_pages_is_refused_at_load():
+    with pytest.raises(ValueError, match=r"attention 'attn' declares dtype torch.float16, and KV 'kv' stores its "
+                                         r"pages in torch.bfloat16"):
+        _build(_CrossModel(torch.bfloat16, {"inherit"}), {"resources": {"attn": {"dtype": "float16"}}})
 
 
 def test_nodes_without_a_dtype_must_declare_one():

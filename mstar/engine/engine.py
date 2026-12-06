@@ -850,11 +850,7 @@ class Engine:
                     "positions over its SP ranks and another keeps KV by head over them"
                 )
             joint_comm_group = parallel_groups.get_joint_group_for_node(first_node)
-            # Every placed node of the spec, not only this worker's, so its replicas on other
-            # workers resolve the same dtype.
-            node_dtypes = {
-                node: self._node_precisions[node].compute_dtype for node in spec.nodes if node in self._node_precisions
-            }
+            node_dtypes = self._spec_node_dtypes(spec)
             # heads over TP alone on a node whose pools place positions, and for a pool every SP rank
             # stores whole or a resource over such pools alone (`NodeResourceSpec.storage`)
             storages = (
@@ -870,6 +866,10 @@ class Engine:
                     transfer_engine_info=transfer_engine_info,
                     compute_dtype=_common_dtype(node_dtypes.values()),
                     node_dtypes=node_dtypes,
+                    dependency_compute_dtypes={
+                        key: _common_dtype(self._spec_node_dtypes(specs_by_key[key]).values())
+                        for key in spec.depends_on()
+                    },
                     needs_remote_transfer=(
                         parallel_groups.resource_needs_remote_transfer(
                             spec.nodes, relevant_nodes
@@ -3114,6 +3114,11 @@ class Engine:
         if len(first) == len(request_ids):
             return request_ids
         return first + [rid for rid in request_ids if request_walks.get(rid) in last]
+
+    def _spec_node_dtypes(self, spec: NodeResourceSpec) -> dict[str, torch.dtype | None]:
+        """The compute dtype of each of ``spec``'s nodes: every placed node, not only this worker's, so its replicas
+        on other workers resolve the same dtype."""
+        return {node: self._node_precisions[node].compute_dtype for node in spec.nodes if node in self._node_precisions}
 
     @staticmethod
     def _max_rows_in_combined(

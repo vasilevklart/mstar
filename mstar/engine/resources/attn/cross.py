@@ -6,6 +6,7 @@ import numpy as np
 import torch
 
 from mstar.engine.resources.attn.base import (
+    AttentionManager,
     AttentionWrapper,
     EagerSlotKey,
     PlanCacheKey,
@@ -79,11 +80,8 @@ class CrossAttentionManager(AttentionResource):
             spec.config.backend, info.device, kv_config.tokens_per_page,
         )
         kv_config.shard(info.head_shards)
-        # planned against the context pages, so their dtype before the nodes'
-        dtype = info.resolve_dtype(
-            spec.config.dtype if spec.config.dtype is not None else kv_config.dtype,
-            spec.resource_key,
-        )
+        # planned against the context pages
+        dtype = AttentionManager._planned_dtype(spec, info, kv_config)
         refuse_kernel_dtype(dtype, backend, spec.resource_key, info.device)
         if backend == AttnBackend.FLASHINFER:
             return FlashInferCrossManager(

@@ -1360,6 +1360,9 @@ kernel is planned in. The engine resolves each resource's dtype once, at load:
 3. otherwise, the dtype that every local node of the resource computes in: its autocast
    dtype if it runs under autocast, else its ``param_dtype``.
 
+The kernel reads the pages in the dtype it is planned in, so an attention or
+cross-attention that declares a ``dtype`` other than its KV cache's fails at load.
+
 If none of these gives a dtype, loading fails. This happens when one of the resource's
 nodes keeps its build dtypes without autocast (``param_dtype=None``, ``autocast=False``),
 or when the nodes compute in different dtypes. The engine never silently allocates fp32.
