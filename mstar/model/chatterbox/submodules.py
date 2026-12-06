@@ -17,7 +17,7 @@ import functools
 import logging
 import math
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -528,6 +528,16 @@ def vocoder_region(frames: int, cached: bool) -> str:
     return f"vocode_F{frames}{'_cached' if cached else ''}"
 
 
+def solve_region(frames: int) -> str:
+    """The S3Gen node's flow-solve region for a ``frames`` bucket."""
+    return f"solve_F{frames}"
+
+
+def encoder_region(tokens: int) -> str:
+    """The S3Gen node's token-encoder region for a ``tokens`` bucket."""
+    return f"encode_T{tokens}"
+
+
 @dataclass
 class _ChunkPlan:
     """What one request needs from the current step, planned with every draw
@@ -565,15 +575,21 @@ class S3GenSubmodule(NodeSubmodule):
     from the checkpoint's built-in voice or from the request's reference clip,
     computed on first use and cached per voice.
 
-    The vocoder replays a piecewise region per ``vocoder_buckets`` entry,
-    ``(frames, with the held-back excitation)``: HiFT up to its output
-    spectrum (``HiFTGenerator.spectrum``), the call's mel and excitation
-    padded to the bucket and masked past its frames, so the trimmed result is
-    the exact-length call's (to float rounding) and an utterance's last chunk,
-    whose length is its own, replays too. The engine's capture plan sizes and
-    captures them at startup beside every other graph. A call no captured
-    region holds (past the longest bucket, left out of the plan, or on a
-    device without graphs) runs the vocoder eagerly at its own length.
+    Each S3Gen stage replays the node's piecewise regions, which the engine's
+    capture plan sizes and captures at startup beside every other graph: the
+    flow solve one per ``solve_buckets`` frame count and the token encoder one
+    per ``encoder_buckets`` token count, each at every ``graph_rows`` row
+    count, the batch's rows, frames and tokens padded behind a zero mask or
+    length; the vocoder one per ``vocoder_buckets`` entry, ``(frames, with the
+    held-back excitation)``, HiFT up to its output spectrum
+    (``HiFTGenerator.spectrum``) with the call's mel and excitation padded to
+    the bucket and masked past its frames, so an utterance's last chunk,
+    whose length is its own, replays too. Padding is invisible to the valid
+    frames, so a replay's trimmed result is the exact call's (to float
+    rounding). A call replays the smallest captured region that holds it; one
+    none holds (past the largest bucket, more rows than any capture, left out
+    of the plan, a solve at a step count of its own, or a device without
+    graphs) runs eagerly at its own shape.
     """
 
     disable_torch_compile = True
@@ -581,6 +597,7 @@ class S3GenSubmodule(NodeSubmodule):
     def __init__(
         self, s3gen: nn.Module, s3_tokenizer: nn.Module, config: ChatterboxConfig,
         builtin_voice, watermarker=None, vocoder_buckets: Sequence[tuple[int, bool]] = (),
+        solve_buckets: Sequence[int] = (), encoder_buckets: Sequence[int] = (), graph_rows: Sequence[int] = (1,),
     ):
         super().__init__()
         self.s3gen = s3gen
@@ -590,6 +607,12 @@ class S3GenSubmodule(NodeSubmodule):
         self.watermarker = watermarker
         # smallest first, the order a call takes the first that holds it in
         self.vocoder_buckets = sorted((int(frames), bool(cached)) for frames, cached in vocoder_buckets)
+        self.solve_buckets = sorted(int(frames) for frames in solve_buckets)
+        self.encoder_buckets = sorted(int(tokens) for tokens in encoder_buckets)
+        # the row counts the solve and encoder regions capture
+        self.graph_rows = sorted(int(rows) for rows in graph_rows)
+        # the step count the solve regions run, a request's unless it asks for its own
+        self.solve_steps = int(config.generation.n_cfm_timesteps)
         self.cache = VoiceCache(config.voice_cache_size)
         s3 = config.s3gen
         self.frames_per_token = s3.token_mel_ratio
@@ -828,10 +851,98 @@ class S3GenSubmodule(NodeSubmodule):
             group = [i for i in pending if n_timesteps[i] == steps]
             mels = self.s3gen.tokens_to_mel_rows(
                 [rows[i] for i in group], n_timesteps=steps, frame_bucket=self.frame_bucket,
+                encoder=functools.partial(self._encode, runners), solve=functools.partial(self._flow_solve, runners),
             )
             for i, mel in zip(group, mels, strict=True):
                 outputs[i] = self._emit_chunk(plans[i], mel, held, i, runners)
         return outputs
+
+    # -- the regions -----------------------------------------------------------
+
+    @staticmethod
+    def _smallest_region(
+        runners: Mapping[str, Any], regions: Iterable[tuple[int, str]], length: int, rows: int,
+    ) -> tuple[int, Any] | None:
+        """``(bucket, runner)`` of the smallest captured region, of ``(bucket,
+        label)`` pairs in ascending order, that holds ``length`` at ``rows``
+        rows, as CosyVoice3's ``_replay`` picks its window; None when none
+        does (past the largest bucket, more rows than any capture, left out
+        of the plan, or a device without graphs)."""
+        for bucket, label in regions:
+            runner = runners.get(label)
+            if bucket >= length and runner is not None and runner.can_run(rows):
+                return bucket, runner
+        return None
+
+    def _encode(
+        self, runners: Mapping[str, Any], tokens: torch.Tensor, lens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The flow's token encoder over one right-padded batch, replayed from
+        the smallest captured token bucket that holds it at its row count; the
+        tokens past each row's length are zeroed and masked, so its frames are
+        the exact-length call's, and they come back padded to the bucket.
+        Eagerly at its own length when no region holds it."""
+        rows, length = tokens.shape
+        found = self._smallest_region(runners, ((b, encoder_region(b)) for b in self.encoder_buckets), length, rows)
+        if found is None:
+            return self.s3gen.flow_encoder(tokens, lens)
+        bucket, runner = found
+        out = runner.run(
+            static_inputs={"tokens": nn.functional.pad(tokens, (0, bucket - length)), "lens": lens}, real_bs=rows,
+        )
+        return out["mu"], out["masks"]
+
+    def _flow_solve(
+        self, runners: Mapping[str, Any], mu: torch.Tensor, mask: torch.Tensor, spks: torch.Tensor,
+        cond: torch.Tensor, noise: torch.Tensor, n_timesteps: int,
+    ) -> torch.Tensor:
+        """``S3Gen.solve`` over one padded batch, replayed from the smallest
+        captured frame bucket that holds it at its row count, its frames
+        padded behind a zero mask and cut off the result. The regions run the
+        default step count; a request asking for its own solves eagerly, as
+        does a batch no region holds."""
+        rows, frames = mu.shape[0], mu.shape[-1]
+        found = None
+        if n_timesteps == self.solve_steps:
+            found = self._smallest_region(runners, ((b, solve_region(b)) for b in self.solve_buckets), frames, rows)
+        if found is None:
+            return self.s3gen.solve(mu, mask, spks, cond, noise, n_timesteps)
+        bucket, runner = found
+        pad = (0, bucket - frames)
+        statics = {
+            "mu": nn.functional.pad(mu, pad), "mask": nn.functional.pad(mask, pad), "spks": spks,
+            "cond": nn.functional.pad(cond, pad), "noise": nn.functional.pad(noise, pad),
+        }
+        return runner.run(static_inputs=statics, real_bs=rows).get_view("mel")[..., :frames].clone()
+
+    def _solve_capture(self, call: PiecewiseCallInputs) -> dict[str, torch.Tensor]:
+        inputs = call.static_inputs
+        mel = self.s3gen.solve(
+            inputs["mu"], inputs["mask"], inputs["spks"], inputs["cond"], inputs["noise"], self.solve_steps,
+        )
+        return {"mel": mel}
+
+    def _solve_static_inputs(self, shape: PiecewiseCaptureShape, frames: int, device) -> dict[str, torch.Tensor]:
+        n_mel, dtype = self.config.s3gen.output_size, self.s3gen.dtype
+        return {
+            "mu": torch.zeros(shape.bs, n_mel, frames, dtype=dtype, device=device),
+            # every frame valid until a call writes its own mask
+            "mask": torch.ones(shape.bs, 1, frames, dtype=dtype, device=device),
+            "spks": torch.zeros(shape.bs, n_mel, dtype=dtype, device=device),
+            "cond": torch.zeros(shape.bs, n_mel, frames, dtype=dtype, device=device),
+            "noise": torch.zeros(shape.bs, n_mel, frames, dtype=dtype, device=device),
+        }
+
+    def _encoder_capture(self, call: PiecewiseCallInputs) -> dict[str, torch.Tensor]:
+        mu, masks = self.s3gen.flow_encoder(call.static_inputs["tokens"], call.static_inputs["lens"])
+        return {"mu": mu, "masks": masks}
+
+    def _encoder_static_inputs(self, shape: PiecewiseCaptureShape, tokens: int, device) -> dict[str, torch.Tensor]:
+        return {
+            "tokens": torch.zeros(shape.bs, tokens, dtype=torch.long, device=device),
+            # every row its whole bucket until a call writes its own lengths
+            "lens": torch.full((shape.bs,), tokens, dtype=torch.long, device=device),
+        }
 
     # -- the vocoder's regions -------------------------------------------------
 
@@ -845,12 +956,12 @@ class S3GenSubmodule(NodeSubmodule):
         does."""
         frames = mel.shape[-1]
         cached = cache is not None and cache.shape[-1] > 0
-        for bucket, with_cache in self.vocoder_buckets:
-            runner = runners.get(vocoder_region(bucket, with_cache))
-            if with_cache == cached and bucket >= frames and runner is not None and runner.can_run(1):
-                break
-        else:
+        regions = ((bucket, vocoder_region(bucket, cached)) for bucket, with_cache in self.vocoder_buckets
+                   if with_cache == cached)
+        found = self._smallest_region(runners, regions, frames, 1)
+        if found is None:
             return self.s3gen.vocoder.spectrum(mel, phase, harmonic, cache)
+        bucket, runner = found
         pad = bucket - frames
         samples = frames * self.samples_per_frame
         statics = {
@@ -895,13 +1006,30 @@ class S3GenSubmodule(NodeSubmodule):
     def get_piecewise_accelerator_graph_configs(
         self, device: torch.device, autocast_dtype: torch.dtype, tp_world_size: int = 1, **kwargs: Any,
     ) -> dict[str, PiecewiseAcceleratorGraphConfig]:
-        """One region per vocoder bucket, one request each, largest first, as
-        CosyVoice3's: regions share the node's pool, and a smaller capture
-        reuses the blocks a larger one freed. The vocoder holds no engine
-        resource, so the regions declare no step."""
+        """A region per flow-solve frame bucket and per token-encoder bucket,
+        each captured at every row count a batch is padded to, and per vocoder
+        bucket, one request each. Each stage's largest first, as CosyVoice3's:
+        regions share the node's pool, and a smaller capture reuses the blocks
+        a larger one freed. S3Gen holds no engine resource, so the regions
+        declare no step."""
         del autocast_dtype, tp_world_size, kwargs
-        return {
-            vocoder_region(frames, cached): PiecewiseBatchedConfig(
+        regions: dict[str, PiecewiseAcceleratorGraphConfig] = {}
+        for frames in reversed(self.solve_buckets):
+            regions[solve_region(frames)] = PiecewiseBatchedConfig(
+                capture_fn=self._solve_capture,
+                make_static_inputs=functools.partial(self._solve_static_inputs, frames=frames, device=device),
+                seq_len=frames,
+                capture_batch_sizes=list(self.graph_rows),
+            )
+        for tokens in reversed(self.encoder_buckets):
+            regions[encoder_region(tokens)] = PiecewiseBatchedConfig(
+                capture_fn=self._encoder_capture,
+                make_static_inputs=functools.partial(self._encoder_static_inputs, tokens=tokens, device=device),
+                seq_len=tokens,
+                capture_batch_sizes=list(self.graph_rows),
+            )
+        for frames, cached in reversed(self.vocoder_buckets):
+            regions[vocoder_region(frames, cached)] = PiecewiseBatchedConfig(
                 capture_fn=self._vocoder_capture,
                 make_static_inputs=functools.partial(
                     self._vocoder_static_inputs, frames=frames, cached=cached, device=device,
@@ -909,8 +1037,7 @@ class S3GenSubmodule(NodeSubmodule):
                 seq_len=frames,
                 capture_batch_sizes=[1],
             )
-            for frames, cached in reversed(self.vocoder_buckets)
-        }
+        return regions
 
     # -- engine entry points ---------------------------------------------------
 

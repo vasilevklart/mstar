@@ -451,21 +451,27 @@ class ChatterboxConfig:
     # Pad every flow solve to a multiple of this many mel frames (0 = exact
     # length). Padding is masked, so outputs stay the same up to float noise;
     # it bounds the number of distinct shapes the graph-captured (or compiled)
-    # estimator sees (graphs need a bucket; 0 becomes 64 with them on).
+    # estimator sees (graphs need a bucket; 0 becomes 64 with them on, and one
+    # finer than a token's 2 frames is refused: a solve spans whole tokens).
+    # With graphs, the solve's and the encoder's region counts grow as its
+    # inverse: 15 buckets each at 64 on English, 478 at 2, each captured at
+    # rows 1/2/4/8 at startup.
     s3gen_frame_bucket: int = 64
     # Replay the S3Gen stages from CUDA graphs, one per shape: the estimator's
     # hundreds of tiny kernels per Euler step make an eager solve launch-bound
     # (a 10-step solve of one row went from 170 ms to 45 ms on an H100, the
     # streamed first chunk from 0.22 s to 0.12 s, throughput at concurrency
-    # 8/32 up 1.8x/1.6x, WER unchanged). Rows are padded to 1/2/4/8, frames to
-    # the bucket; the built-in voice's solve shapes are captured at startup,
-    # other solve and encoder shapes on first use, and the vocoder's buckets by
-    # the engine's capture plan, as the S3Gen node's piecewise regions.
-    # Off = the eager reference path.
+    # 8/32 up 1.8x/1.6x, WER unchanged). Every stage replays the S3Gen node's
+    # piecewise regions, which the engine's capture plan captures at startup:
+    # the solve and the encoder per frame and token bucket up to the longest
+    # solve (``flow_max_tokens``; 15 buckets each on English), at rows
+    # 1/2/4/8, and the vocoder per its own buckets. A call no captured region
+    # holds runs eagerly. Off = the eager reference path.
     s3gen_graphs: bool = True
-    # Which S3Gen stages the graphs cover: the flow solve, the token encoder
-    # (rows and tokens padded to the bucket) and the vocoder (frames padded to
-    # ``s3gen_vocoder_frame_bucket``).
+    # Which S3Gen stages the graphs cover: the flow solve (frames padded to
+    # ``s3gen_frame_bucket``, at the default ``n_cfm_timesteps``), the token
+    # encoder (tokens padded to the bucket's) and the vocoder (frames padded to
+    # ``s3gen_vocoder_frame_bucket``), rows padded to a captured count.
     s3gen_graph_stages: str = "solve,encoder,vocoder"
     # Pad the vocoder's mel to a multiple of this many frames (a power of
     # two), masked, so its regions serve every streamed chunk, an utterance's

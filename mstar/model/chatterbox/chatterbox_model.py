@@ -82,7 +82,6 @@ from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import check_kv_pools_fit
 from mstar.streaming.chunk_policy import FixedChunkPolicy, ScheduledLeftContextChunkPolicy
 from mstar.streaming.topology import Connection, PartitionTopology, StreamingGraphEdge
-from mstar.utils.device import DeviceCapability
 
 logger = logging.getLogger(__name__)
 
@@ -257,9 +256,11 @@ class ChatterboxModel(Model):
                 # graphs are per shape: without a bucket every chunk length
                 # would be a capture of its own
                 self.config.s3gen_frame_bucket = 64
-        # a bucket step the vocoder's regions refuse fails the deployment here,
-        # before a worker loads anything
+        # a bucket step the S3Gen node's regions refuse fails the deployment
+        # here, before a worker loads anything
         self._vocoder_buckets()
+        self._solve_buckets()
+        self._encoder_buckets()
         self.voices_dir = Path(voices_dir) if voices_dir else None
         self.local_dir = resolve_snapshot(model_path_hf, cache_dir)
         self.tokenizer = self._build_text_tokenizer()
@@ -897,81 +898,30 @@ class ChatterboxModel(Model):
             prompt_feat=gen["prompt_feat"].to(device),
             embedding=gen["embedding"].to(device),
         )
-        if self.config.s3gen_graphs:
-            solver = s3gen.enable_graphs(**self._s3gen_graph_options())
-            if solver is not None and DeviceCapability.of(device).graph_backend is not None:
-                self._warm_solve_graphs(s3gen, solver, builtin.prompt_feat.shape[1])
         return S3GenSubmodule(
             s3gen.eval(), self._s3_tokenizer(device), self.config,
             builtin_voice=builtin, watermarker=self._watermarker(device), vocoder_buckets=self._vocoder_buckets(),
+            solve_buckets=self._solve_buckets(), encoder_buckets=self._encoder_buckets(),
+            graph_rows=_graph_rows(self.config.s3gen_max_batch_size),
         )
 
-    def _s3gen_graph_options(self) -> dict[str, Any]:
-        """``S3Gen.enable_graphs``'s arguments, from the config: the solve's
-        and the encoder's (the vocoder's graphs are the node's regions,
-        ``_vocoder_buckets``)."""
-        cfg = self.config
-        return {
-            "rows": _graph_rows(cfg.s3gen_max_batch_size),
-            "stages": tuple(stage for stage in self._graph_stages if stage != "vocoder"),
-            "token_bucket": max(1, cfg.s3gen_frame_bucket // cfg.s3gen.token_mel_ratio),
-        }
+    def _stage_on(self, stage: str) -> bool:
+        return self.config.s3gen_graphs and stage in self._graph_stages
 
     def _vocoder_buckets(self) -> list[tuple[int, bool]]:
         """The S3Gen node's vocoder regions (``vocoder_buckets``), none with
         graphs or the vocoder's stage off."""
-        if not self.config.s3gen_graphs or "vocoder" not in self._graph_stages:
-            return []
-        return vocoder_buckets(self.config)
+        return vocoder_buckets(self.config) if self._stage_on("vocoder") else []
 
-    def _graph_warmup_frames(self, prompt_frames: int) -> list[int]:
-        """Solve lengths (bucketed) the streaming chunks of the built-in voice
-        produce: prompt + 2 x (left context + chunk + look-ahead) for every
-        chunk size of the ramp. Other voices and whole-utterance solves are
-        captured on first use."""
-        cfg = self.config
-        if cfg.stream_chunk_tokens <= 0:
-            return []  # whole-utterance solves: one shape per utterance length
-        chunks = {cfg.stream_first_chunk_tokens}
-        size = cfg.stream_chunk_tokens
-        cap = max(cfg.stream_max_chunk_tokens, size)
-        while size and size <= cap:
-            chunks.add(size)
-            nxt = int(size * cfg.stream_chunk_growth) if cfg.stream_chunk_growth > 1 else cap + 1
-            if nxt <= size:
-                break
-            size = nxt
-        chunks.add(cap)
-        ratio = cfg.s3gen.token_mel_ratio
-        lookahead = cfg.s3gen.encoder.pre_lookahead_len
-        bucket = cfg.s3gen_frame_bucket
-        frames = set()
-        for chunk in chunks:
-            if chunk <= 0:
-                continue
-            total = prompt_frames + ratio * (cfg.stream_context_tokens + chunk + lookahead)
-            frames.add(-(-total // bucket) * bucket)
-        return sorted(frames)
+    def _solve_buckets(self) -> list[int]:
+        """The S3Gen node's flow-solve regions (``solve_buckets``), none with
+        graphs or the solve's stage off."""
+        return solve_buckets(self.config) if self._stage_on("solve") else []
 
-    def _warm_solve_graphs(self, s3gen, solver, prompt_frames: int) -> None:
-        frames = self._graph_warmup_frames(prompt_frames)
-        if not frames:
-            return
-        longest = max(frames)
-        n_mel = self.config.s3gen.output_size
-        device, dtype = s3gen.device, s3gen.dtype
-        gen = torch.Generator(device=device).manual_seed(0)
-        example = {
-            "mu": torch.randn(1, n_mel, longest, device=device, dtype=dtype, generator=gen),
-            "mask": torch.ones(1, 1, longest, device=device, dtype=dtype),
-            "spks": torch.randn(1, n_mel, device=device, dtype=dtype, generator=gen),
-            "cond": torch.zeros(1, n_mel, longest, device=device, dtype=dtype),
-            "noise": torch.randn(1, n_mel, longest, device=device, dtype=dtype, generator=gen),
-        }
-        captured = solver.warmup(frames, self.config.generation.n_cfm_timesteps, example)
-        logger.info(
-            "S3Gen: captured %d flow-solve graphs for %s frames x rows %s", captured, frames, list(solver.rows),
-        )
+    def _encoder_buckets(self) -> list[int]:
+        """The S3Gen node's token-encoder regions (``encoder_buckets``), none
+        with graphs or the encoder's stage off."""
+        return encoder_buckets(self.config) if self._stage_on("encoder") else []
 
     def _watermarker(self, device: str):
         from mstar.model.chatterbox.components.watermark import PerthWatermarker
@@ -1111,6 +1061,66 @@ def vocoder_buckets(cfg: ChatterboxConfig) -> list[tuple[int, bool]]:
     return [(bucket, False) for bucket in buckets if bucket <= uncached] + (
         [(bucket, True) for bucket in buckets] if cached else []
     )
+
+
+def flow_max_tokens(cfg: ChatterboxConfig) -> int:
+    """The most tokens one flow solve encodes: the longest reference prompt
+    (``max_reference_tokens``) and the window of speech tokens a chunk solves.
+    Streamed, the first chunk solves its tokens; a later one its new tokens,
+    the look-ahead held back before them and up to ``stream_context_tokens``
+    settled ones; a chunk the stream flushes, one token short of a full one,
+    adds the trailing silence. With the whole history as context
+    (``stream_context_tokens=0``) a later window grows with the utterance, so
+    none is counted and a longer solve runs eagerly. Unstreamed, an utterance
+    of up to ``stream_max_chunk_tokens`` tokens (or the first chunk's size)
+    and the trailing silence, as the vocoder's regions reach
+    (``vocoder_uncached_max_frames``); a longer one solves eagerly."""
+    from mstar.model.chatterbox.submodules import max_reference_tokens
+
+    silence = cfg.trailing_silence_tokens
+    if cfg.stream_chunk_tokens <= 0:
+        window = max(cfg.stream_max_chunk_tokens, cfg.stream_first_chunk_tokens) + silence
+    else:
+        flushed = max(silence - 1, 0)
+        schedule, chunk = _stream_ramp(cfg)
+        later = max((*schedule[1:], chunk))
+        context = max(cfg.stream_context_tokens, 0)
+        window = max(schedule[0], context + later + cfg.s3gen.encoder.pre_lookahead_len) + flushed
+    return max_reference_tokens(cfg) + window
+
+
+def _multiples(step: int, longest: int) -> list[int]:
+    return list(range(step, -(-longest // step) * step + 1, step)) if step > 0 else []
+
+
+def flow_frame_step(cfg: ChatterboxConfig) -> int:
+    """``s3gen_frame_bucket`` as the step of the flow's regions, the solve's
+    in frames and the encoder's in its tokens. A solve's frames are its
+    tokens', so, as the vocoder's step (``vocoder_buckets``), a bucket finer
+    than a token's frames is refused: most of the solve's regions could
+    never replay, and the encoder's could be no finer than a token."""
+    step, ratio = cfg.s3gen_frame_bucket, cfg.s3gen.token_mel_ratio
+    if 0 < step < ratio:
+        raise ValueError(
+            f"s3gen_frame_bucket={step} is finer than a speech token's {ratio} mel frames: a flow solve spans whole "
+            f"tokens, so only one bucket in {ratio} can hold one, yet each is a region captured at startup at every "
+            f"row count; use {ratio} or more"
+        )
+    return step
+
+
+def solve_buckets(cfg: ChatterboxConfig) -> list[int]:
+    """The flow solve's captured frame counts: every multiple of
+    ``s3gen_frame_bucket`` (``flow_frame_step``), which each solve is padded
+    to, up to the longest solve (``flow_max_tokens``' frames)."""
+    return _multiples(flow_frame_step(cfg), cfg.s3gen.token_mel_ratio * flow_max_tokens(cfg))
+
+
+def encoder_buckets(cfg: ChatterboxConfig) -> list[int]:
+    """The token encoder's captured token counts: every multiple of the frame
+    bucket's tokens (``flow_frame_step``; so the frames it returns are a solve
+    bucket) up to the longest solve's tokens (``flow_max_tokens``)."""
+    return _multiples(flow_frame_step(cfg) // cfg.s3gen.token_mel_ratio, flow_max_tokens(cfg))
 
 
 def _parse_dtype(name: str) -> torch.dtype:

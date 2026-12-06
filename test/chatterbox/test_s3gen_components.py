@@ -279,22 +279,19 @@ def test_vocoder_noise_hoisting_is_exact(pair):
 
 
 def test_encoder_padding_leaves_valid_rows_unchanged(pair):
-    """Rows and tokens padded to a bucket (what the encoder graphs do) give the
-    same encoder output on the valid rows and frames."""
-    from mstar.model.chatterbox.components.s3gen_graphs import EncoderGraphs
-
+    """Rows and tokens padded to a bucket, as an encoder region replays a
+    batch (zero tokens past each length, rows of length zero), give the same
+    encoder output on the valid rows and frames."""
     variant, (ref, mine, ref_dict, mine_ref, n_steps) = pair
     prompt = mine_ref.prompt_tokens[0]
     rows = [torch.cat([prompt, _tokens(mine_ref)[0][:n]]) for n in (13, 7, 21)]
     lens = torch.tensor([r.numel() for r in rows])
     tokens = torch.nn.utils.rnn.pad_sequence(rows, batch_first=True)
+    bucket = -(-tokens.shape[1] // 32) * 32
     with torch.no_grad():
         exact_mu, exact_mask = mine.flow_encoder(tokens, lens)
-        padded = EncoderGraphs(mine.flow_encoder, rows=(1, 2, 4, 8), token_bucket=32).pad(
-            {"tokens": tokens, "lens": lens}, (),
-        )
-        assert padded["tokens"].shape[0] == 4 and padded["tokens"].shape[1] % 32 == 0
-        mu, mask = mine.flow_encoder(padded["tokens"], padded["lens"])
+        padded = torch.nn.functional.pad(tokens, (0, bucket - tokens.shape[1], 0, 1))
+        mu, mask = mine.flow_encoder(padded, torch.nn.functional.pad(lens, (0, 1)))
     for i, n in enumerate(lens.tolist()):
         diff = (mu[i, :, : 2 * n] - exact_mu[i, :, : 2 * n]).abs().max().item()
         assert diff < 1e-4, f"row {i}: {diff}"
@@ -302,19 +299,57 @@ def test_encoder_padding_leaves_valid_rows_unchanged(pair):
     print(f"[{variant}] bucketed encoder rows match exact")
 
 
+def _regions_on_cuda(s3gen, variant: str, **regions):
+    """The S3Gen node over ``s3gen``, its regions (``vocoder_buckets``,
+    ``solve_buckets``, ``encoder_buckets``, ``graph_rows``) captured on this
+    GPU as the engine captures them at load (no capture plan: every one).
+    Returns the node, its runners by label and the labels in the order they
+    replay."""
+    from mstar.engine.accelerator_graph_backend import get_accelerator_graph_backend
+    from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunner
+    from mstar.engine.resources.runner import StepRunner
+    from mstar.model.chatterbox.config import ChatterboxConfig
+    from mstar.model.chatterbox.submodules import S3GenSubmodule
+
+    config = ChatterboxConfig.from_variant("turbo" if VARIANTS[variant][2] else "chatterbox")
+    assert config.generation.n_cfm_timesteps == VARIANTS[variant][3]  # the step count the solve regions run
+    node = S3GenSubmodule(
+        s3gen, s3_tokenizer=None, config=config, builtin_voice=None, **regions,
+    ).requires_grad_(False)  # as the engine loads every node
+    device = torch.device("cuda", torch.cuda.current_device())
+    pool = get_accelerator_graph_backend(device).graph_pool_handle()
+    runners, replayed = {}, []
+    for label, region in node.get_piecewise_accelerator_graph_configs(device, torch.float32).items():
+        runner = PiecewiseAcceleratorGraphRunner(
+            label=label, config=region, resources={}, step_runner=StepRunner({}), device=device,
+            autocast_dtype=None, num_slots=1, memory_pool=pool,
+        )
+        runner.warmup_and_capture(None)
+        assert runner.any_graphs and not runner.dropped_shapes
+        runner.run = lambda *args, _label=label, _run=runner.run, **kwargs: replayed.append(_label) or _run(
+            *args, **kwargs)
+        runners[label] = runner
+    return node, runners, replayed
+
+
 def test_graphed_solve_matches_eager_on_cuda(pair):
-    """Replaying a captured solve gives the eager solve's mel (rows padded to
-    the captured count, frames to the bucket) and is deterministic across
-    replays. Needs a GPU; the shape bookkeeping is covered on the CPU in
-    ``test/modular``. The eager and the captured run may pick different
-    cuDNN convolution algorithms, so the two agree to about 1e-3 per frame
-    over ten Euler steps rather than bit for bit (measured 2.9e-3 max on an
-    H100, log-mel scale), which is far below the bf16 estimator's deviation."""
+    """The S3Gen node's encoder and solve regions, captured at rows 1, 2 and
+    4 as the engine captures them, give the eager batch's mel for three
+    streamed rows of different lengths (padded to four rows, to the token
+    bucket and to the frame bucket), each stage a replay of the smallest
+    bucket that holds the batch, and a replay is deterministic; with that
+    solve bucket left out, the next one up, 64 frames padded behind a zero
+    mask, gives the same mel. The eager and the captured run may pick
+    different convolution algorithms, so the two agree to rounding rather
+    than bit for bit (measured 1e-5 max on an H200 and an MI300X, 2.9e-3
+    under the old per-shape graphs on an H100, log-mel scale), far below the
+    bf16 estimator's deviation."""
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device")
     import copy
 
     from mstar.model.chatterbox.components.s3gen import FlowRow
+    from mstar.model.chatterbox.submodules import encoder_region, solve_region
 
     variant, (ref, mine, ref_dict, mine_ref, n_steps) = pair
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -327,53 +362,53 @@ def test_graphed_solve_matches_eager_on_cuda(pair):
     for toks, final in ((tokens, True), (tokens[: NUM_TOKENS - 6], False), (tokens[: NUM_TOKENS - 10], False)):
         noise = torch.randn(1, 80, 2 * (gref.num_prompt_tokens + toks.numel()), device="cuda", generator=gen)
         rows.append(FlowRow(tokens=toks, ref=gref, finalize=final, noise=noise))
+    longest = gref.num_prompt_tokens + NUM_TOKENS
+    token_bucket = -(-longest // 32) * 32
+    frame_bucket = 2 * token_bucket  # the encoder returns its bucket's frames, a multiple of 64
+    # the bucket that holds the batch and the next one up: the replay picks the smaller
+    node, runners, replayed = _regions_on_cuda(
+        gpu, variant, solve_buckets=[frame_bucket, frame_bucket + 64],
+        encoder_buckets=[token_bucket, token_bucket + 32], graph_rows=[1, 2, 4],
+    )
     eager = gpu.tokens_to_mel_rows(rows, n_timesteps=n_steps, frame_bucket=64)
-    solver = gpu.enable_graphs(rows=(1, 2, 4))  # solve and encoder graphs; the vocoder's are the node's regions
-    graphed = gpu.tokens_to_mel_rows(rows, n_timesteps=n_steps, frame_bucket=64)
-    again = gpu.tokens_to_mel_rows(rows, n_timesteps=n_steps, frame_bucket=64)
-    assert solver.captures == 1 and solver.replays == 2  # three rows ride the 4-row graph, then replay
-    assert gpu.encoder_graphs.captures == 1 and gpu.encoder_graphs.replays == 2
-    for a, b, c in zip(eager, graphed, again, strict=True):
-        assert a.shape == b.shape
-        diff = (a - b).abs().max().item()
-        x, y = a.flatten() - a.mean(), b.flatten() - b.mean()
-        corr = float((x * y).sum() / (x.norm() * y.norm()))
-        print(f"[{variant}] graphed vs eager: max {diff:.3e}, log-mel corr {corr:.6f}")
-        assert diff < 2e-2 and corr > 0.99999
+
+    def graphed(regions=runners):
+        return gpu.tokens_to_mel_rows(
+            rows, n_timesteps=n_steps, frame_bucket=64, encoder=functools.partial(node._encode, regions),
+            solve=functools.partial(node._flow_solve, regions),
+        )
+
+    first, again = graphed(), graphed()
+    assert replayed == [encoder_region(token_bucket), solve_region(frame_bucket)] * 2
+    # the solve's bucket left out of the plan: the next one up replays, 64 frames padded behind a zero mask
+    replayed.clear()
+    padded = graphed({label: runner for label, runner in runners.items() if label != solve_region(frame_bucket)})
+    assert replayed == [encoder_region(token_bucket), solve_region(frame_bucket + 64)]
+    for a, b, c, d in zip(eager, first, again, padded, strict=True):
+        assert a.shape == b.shape == d.shape
+        for name, got in (("graphed", b), ("a bucket up", d)):
+            diff = (a - got).abs().max().item()
+            x, y = a.flatten() - a.mean(), got.flatten() - got.mean()
+            corr = float((x * y).sum() / (x.norm() * y.norm()))
+            print(f"[{variant}] {name} vs eager: max {diff:.3e}, log-mel corr {corr:.6f}")
+            assert diff < 2e-2 and corr > 0.99999
         assert torch.equal(b, c), "a replay must be deterministic"
 
 
 def _vocoder_regions_on_cuda(s3gen, variant: str):
-    """The S3Gen node over ``s3gen`` and its vocoder regions, captured on this
-    GPU as the engine captures them (no capture plan: every one): the buckets
-    of a streaming server of this S3Gen (``vocoder_buckets``), each also
-    without the held-back excitation, not only those a stream's first chunk
-    reaches."""
-    from mstar.engine.accelerator_graph_backend import get_accelerator_graph_backend
-    from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunner
-    from mstar.engine.resources.runner import StepRunner
+    """The S3Gen node over ``s3gen`` and its vocoder regions (``_regions_on_cuda``):
+    the buckets of a streaming server of this S3Gen (``vocoder_buckets``),
+    each also without the held-back excitation, not only those a stream's
+    first chunk reaches."""
     from mstar.model.chatterbox.chatterbox_model import vocoder_buckets
     from mstar.model.chatterbox.config import ChatterboxConfig
-    from mstar.model.chatterbox.submodules import S3GenSubmodule
 
     config = ChatterboxConfig.from_variant("turbo" if VARIANTS[variant][2] else "chatterbox")
     buckets = sorted({frames for frames, _ in vocoder_buckets(config)})
-    node = S3GenSubmodule(
-        s3gen, s3_tokenizer=None, config=config, builtin_voice=None,
-        vocoder_buckets=[(frames, cached) for frames in buckets for cached in (False, True)],
-    ).requires_grad_(False)  # as the engine loads every node
-    device = torch.device("cuda", torch.cuda.current_device())
-    pool = get_accelerator_graph_backend(device).graph_pool_handle()
-    runners = {}
-    for label, region in node.get_piecewise_accelerator_graph_configs(device, torch.float32).items():
-        runner = PiecewiseAcceleratorGraphRunner(
-            label=label, config=region, resources={}, step_runner=StepRunner({}), device=device,
-            autocast_dtype=None, num_slots=1, memory_pool=pool,
-        )
-        runner.warmup_and_capture(None)
-        assert runner.any_graphs and not runner.dropped_shapes
-        runners[label] = runner
-    return node, buckets, runners
+    node, runners, replayed = _regions_on_cuda(
+        s3gen, variant, vocoder_buckets=[(frames, cached) for frames in buckets for cached in (False, True)],
+    )
+    return node, buckets, runners, replayed
 
 
 def test_graphed_vocoder_matches_eager_on_cuda(pair):
@@ -400,17 +435,13 @@ def test_graphed_vocoder_matches_eager_on_cuda(pair):
     from mstar.model.chatterbox.components.s3gen_graphs import vocoder_bucket
     from mstar.model.chatterbox.submodules import vocoder_region
 
-    node, buckets, runners = _vocoder_regions_on_cuda(gpu, variant)
+    node, buckets, runners, replayed = _vocoder_regions_on_cuda(gpu, variant)
     step = node.config.s3gen_vocoder_frame_bucket
     cache = torch.randn(
         1, 1, node.cache_samples, device="cuda", generator=torch.Generator(device="cuda").manual_seed(5),
     )
     calls = [(mel, None), (mel[..., :65], None), (mel[..., :30], cache)]
     assert mel.shape[-1] <= buckets[-1] and 65 % step and 30 % step
-    replayed = []
-    for label, runner in runners.items():
-        runner.run = lambda *args, _label=label, _run=runner.run, **kwargs: replayed.append(_label) or _run(
-            *args, **kwargs)
 
     def vocode(m, c, spectrum=None):
         return gpu.vocode(

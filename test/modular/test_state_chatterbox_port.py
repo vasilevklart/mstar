@@ -491,7 +491,7 @@ class _BeforeThePort:
         if whole:
             # the frames the encoder keeps for the prompt and the utterance, as the old solve drew them
             full = torch.cat([ref.prompt_tokens[0], state.tokens.reshape(-1)])
-            _, masks = sub.s3gen._run_encoder(full[None], torch.tensor([full.numel()]))
+            _, masks = sub.s3gen.flow_encoder(full[None], torch.tensor([full.numel()]))
             mel_prompt = ref.num_prompt_tokens * sub.s3gen.config.token_mel_ratio
             valid = int(masks.sum())
             assert valid - mel_prompt == n * sub.frames_per_token, (
