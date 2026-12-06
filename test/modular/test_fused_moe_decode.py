@@ -79,17 +79,22 @@ def test_tuning_follows_the_gpu_name(monkeypatch):
     assert pick(torch.device("cpu")) is decode._H200
 
 
-def test_glm52_experts_have_an_h200_table_entry():
-    """GLM-5.2-FP8's experts at TP8 take the tiles swept at their shape on an H200, from the
-    kernel registry's shipped H200 table (the lookup itself is test_kernel_registry's)."""
+def _h200_entry(shape):
+    """The shipped H200 moe_decode table's fp8 entry at ``shape``."""
     import json
 
     from mstar.kernels.table import TABLE_DIR, parse_table
 
     path = TABLE_DIR / "moe_decode" / "NVIDIA_H200.json"
     (entry,) = [e for e in parse_table(json.loads(path.read_text()), "moe_decode", str(path))
-                if dict(e.shape) == {"H": 6144, "E": 256, "I": 256, "K": 8}]
-    tuning = decode._from_entry(entry)
+                if e.dtype == "float8_e4m3fn" and dict(e.shape) == shape]
+    return entry
+
+
+def test_glm52_experts_have_an_h200_table_entry():
+    """GLM-5.2-FP8's experts at TP8 take the tiles swept at their shape on an H200, from the
+    kernel registry's shipped H200 table (the lookup itself is test_kernel_registry's)."""
+    tuning = decode._from_entry(_h200_entry({"H": 6144, "E": 256, "I": 256, "K": 8}))
     assert tuning.pair_max_tokens == 8 and tuning.router == decode._H200.router
     assert decode._tiles(1, tuning) == (dict(bj=8, bk=512, bjs=32, bks=256, warps=2),
                                         dict(bn=16, bc=256, warps=8))
@@ -204,12 +209,22 @@ def _quantize(w):
 
 @pytest.fixture(scope="module")
 def layer():
-    """One TP8 rank of a GLM-5.2-shaped layer (hidden 6144), fewer experts; per-block scales
-    vary by 16x, as a checkpoint's do."""
+    """One TP8 rank of a GLM-5.2-shaped layer (hidden 6144), fewer experts."""
+    return _fp8_layer(32, 6144, 256)
+
+
+@pytest.fixture(scope="module")
+def glm53_layer():
+    """One TP4 rank of GLM-5.3-Flash's MoE: hidden 4096, 288 experts of 512, top-8."""
+    return _fp8_layer(288, 4096, 512)
+
+
+def _fp8_layer(E, H, I):
+    """Block-fp8 experts whose per-block scales vary by 16x, as a checkpoint's do, a bf16 shared
+    expert and a router."""
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
     gen = torch.Generator(device="cuda").manual_seed(0)
-    E, H, I = 32, 6144, 256
 
     def fp8(n, k):
         w = torch.randn(E, n, k, device="cuda", generator=gen) * 0.03
@@ -287,6 +302,24 @@ def test_matches_oracle_at_hidden_6144(layer, table, limit, tokens, monkeypatch,
                          swiglu_limit=limit)
     assert got.dtype == torch.bfloat16 and got.shape == x.shape
     oracle = _oracle(layer, x, topk_w, topk_ids, limit)
+    _assert_near_oracle(got, oracle, grouped=tokens > tuning.pair_max_tokens)
+
+
+@gpu
+@pytest.mark.parametrize("tokens", [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 17, 33, 64])
+def test_glm53_h200_rows_match_oracle(glm53_layer, tokens, monkeypatch, fp32_matmul):
+    """The shipped H200 table's rows for GLM-5.3-Flash's experts at TP4 (every per-pair row,
+    counts inside the last one, and the grouped path past it), held to the fp32 oracle. The rows
+    are forced, so this runs on any CUDA GPU."""
+    tuning = decode._from_entry(_h200_entry({"H": 4096, "E": 288, "I": 512, "K": 8}))
+    assert tuning.pair_max_tokens == 16
+    monkeypatch.setattr(decode, "_tuning", lambda device, shape=None: tuning)
+    torch.manual_seed(tokens)
+    x = torch.randn(tokens, 4096, device="cuda").bfloat16()
+    topk_w, topk_ids = _routing(tokens, experts=288)
+    got = decode.experts(x, *_experts(glm53_layer), topk_w, topk_ids, block_size=BLOCK,
+                         swiglu_limit=10.0)
+    oracle = _oracle(glm53_layer, x, topk_w, topk_ids, 10.0)
     _assert_near_oracle(got, oracle, grouped=tokens > tuning.pair_max_tokens)
 
 
