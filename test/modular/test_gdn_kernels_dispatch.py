@@ -86,10 +86,15 @@ def on_platform(monkeypatch):
     return use
 
 
+AITER_WHEEL_VERSION = "0.1.25+rocm7.2.manylinux.2.28"
+
+
 @pytest.fixture
 def aiter_installed(monkeypatch):
-    """The AITER strategy probes for its packages at build; pretend both exist."""
+    """The AITER strategy probes for its packages at build; pretend both exist, AITER as the release wheel the
+    captured chunked prefill was checked on."""
     monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: True)
+    monkeypatch.setattr(gdn_kernels_aiter, "_aiter_version", lambda: AITER_WHEEL_VERSION)
 
 
 def pool_spec(
@@ -588,12 +593,11 @@ def test_fp16_or_unknown_activations_capture_the_sequential_kernel(
 
 
 def test_a_captured_bucket_takes_the_sequential_kernel_where_the_chunked_stages_dont_serve(
-    on_platform, monkeypatch,
+    on_platform, aiter_installed, monkeypatch,
 ):
     """The bounded schedule is checked against FlyDSL's prepare and the HIP
     hidden-state stage: K = V = 128 on gfx942/gfx950, with flydsl."""
     cuda = torch.device("cuda")
-    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: True)
     on_platform(_Mi300x())
     assert build(device=cuda)._kernels.chunked_capture
     small = DeltaNetGeometry(num_k_heads=4, num_v_heads=8, head_k_dim=64, head_v_dim=64, conv_kernel_size=4)
@@ -612,6 +616,27 @@ def test_a_captured_bucket_takes_the_sequential_kernel_where_the_chunked_stages_
     monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: True)
     on_platform(_Mi210())
     assert not build(device=cuda)._kernels.chunked_capture
+
+
+@pytest.mark.parametrize("version", ["0.1.26", "0.1.25.post1+rocm7.2", "0.1.24+rocm7.2", None])
+def test_another_aiter_release_captures_the_sequential_kernel(
+    on_platform, aiter_installed, monkeypatch, caplog, version,
+):
+    """The bucket schedule relies on how AITER 0.1.25's stages read its private
+    schedule types, so another release, or an AITER no distribution names,
+    keeps the sequential kernel for every captured bucket, and the build says
+    why. The wheel's local version part (``+rocm7.2...``) is the same release."""
+    on_platform(_Mi300x())
+    monkeypatch.setattr(gdn_kernels_aiter, "_aiter_version", lambda: version)
+    with caplog.at_level("INFO", logger=gdn_kernels_aiter.__name__):
+        manager = build(device=torch.device("cuda"))
+    assert not manager._kernels.chunked_capture
+    captured = manager._get_wrapper("main", False, lease=lease("prefill_text", 1, 64))
+    assert type(captured._kernel) is AiterSequentialPrefill
+    assert (
+        "checked against AITER 0.1.25's stages, and the AITER here is "
+        f"{version or 'of no known release'}"
+    ) in caplog.text, caplog.text
 
 
 def test_a_bound_of_zero_leaves_decode_captured(on_platform, aiter_installed):

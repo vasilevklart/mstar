@@ -30,6 +30,7 @@ from mstar.engine.resources.linear_attn import (
     LinearAttnSpec,
     LinearAttnStep,
     LinearAttnVariant,
+    gdn_kernels_aiter,
 )
 from mstar.engine.resources.linear_attn.gdn_kernels_aiter import (
     AiterCapturedChunkedPrefill,
@@ -307,6 +308,20 @@ def test_eager_prefill_with_a_zero_span_row():
 # --- the prefills a captured bucket runs -------------------------------------------
 
 CAPTURED = {"chunked": AiterCapturedChunkedPrefill, "sequential": AiterSequentialPrefill}
+
+
+def test_aiter_is_the_release_the_chunked_capture_was_checked_on():
+    """The captured chunked prefill serves only the AITER release whose stages
+    its bucket schedule was checked against; on another, every captured bucket
+    takes the sequential kernel and the chunked cases here skip. This pins the
+    ROCm stack to that release: moving AITER fails here, so the schedule is
+    checked against the new stages (and the release bumped) rather than the
+    chunked capture going quietly."""
+    version = gdn_kernels_aiter._aiter_version()
+    assert version is not None and version.split("+")[0] == gdn_kernels_aiter._CHUNKED_CAPTURE_AITER, (
+        f"AITER {version}: the captured chunked GDN prefill is checked against "
+        f"{gdn_kernels_aiter._CHUNKED_CAPTURE_AITER}"
+    )
 
 
 def chunked_unsupported(geometry=GQA, compute_dtype=torch.bfloat16):
