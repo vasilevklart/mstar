@@ -475,17 +475,12 @@ def _capture_thrown_away(
     del graph, outputs
     # The capture made its streams' BLAS workspaces in the pool. torch 2.12 frees the capture
     # stream's as the graph goes. Before it, after a capture that never ended, and for GEMMs on
-    # another stream, they hold the pool until cleared.
-    held = kept = _pool_bytes(pool.handle, held=True)
-    if held:
-        freed = _clear_blas_workspaces(what)
+    # another stream, they hold the pool until cleared, and torch clears every stream's at once:
+    # the plan counts the ones steps make on their own (`clear_blas_workspaces`).
+    kept = _pool_bytes(pool.handle, held=True)
+    if kept:
+        torch._C._cuda_clearCublasWorkspaces()
         kept = _pool_bytes(pool.handle, held=True)
-        if freed is not None and freed > held - kept:
-            logger.warning(
-                "%s: clearing the BLAS workspaces its throwaway capture held freed %.0f MiB more, of other streams' "
-                "or threads' workspaces, which their next steps make again after the plan read free memory",
-                what, (freed - held + kept) / 2**20,
-            )
     torch.cuda.empty_cache()
     if kept:
         logger.warning(
@@ -496,83 +491,36 @@ def _capture_thrown_away(
     return None if taken is None else GraphMemory(taken, round(nodes * (executable.per_node or 0)))
 
 
-def _clear_blas_workspaces(what: str) -> int | None:
-    """Clear every BLAS workspace, so those a throwaway capture left in its
-    pool go, make again the ones this thread's stream held before, and return
-    the bytes freed in all, or None where there was no room to tell which
-    this stream held, so they went too.
+def clear_blas_workspaces(device: torch.device) -> int:
+    """Free every stream's BLAS workspaces, and return the bytes one stream's
+    take, as a scratch stream's first GEMMs make them.
 
-    torch clears its workspaces only all at once (``_cuda_clearCublasWorkspaces``),
-    and shows that one exists only by making it. So each of this stream's is
-    made before the clear, and made again after it only where making it took
-    no memory: it was held already. A warm peak leaves a held workspace out,
-    and the eager steps on this stream (``step_threads: serial``) would make it
-    again after the plan read free memory: cuBLAS's (32 MiB on H200, 128 MiB
-    on MI300X) and the Lt one where it is kept apart (on CUDA, 1 MiB by
-    default; 76 MiB for hipBLASLt). Workspaces of other streams or threads
-    are lost, and so are this stream's where there is no room to make one it
-    lacked: their steps make them again.
-    """
-    device = torch.cuda.current_device()
+    torch keeps a workspace for each thread's BLAS handle and each stream it
+    runs GEMMs on, made at the first one and freed only all at once
+    (``_cuda_clearCublasWorkspaces``): cuBLAS's (32 MiB on H200, 128 MiB on
+    MI300X), and Lt's where it is kept apart (1 MiB on CUDA before torch 2.12,
+    which shares cuBLAS's; 76 MiB for hipBLASLt). A warm peak counts none, and
+    what the sizing thread's streams hold when the plan reads free memory is
+    not what serving holds: the thread that runs steps (``knobs:
+    step_threads``) makes its own, on each stream it steps on. So the plan
+    clears them all and keeps these bytes free for each of those streams."""
+    scratch = torch.cuda.Stream(device)
     before = torch.cuda.memory_allocated(device)
-    try:
-        lt = _LtWorkspace(device)
-        made = [make for make in (torch.cuda.current_blas_handle, lt.make) if not _allocates(make, device)]
-    except torch.OutOfMemoryError:
-        # Raised on one rank only, it would leave the others waiting on its next collective.
-        torch._C._cuda_clearCublasWorkspaces()
-        logger.warning(
-            "%s: no room to tell which BLAS workspaces its eager stream held, so every stream's went with the ones "
-            "its throwaway capture held, %.0f MiB in all, and their next steps make them again after the plan read "
-            "free memory", what, (before - torch.cuda.memory_allocated(device)) / 2**20,
-        )
-        return None
+    with torch.cuda.stream(scratch):
+        _make_blas_workspaces(device)
+    made = torch.cuda.memory_allocated(device) - before
     torch._C._cuda_clearCublasWorkspaces()
-    if lt.make in made:
-        # Where torch unifies them, the Lt GEMM found cuBLAS's workspace, made or not. With none
-        # left, one made after cuBLAS's shows whether Lt keeps its own.
-        torch.cuda.current_blas_handle()
-        if not _allocates(lt.make, device):
-            made.remove(lt.make)
-        torch._C._cuda_clearCublasWorkspaces()
-    for make in made:
-        make()
-    return before - torch.cuda.memory_allocated(device)
+    return made
 
 
-def _allocates(make: Callable[[], Any], device: int) -> bool:
-    before = torch.cuda.memory_allocated(device)
-    make()
-    return torch.cuda.memory_allocated(device) > before
-
-
-class _LtWorkspace:
-    """Makes the current stream's cuBLASLt (hipBLASLt) workspace, as a GEMM on
-    the Lt backend does, with operands made up front so it allocates nothing
-    else. On CUDA the Lt GEMM uses the stream's cuBLAS workspace as its own
-    where torch unifies the two: by default from torch 2.12, and with
-    ``TORCH_CUBLASLT_UNIFIED_WORKSPACE=1`` before. Before 2.12 it also makes
-    the cuBLAS workspace, unified or not. On ROCm it also makes the thread's
-    hipBLASLt handle where there was none, which holds no memory of the
-    caching allocator.
-
-    Setting the backend makes torch log, once a process, that
-    ``preferred_blas_library`` is an experimental feature."""
-
-    def __init__(self, device: int):
-        self._a = torch.zeros(8, 8, device=device)
-        self._out = torch.empty_like(self._a)
-
-    def make(self) -> None:
-        backend = torch.backends.cuda.preferred_blas_library()
-        try:
-            torch.backends.cuda.preferred_blas_library("cublaslt")
-        except RuntimeError:
-            return  # a torch without cuBLASLt keeps no Lt workspace
-        try:
-            torch.mm(self._a, self._a, out=self._out)
-        finally:
-            torch.backends.cuda.preferred_blas_library(backend)
+def _make_blas_workspaces(device: torch.device) -> None:
+    """Make the current stream's BLAS workspaces, as its first GEMMs do: the
+    handle's, and Lt's, where torch keeps one apart, through a GEMM that adds a
+    bias, which torch runs on Lt where it can (on ROCm, where hipBLASLt is the
+    preferred backend)."""
+    torch.cuda.current_blas_handle()
+    x = torch.ones(8, 8, device=device)
+    torch.addmm(x[0], x, x)
 
 
 def _pool_bytes(pool_id, held: bool = False) -> int:
@@ -699,17 +647,24 @@ def _peak_of(run: Callable[[], Any], device: torch.device, requested: bool) -> t
     only where ``requested`` (0 otherwise), from the allocator's full stats,
     which a CPU device has none of: tests there stub the allocated readings.
     It is read after `_drain_frees`, so the baseline holds no block that the
-    forward's first allocation retires. Memory live before the forward that it
-    frees before its peak still comes off that peak, though a capture's pool
-    gets none of it back: state a step keeps for the next one should go when
-    the step ends (Qwen3.5's rope cache held a step's cos and sin, 128 bytes a
-    token each, into the next forward, which put slot 1's checked forwards up
-    to 11.25 KiB above the ones that sized decode buckets on H200)."""
+    forward's first allocation retires, and after the stream's BLAS workspaces
+    are made: a throwaway capture before a slot's checked forward may have
+    cleared them, and made in the forward they would count in its peak, though
+    the plan counts them apart (`clear_blas_workspaces`). A forward that sizes
+    a bucket needs no such care: another forward runs before it on its stream,
+    with no capture between them (`_sizing_passes`). Memory live before the
+    forward that it frees before its peak still comes off that peak, though a
+    capture's pool gets none of it back: state a step keeps for the next one
+    should go when the step ends (Qwen3.5's rope cache held a step's cos and
+    sin, 128 bytes a token each, into the next forward, which put slot 1's
+    checked forwards up to 11.25 KiB above the ones that sized decode buckets
+    on H200)."""
 
     def requested_bytes(stat: str) -> int:
         return torch.accelerator.memory_stats(device)[f"requested_bytes.all.{stat}"] if requested else 0
 
     if requested:
+        _make_blas_workspaces(device)
         _drain_frees(device)
     live, live_requested = torch.accelerator.memory_allocated(device), requested_bytes("current")
     torch.accelerator.reset_peak_memory_stats(device)

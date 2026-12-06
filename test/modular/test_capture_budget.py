@@ -32,6 +32,7 @@ from torch.distributed import ReduceOp
 
 from mstar.distributed.communication import CommGroup, JointGroups
 from mstar.engine import accelerator_graph_runner
+from mstar.engine import engine as engine_module
 from mstar.engine.accelerator_graph_backend import AcceleratorGraphPool
 from mstar.engine.accelerator_graph_config import PiecewiseBatchedConfig
 from mstar.engine.accelerator_graph_runner import (
@@ -102,6 +103,7 @@ class _Allocator:
         )
         monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "native")
         monkeypatch.setattr(accelerator_graph_runner, "_drain_frees", self.drain)
+        monkeypatch.setattr(accelerator_graph_runner, "_make_blas_workspaces", lambda device: None)
 
 
 _ALLOCATOR = _Allocator()
@@ -191,7 +193,8 @@ class _StubMeasuredRunner:
 
 @pytest.fixture
 def measured(monkeypatch):
-    """Each sized bucket's cost, with the throwaway capture stubbed out."""
+    """Each sized bucket's cost, with the throwaway capture stubbed out, and no
+    BLAS workspaces for the plan to keep room for."""
     runs = []
 
     def capture(capture, what, executable):
@@ -200,6 +203,7 @@ def measured(monkeypatch):
         return None if cost.graph is None else GraphMemory(cost.graph, cost.outside)
 
     monkeypatch.setattr(accelerator_graph_runner, "_capture_thrown_away", capture)
+    monkeypatch.setattr(engine_module, "clear_blas_workspaces", lambda device: 0)
     # put back the Dynamo frame count `_stub_forwards` moves on
     monkeypatch.setattr(dynamo_utils, "curr_frame", dynamo_utils.curr_frame)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (50 * _GIB, 80 * _GIB))
@@ -898,17 +902,15 @@ def _fails_in_capture_end(x: torch.Tensor) -> torch.Tensor:
 def test_a_throwaway_capture_frees_its_memory_pass_or_fail(forward, monkeypatch):
     """torch releases a graph's pool only for a capture that ended. One that
     failed in capture_end kept its pool, and the cuBLAS workspace the capture
-    stream took in it, for good: memory every later bucket was sized without.
-    The eager stream keeps its workspace, which every eager step holds."""
+    stream took in it, for good: memory every later bucket was sized without."""
     # a captured log record would keep the failed capture's frames, and its memory, alive
     monkeypatch.setattr(accelerator_graph_runner.logger, "disabled", True)
     device = torch.device("cuda")
     x = torch.randn(2048, 2048, device=device)
     # warmed up, as before any capture: cuBLAS can't make its handle inside one
     _succeeds(x)
-    # start as a throwaway capture leaves it: the eager stream's workspace made again, no other stream's
+    # a failed capture drops every stream's workspace, so start with none
     torch._C._cuda_clearCublasWorkspaces()
-    torch.cuda.current_blas_handle()
     torch.cuda.empty_cache()
     reserved = torch.cuda.memory_reserved(device)
 
@@ -1087,6 +1089,7 @@ def test_a_capped_worker_reuses_the_copies_only_within_its_cap(monkeypatch, frac
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (8 * _GIB, 80 * _GIB))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: reserved * _GIB)
+    monkeypatch.setattr(engine_module, "clear_blas_workspaces", lambda device: 0)
     talker = _measured_walk(2 * _GIB)
     # a 2 GiB eager step, and graphs of 1 GiB in their pool and 512 MiB outside it
     costs = {bs: CaptureCost(2 * _GIB, _GIB, _GIB, 1, _GIB // 2, talker) for bs in range(8)}
@@ -1129,60 +1132,34 @@ def test_a_graph_whose_executable_memory_cannot_be_measured_is_left_unsized(monk
     assert memory is None, "a graph whose executable memory went unmeasured must not be planned"
 
 
-class _Blas:
-    """torch's BLAS workspaces, as a throwaway capture reaches them: ``held``
-    names those made, the current stream's cuBLAS and Lt ones, another
-    stream's (``side``), and those a capture made in its pool (``pool``),
-    which hold it after the graph goes before torch 2.12; and a tensor made in
-    the capture and kept past it (``state``), which no clear frees. On CUDA
-    before torch 2.12 (``blas`` "cuda" or "unified") the Lt GEMM makes the
-    stream's cuBLAS workspace too, and one of its own unless torch unifies
-    them; on ROCm, and on CUDA from 2.12 without unification ("apart"), only
-    its own. Where ``full``, there is no room to make a workspace not held."""
+class _Pool:
+    """A throwaway capture's pool as `_capture_thrown_away` reads it: ``held``
+    names what is allocated, the eager stream's BLAS workspace (``eager``),
+    those the capture made in its pool (``pool``), which hold it after the
+    graph goes before torch 2.12, and a tensor made in the capture and kept
+    past it (``state``), which no clear frees. A clear frees every workspace."""
 
-    SIZES = {"cublas": 32 * _MIB, "lt": _MIB, "side": 32 * _MIB, "pool": 33 * _MIB, "state": 2 * _MIB}
+    SIZES = {"eager": 32 * _MIB, "pool": 33 * _MIB, "state": 2 * _MIB}
 
-    def __init__(self, monkeypatch, held: Collection[str], blas: str = "cuda", full: bool = False):
-        self.held, self.blas, self.full = set(held), blas, full
+    def __init__(self, monkeypatch, held: Collection[str]):
+        self.held = set(held)
         monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (0, 1))
         monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: self.allocated())
         monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda *args, **kwargs: [{
             "segment_pool_id": (0, 1), "total_size": self.SIZES["pool"] + self.SIZES["state"],
-            "allocated_size": self.allocated("pool", "state"),
+            "allocated_size": sum(self.SIZES[name] for name in self.held & {"pool", "state"}),
         }])
         monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", self.clear, raising=False)
-        monkeypatch.setattr(torch.cuda, "current_blas_handle", lambda: self.make("cublas"))
-        monkeypatch.setattr(accelerator_graph_runner, "_LtWorkspace", lambda device: SimpleNamespace(make=self.lt))
         monkeypatch.setattr(accelerator_graph_runner, "_graph_nodes", lambda graph: 0)
-
-    def allocated(self, *names: str) -> int:
-        return sum(size for name, size in self.SIZES.items() if name in self.held and (not names or name in names))
 
     def clear(self) -> None:
         self.held &= {"state"}
 
-    def make(self, workspace: str) -> None:
-        if self.full and workspace not in self.held:
-            raise torch.OutOfMemoryError(f"no room for {workspace}'s workspace")
-        self.held.add(workspace)
-
-    def lt(self) -> None:
-        if self.blas != "apart":
-            self.make("cublas")
-        if self.blas != "unified":
-            self.make("lt")
-
-    def throw_away(self, kept: bool, state: bool = False) -> GraphMemory | None:
-        """A throwaway capture whose workspaces stay in its pool where ``kept``,
-        and which leaves a tensor made in it past it where ``state``."""
+    def throw_away(self, made: Collection[str]) -> GraphMemory | None:
+        """A throwaway capture that leaves ``made`` allocated past its graph."""
 
         def capture(pool, keep_graph):
-            if kept:
-                self.held.add("pool")
-            if state:
-                self.held.add("state")
+            self.held |= set(made)
             return object(), {}
 
         measured = ExecutableMemory()
@@ -1190,232 +1167,171 @@ class _Blas:
         return accelerator_graph_runner._capture_thrown_away(capture, "decode", measured)
 
 
-@pytest.mark.parametrize(
-    ("held", "blas"),
-    [
-        ({"cublas", "lt"}, "cuda"), ({"cublas"}, "unified"), ({"cublas"}, "cuda"), ((), "cuda"), ((), "unified"),
-        ({"lt"}, "apart"), ({"cublas", "lt"}, "apart"), ({"cublas"}, "apart"), ((), "apart"),
-    ],
-    ids=[
-        "cublas_and_lt", "unified_lt", "cublas_alone", "no_gemm", "no_gemm_unified_lt",
-        "apart_lt_alone", "apart_both", "apart_cublas_alone", "apart_no_gemm",
-    ],
-)
-def test_a_throwaway_capture_leaves_the_eager_streams_workspaces_as_they_were(monkeypatch, caplog, held, blas):
+def test_a_throwaway_capture_clears_the_workspaces_its_pool_holds(monkeypatch, caplog):
     """Before torch 2.12 the workspaces a capture makes on its stream hold its
-    pool after the graph goes, and torch clears them only with every other.
-    The eager stream's, cuBLAS's (32 MiB on H200) and Lt's where it keeps its
-    own (76 MiB for hipBLASLt), left cleared by the last throwaway capture
-    before the plan reads free memory (`size_lent_captures`' come right before
-    it), read as free to the plan, and the first eager step after capture took
-    them past the floor. Made where no step used them, they would hold memory
-    no step needs. With nothing else lost, the boot log says nothing."""
-    blas = _Blas(monkeypatch, held, blas)
-    before = blas.allocated()
+    pool after the graph goes, as after any capture that never ended, and
+    torch clears them only with every stream's. Left there, they kept the
+    pool's segments, and the next capture on the stream found its workspace
+    made: its pool read 32 MiB under what a capture into a fresh one takes."""
+    pool = _Pool(monkeypatch, {"eager"})
 
     with caplog.at_level("WARNING", logger=accelerator_graph_runner.logger.name):
-        blas.throw_away(kept=True)
+        pool.throw_away({"pool"})
 
-    assert blas.held == set(held), "the eager stream must keep the workspaces it held, and only those"
-    assert blas.allocated() == before
+    assert pool.held == set(), "the pool's workspaces go, and the eager stream's with them"
     assert not caplog.records
 
 
 def test_a_throwaway_capture_whose_graph_took_its_workspaces_clears_none(monkeypatch):
     """torch 2.12 frees a capture's workspaces with its graph, so the pool holds
-    nothing to clear, and every stream keeps its own."""
-    blas = _Blas(monkeypatch, {"cublas", "lt", "side"})
+    nothing to clear, and the eager stream keeps its own for the next forward."""
+    pool = _Pool(monkeypatch, {"eager"})
 
-    blas.throw_away(kept=False)
+    pool.throw_away(())
 
-    assert blas.held == {"cublas", "lt", "side"}
-
-
-def test_a_throwaway_capture_says_what_it_cleared_of_other_streams(monkeypatch, caplog):
-    """Clearing the pool's workspaces clears every stream's: one that is not
-    this thread's current stream can't be told apart to be made again, so
-    the boot log says how much its steps will make after the plan."""
-    blas = _Blas(monkeypatch, {"cublas", "side"})
-
-    with caplog.at_level("WARNING", logger=accelerator_graph_runner.logger.name):
-        blas.throw_away(kept=True)
-
-    assert blas.held == {"cublas"}
-    assert "freed 32 MiB more" in caplog.text
+    assert pool.held == {"eager"}
 
 
 def test_a_throwaway_capture_says_what_outlived_it_in_its_pool(monkeypatch, caplog):
     """A tensor made in a capture and kept past it (Qwen3.5's rope cache held
-    a step's cos and sin into the next) holds the pool, which no clear frees.
-    Counted as a workspace, it came off what the clear freed of other streams."""
-    blas = _Blas(monkeypatch, {"cublas", "side"})
+    a step's cos and sin into the next) holds the pool, which no clear frees."""
+    pool = _Pool(monkeypatch, {"eager"})
 
     with caplog.at_level("WARNING", logger=accelerator_graph_runner.logger.name):
-        blas.throw_away(kept=True, state=True)
+        pool.throw_away({"pool", "state"})
 
-    assert blas.held == {"cublas", "state"}
-    assert "freed 32 MiB more" in caplog.text
+    assert pool.held == {"state"}
     assert "2.00 MiB of its throwaway capture's pool outlived the graph" in caplog.text
     assert "holds the pool's 35 MiB of segments" in caplog.text, "its segments can't be released while it lives"
 
 
-def test_a_throwaway_capture_with_no_room_to_probe_clears_every_workspace(monkeypatch, caplog):
-    """Telling which workspaces the eager stream held makes those it lacked.
-    Where one doesn't fit, the out-of-memory error escaped sizing on that rank
-    alone: its boot failed there, as a step that could not run, while the
-    other ranks waited on its next collective. Cleared instead, the stream's
-    steps make their workspaces again."""
-    blas = _Blas(monkeypatch, {"lt", "side"}, full=True)
+@pytest.mark.parametrize("side", [frozenset(), frozenset({"Codec"})], ids=["chain", "side_lane"])
+def test_the_plan_keeps_room_for_the_blas_workspaces_of_every_stream_that_runs_steps(monkeypatch, side):
+    """torch keeps a BLAS workspace for each thread and stream, made at its
+    first GEMM (32 MiB on H200), and a warm peak counts none. The plan read
+    free memory with the sizing thread's held, or with every stream's cleared
+    by a throwaway capture right before the read, and the GPU thread's steps
+    (``step_threads: threaded``, the default) made their own past the floor
+    either way. Now every stream's go before the plan reads free memory, and
+    it keeps one stream's for the chain and for each side lane."""
+    # sizing's thread holds its stream's 32 MiB until every stream's are cleared
+    free = {"now": 8 * _GIB - 32 * _MIB}
 
-    with caplog.at_level("WARNING", logger=accelerator_graph_runner.logger.name):
-        blas.throw_away(kept=True)
+    def clear(device):
+        free["now"] = 8 * _GIB
+        return 33 * _MIB
 
-    assert blas.held == set()
-    assert "no room to tell which BLAS workspaces" in caplog.text
-    assert "more, of other streams'" not in caplog.text, "the eager stream's own went too, so it can't say"
+    read = []
+    monkeypatch.setattr(engine_module, "clear_blas_workspaces", clear)
+    monkeypatch.setattr(
+        engine_module, "plan_captures", lambda pools, free, reusable: read.append(free) or plan_captures(pools, free),
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (free["now"], 80 * _GIB))
+    costs = {bs: CaptureCost(2 * _GIB, _GIB, _GIB, 1) for bs in range(8)}
+    talker = SimpleNamespace(size_captures=lambda: costs, size_lent_captures=lambda wanted: costs)
+    engine = make_engine(
+        _device=torch.device("cuda", 0), _submodules={"Talker": _NO_PRECISION}, _side_stream_nodes=side,
+    )
 
+    engine._plan_captures({"Talker": talker}, {"Talker": {}})
 
-def test_making_the_lt_workspace_puts_the_blas_backend_back(monkeypatch):
-    """`_LtWorkspace` runs its GEMM on the Lt backend: left there, every GEMM
-    of the process after it would run on cuBLASLt (hipBLASLt)."""
-    backend, ran = ["cublas"], []
-
-    def preferred_blas_library(library=None):
-        if library is not None:
-            backend[0] = library
-        return backend[0]
-
-    monkeypatch.setattr(torch.backends.cuda, "preferred_blas_library", preferred_blas_library)
-    monkeypatch.setattr(torch, "mm", lambda *args, **kwargs: ran.append(backend[0]))
-    lt = object.__new__(accelerator_graph_runner._LtWorkspace)
-    lt._a = lt._out = None
-
-    lt.make()
-
-    assert (ran, backend) == (["cublaslt"], ["cublas"])
+    assert read == [8 * _GIB - (1 + len(side)) * 33 * _MIB] * 2, "free memory, read after the clear, less a stream's"
 
 
-_WORKSPACES = """
-import logging
-import sys
-from functools import partial
+_STEPS = """
+import threading
 
 import torch
 
 from mstar.engine import accelerator_graph_runner as runner
 
-logging.basicConfig(level=logging.WARNING)
-device = torch.device("cuda")
-x = torch.randn(256, 256, device=device)
+device = torch.device("cuda", torch.cuda.current_device())
+x = torch.randn(64, 256, device=device, dtype=torch.bfloat16)
+w = torch.randn(256, 256, device=device, dtype=torch.bfloat16)
+b = torch.randn(256, device=device, dtype=torch.bfloat16)
 
 
-def without_room(clear, what):
-    # under 32 MiB left on the device as the probes run: no room for cuBLAS's workspace
-    torch.cuda.empty_cache()
-    held, chunk = [], torch.cuda.mem_get_info()[0]
-    while torch.cuda.mem_get_info()[0] > 24 << 20 and chunk >= 2 << 20:
-        chunk = min(chunk, torch.cuda.mem_get_info()[0] - (16 << 20))
-        try:
-            held.append(torch.empty(chunk, dtype=torch.uint8, device=device))
-        except torch.OutOfMemoryError:
-            chunk //= 2
-    print("free as the probes ran:", torch.cuda.mem_get_info()[0], file=sys.stderr)
-    try:
-        return clear(what)
-    finally:
-        del held
+def step(stream):
+    # a step's linears, one with a bias, which torch runs on Lt where it can
+    with torch.cuda.stream(stream):
+        torch.nn.functional.linear(torch.nn.functional.linear(x, w, b), w)
+    torch.cuda.synchronize()
 
 
-if sys.argv[3:] == ["full"]:
-    runner._clear_blas_workspaces = partial(without_room, runner._clear_blas_workspaces)
+def made(thread):
+    # what the steps of the chain and of a side lane hold once done, run on this thread or on another
+    torch._C._cuda_clearCublasWorkspaces()
+    lanes, held = [torch.cuda.current_stream(), torch.cuda.Stream()], []
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+
+    def run():
+        torch.cuda.set_device(device)
+        for lane in lanes:
+            step(lane)
+            held.append(torch.cuda.memory_allocated() - before)
+
+    if thread:
+        worker = threading.Thread(target=run)
+        worker.start()
+        worker.join()
+    else:
+        run()
+    return held
 
 
-def lt_and_cublas():
-    torch.backends.cuda.preferred_blas_library("cublaslt")
-    y = x @ x
-    torch.backends.cuda.preferred_blas_library("cublas")
-    return y @ x
-
-
-def never_ended():
-    # a side stream never joined back: the capture runs, and capture_end refuses it, so its pool stays
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        return lt_and_cublas()
-
-
-# the thread's cuBLAS handle, made outside any capture, which can't make it
-side = torch.cuda.Stream()
-with torch.cuda.stream(side):
-    torch.cuda.current_blas_handle()
-torch._C._cuda_clearCublasWorkspaces()
-step = lt_and_cublas if sys.argv[1] == "gemms" else (lambda: x + x)
-step()
-torch.cuda.synchronize()
-before = torch.cuda.memory_allocated()
-measured = runner.ExecutableMemory()
-measured.per_node = 0.0
-ended = sys.argv[2] == "ended"
-capture = partial(
-    runner.capture_into_graph, lt_and_cublas if ended else never_ended, device=device, autocast_dtype=None,
-)
-assert (runner._capture_thrown_away(capture, "gemms", measured) is None) != ended
-planned = torch.cuda.memory_allocated()
-step()
-torch.cuda.synchronize()
-print(before, planned, torch.cuda.memory_allocated())
+# sizing's forwards, on this thread
+step(torch.cuda.current_stream())
+counted = runner.clear_blas_workspaces(device)
+print(counted, *made(thread=False), *made(thread=True))
 """
 
 
 @requires_cuda
 @pytest.mark.parametrize("unified", ["0", "1"], ids=["own_lt", "unified_lt"])
-@pytest.mark.parametrize("capture", ["ended", "never_ended"])
-@pytest.mark.parametrize("step", ["gemms", "adds"])
-def test_a_throwaway_capture_leaves_the_eager_streams_workspaces_on_a_gpu(step, capture, unified):
-    """`test_a_throwaway_capture_leaves_the_eager_streams_workspaces_as_they_were`
-    on the GPU, where an Lt workspace is the stream's own (3 MiB here, against
-    cuBLAS's 32) or cuBLAS's (``unified``, torch 2.12's default): after the
-    capture, as the plan reads free memory, the eager stream holds what its
-    steps held before, so the next one allocates no workspace; a stream whose
-    steps ran no GEMM holds none. A capture that never ended keeps its pool,
-    and its workspaces in it, under any torch."""
+def test_a_stream_that_runs_steps_makes_the_blas_workspaces_the_plan_counts_for_it(unified):
+    """The plan keeps one stream's workspaces free for the chain and for each
+    side lane (`test_the_plan_keeps_room_for_the_blas_workspaces_of_every_stream_that_runs_steps`),
+    as a scratch stream's first GEMMs make them: on each lane, a step's
+    linears make that much more, on the sizing thread (``step_threads:
+    serial``) and on another (``threaded``). Lt keeps a workspace of its own
+    (3 MiB here, against cuBLAS's 32) or shares cuBLAS's (``unified``, torch
+    2.12's default)."""
     root = Path(__file__).resolve().parents[2]
     env = {
         **os.environ, "PYTHONPATH": str(root), "TORCH_CUBLASLT_UNIFIED_WORKSPACE": unified,
         "CUBLASLT_WORKSPACE_SIZE": "3072",
     }
     out = subprocess.run(
-        [sys.executable, "-c", _WORKSPACES, step, capture], cwd=root, env=env, capture_output=True, text=True,
-        timeout=300, check=False,
+        [sys.executable, "-c", _STEPS], cwd=root, env=env, capture_output=True, text=True, timeout=300, check=False,
     )
     assert out.returncode == 0, out.stderr[-3000:]
-    before, planned, after = map(int, out.stdout.split()[-3:])
+    counted, *held = map(int, out.stdout.split()[-5:])
 
-    assert planned == before, f"the capture left {(planned - before) / _MIB:+.1f} MiB of the eager stream's workspaces"
-    assert after == planned, f"the next eager step made {(after - planned) / _MIB:.1f} MiB of workspace after the plan"
+    assert counted >= 8 * _MIB, f"a stream's workspaces counted at {counted} bytes"
+    assert held == [counted, 2 * counted] * 2, (
+        f"a step on the chain and a side lane, serial and threaded, held {[n / _MIB for n in held]} MiB against "
+        f"{counted / _MIB} MiB a stream"
+    )
 
 
 @requires_cuda
-@pytest.mark.gpu_exclusive
-def test_a_throwaway_capture_with_no_room_to_probe_warns_on_a_gpu():
-    """`test_a_throwaway_capture_with_no_room_to_probe_clears_every_workspace`
-    on the GPU: with under 32 MiB free as the probes run, a stream whose steps
-    ran no GEMM has no room for the cuBLAS workspace that would tell it held
-    none. Sizing warns and clears every workspace, rather than raise the
-    out-of-memory error on one rank. The capture never ends, so its pool
-    keeps its workspaces under any torch."""
-    root = Path(__file__).resolve().parents[2]
-    out = subprocess.run(
-        [sys.executable, "-c", _WORKSPACES, "adds", "never_ended", "full"], cwd=root,
-        env={**os.environ, "PYTHONPATH": str(root)}, capture_output=True, text=True, timeout=300, check=False,
-    )
-    assert out.returncode == 0, out.stderr[-3000:]
-    assert "no room to tell which BLAS workspaces" in out.stderr
-    before, planned, after = map(int, out.stdout.split()[-3:])
+def test_a_checked_peak_counts_no_blas_workspace_a_throwaway_capture_cleared():
+    """A throwaway capture whose pool keeps its workspaces (before torch 2.12,
+    or one that never ended) clears every stream's, and slot 1's checked
+    forward runs after slot 0's throwaway capture. Made again in that forward,
+    the eager stream's cuBLAS workspace would put 32 MiB on its peak, which
+    the plan counts apart, and the check would fail a sound boot."""
+    device = torch.device("cuda")
+    x = torch.randn(256, 256, device=device)
+    _succeeds(x)
+    # as such a capture leaves the eager stream
+    torch._C._cuda_clearCublasWorkspaces()
 
-    assert planned == before, f"the capture left {(planned - before) / _MIB:+.1f} MiB of workspaces"
-    assert after == planned, f"the next eager step made {(after - planned) / _MIB:.1f} MiB after the plan"
+    _, peak = accelerator_graph_runner._peak_of(lambda: _succeeds(x), device, requested=True)
+
+    assert peak.requested == x.nbytes, f"a 256 KiB product requested {peak.requested / _MIB:.2f} MiB at its peak"
 
 
 @requires_cuda
@@ -1666,6 +1582,7 @@ def test_the_cap_bounds_the_plan(monkeypatch, fraction, reserved, planned):
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (50 * _GIB, 80 * _GIB))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: reserved * _GIB)
+    monkeypatch.setattr(engine_module, "clear_blas_workspaces", lambda device: 0)
     # graphs that share no scratch, so each takes its full GiB
     costs = {bs: CaptureCost(peak=2 * _GIB, graph=_GIB, kept=_GIB, slots=1) for bs in range(8)}
     talker = SimpleNamespace(size_captures=lambda: costs, size_lent_captures=lambda wanted: costs)

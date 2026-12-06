@@ -236,7 +236,8 @@ def test_the_store_holds_nothing_at_load_and_keeps_its_budget_from_the_capture_p
     assert store.deferred_bytes == PIXEL * 12 and not store._requests
     engine = object.__new__(Engine)
     engine._device, engine._gpu_memory_fraction = torch.device("cuda"), None
-    engine._submodules, engine._resources = {}, {"caches": store}
+    engine._submodules, engine._resources, engine._side_stream_nodes = {}, {"caches": store}, frozenset()
+    monkeypatch.setattr("mstar.engine.engine.clear_blas_workspaces", lambda device: 0)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (10_000, 20_000))
     plans = []

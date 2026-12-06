@@ -249,6 +249,7 @@ def test_capture_sizing_runs_under_the_node_precision(monkeypatch):
     monkeypatch.setattr(engine, "_gpu_memory_fraction", None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1 << 30, 1 << 31))
+    monkeypatch.setattr(engine_module, "clear_blas_workspaces", lambda device: 0)
     engine._plan_captures(
         {node: _Sizer(node) for node in ("a", "b")},
         {node: {"blocks": _Sizer(f"{node}/region")} for node in ("a", "b")},
@@ -442,6 +443,7 @@ def test_capture_cudnn_benchmark_covers_sizing_only(monkeypatch):
     monkeypatch.setattr(engine, "_gpu_memory_fraction", None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1 << 30, 1 << 31))
+    monkeypatch.setattr(engine_module, "clear_blas_workspaces", lambda device: 0)
     engine._plan_captures(
         {node: _Sizer(node) for node in ("tuned", "plain")},
         {node: {"blocks": _Sizer(f"{node}/region")} for node in ("tuned", "plain")},
@@ -484,6 +486,7 @@ def test_a_capped_deployment_holds_the_cudnn_search_to_its_share(monkeypatch, fa
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1 << 30, 1 << 31))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
+    monkeypatch.setattr(engine_module, "clear_blas_workspaces", lambda device: 0)
     if fails:
         with pytest.raises(RuntimeError, match="sizing failed"):
             engine._plan_captures(runners, {"tuned": {}, "plain": {}})

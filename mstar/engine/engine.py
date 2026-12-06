@@ -27,6 +27,7 @@ from mstar.engine.accelerator_graph_runner import (
     CapturePlan,
     PiecewiseAcceleratorGraphRunner,
     autocast_scope,
+    clear_blas_workspaces,
     fail_if_graphs_required,
     fail_if_required_regions_dropped,
     plan_captures,
@@ -1308,6 +1309,9 @@ class Engine:
                         for label, runner in piecewise[node_name].items()
                         for bucket, cost in size(runner).items()
                     }
+            # The thread that runs steps makes BLAS workspaces of its own after the plan, on the
+            # chain's stream and on each side lane's (`StepPipeline._launch_side`); sizing's go.
+            workspaces = clear_blas_workspaces(self._device) * (1 + len(self._side_stream_nodes))
             torch.cuda.empty_cache()
             free, total = torch.cuda.mem_get_info(self._device)
             reusable = None
@@ -1319,7 +1323,7 @@ class Engine:
                 # doesn't, so the plan counts graphs as reusing that memory only up to the gap between them.
                 reusable = max(capped - free, 0)
                 free = min(free, capped)
-            free = max(free - sum(resource.deferred_bytes for resource in self._resources.values()), 0)
+            free = max(free - workspaces - sum(resource.deferred_bytes for resource in self._resources.values()), 0)
             return pools, free, plan_captures(pools, free, reusable)
 
         pools, free, plan = planned(lambda runner: runner.size_captures())
