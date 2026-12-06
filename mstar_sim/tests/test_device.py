@@ -13,12 +13,36 @@ import textwrap
 
 import pytest
 
+from mstar.distributed.local_ranks import SOCKET_VARIABLES, bootstrap_sockets_on_loopback
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def caller_env() -> dict[str, str]:
-    """The test run's environment, but for a mask of its own: a case sees all 8 emulated GPUs."""
-    return {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
+    """The test run's environment, but for a mask of its own: a case sees all 8 emulated GPUs. Every rank
+    a case starts runs on this host, so its NCCL and Gloo sockets start on loopback, as a test's ranks do."""
+    with bootstrap_sockets_on_loopback():
+        return {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
+
+
+def test_the_ranks_a_case_starts_bootstrap_on_loopback(monkeypatch):
+    """A case's ranks form groups across its own processes, which the loopback guard in
+    test/modular/test_nccl_loopback.py can't see; on a host whose name resolves to a link-local
+    address, gloo's would hang without the default."""
+    for key in SOCKET_VARIABLES:
+        monkeypatch.delenv(key, raising=False)
+    seen = {}
+
+    def run(args, env, **kwargs):
+        seen.update(env)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    start_sim("pass")
+    assert {key: seen.get(key) for key in SOCKET_VARIABLES} == {
+        "NCCL_SOCKET_IFNAME": "lo", "NCCL_SOCKET_FAMILY": None, "GLOO_SOCKET_IFNAME": "lo",
+    }
+    assert not set(SOCKET_VARIABLES) & set(os.environ)
 
 
 def start_sim(code: str, gpu: str = "h100", **extra_env: str) -> subprocess.CompletedProcess:
