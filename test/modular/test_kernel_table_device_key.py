@@ -22,8 +22,6 @@ def _fake_platform(monkeypatch, rocm: bool) -> None:
     ("AMD Instinct MI325X VF", True, "AMD Instinct MI325X"),
     ("AMD Instinct MI325X", True, "AMD Instinct MI325X"),
     ("AMD Instinct MI300X VF", True, "AMD Instinct MI300X"),
-    # newer amdgpu.ids files spell the MI325X VF "Mi325X"
-    ("AMD Instinct Mi325X VF", True, "AMD Instinct MI325X"),
     # only AMD names drop the suffix
     ("Some GPU VF", False, "Some GPU VF"),
 ])

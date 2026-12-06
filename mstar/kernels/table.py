@@ -25,8 +25,8 @@ One JSON file per (op, device) holds the tuned shapes of that op on that device:
 A file is named for what it applies to: one GPU model (the name :func:`device_key` gives it, see
 :func:`file_stem`), or one architecture (``sm_90``, ``gfx942``) for configs that hold on every
 GPU of it. On CUDA that name is ``torch.cuda.get_device_name``. On ROCm it can differ from it: a
-virtual function's " VF" is dropped, libdrm's fallback "AMD Radeon Graphics" becomes the GPU's own
-name (from its PCI id, for the GPUs a table is tuned for), and "Mi325X" is spelled "MI325X".
+virtual function's " VF" is dropped, and libdrm's fallback "AMD Radeon Graphics" becomes the GPU's
+own name (from its PCI id, for the GPUs a table is tuned for).
 A lookup searches each directory of :func:`table_dirs` in order, the GPU's file before its
 architecture's, and takes the first entry for its dtype and shape.
 
@@ -119,12 +119,10 @@ def _amd_pci_device_id(device: int | None) -> int | None:
 
 def _amd_device_name(name: str, device: int | None) -> str:
     """The name an AMD GPU's tables are filed under: an SR-IOV virtual function ("AMD Instinct
-    MI325X VF") reads the bare GPU's table, since it is the same silicon; libdrm's fallback name
-    is replaced by the GPU's own, found from its PCI id; and newer amdgpu.ids files' "Mi325X" is
-    spelled "MI325X", as the tables are."""
+    MI325X VF") reads the bare GPU's table, since it is the same silicon; and libdrm's fallback
+    name is replaced by the GPU's own, found from its PCI id."""
     if name == _AMD_UNNAMED:
         name = _AMD_PCI_NAMES.get(_amd_pci_device_id(device), name)
-    name = re.sub(r"^AMD Instinct Mi(?=\d)", "AMD Instinct MI", name)
     return name.removesuffix(" VF")
 
 
