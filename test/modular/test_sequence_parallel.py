@@ -612,8 +612,9 @@ def test_a_shard_that_never_splits_plans_every_step_copied():
                                               num_qo_heads=1, context_parallel=True)),
             AttentionSpec("attn", {"n"}, AttentionConfig(kv_cache="kv")),
             SeqShardSpec("shard", {"n"}, ("main",), 0),
-            # FlashInfer's manager, which keeps the head count it plans with, on every platform (AUTO is
-            # AITER's on ROCm, which reads it from q)
+            # named, so every platform builds the manager whose plan arguments (`_kwargs`) the
+            # assertion reads, FlashInfer's: on ROCm, AUTO is AITER's on the copied node, which keeps
+            # none, and the dense one on the splitting node
             RaggedAttentionSpec(
                 "ragged", {"n"}, RaggedAttentionConfig(2, 2, 8, backend=RaggedAttnBackend.FLASHINFER), labels={"main"},
             ),
@@ -629,7 +630,8 @@ def test_a_shard_that_never_splits_plans_every_step_copied():
             device=torch.device("cpu"), joint_comm_group=joint, compute_dtype=torch.bfloat16,
             dependencies={"shard": spec}, replicated_over_sp=True,
         ))
-        assert ragged._kwargs["num_qo_heads"] == (1 if splits else 2)
+        heads = 1 if splits else 2
+        assert (ragged._kwargs["num_qo_heads"], ragged._kwargs["num_kv_heads"]) == (heads, heads)
 
 
 def test_a_resident_step_on_a_node_with_a_shard_is_not_refused_a_repeat():
