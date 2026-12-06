@@ -35,6 +35,8 @@ from mstar.engine.accelerator_graph_runner import (
     plan_captures,
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, SubmoduleStep
+from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform, XpuPlatform
+from mstar.platforms.graph_driver import loaded_library
 from mstar.testing_utils.engine import make_engine, make_mgmt
 
 _GIB = 2**30
@@ -447,7 +449,8 @@ def test_graphs_take_no_more_executable_memory_than_sizing_counts():
     it. On Qwen3-Omni, 162 graphs held 724 MiB beyond their pools, and capture
     ended with less free memory than the largest eager step. The plan credits
     a walk's graphs with what its copies held, so once the copies are released
-    the graphs must reuse at least that."""
+    the graphs must take at least that from them: CUDA's driver keeps it for
+    them, HIP hands it back to the device."""
     device = torch.device("cuda")
     x = torch.zeros(8, device=device)
 
@@ -468,18 +471,19 @@ def test_graphs_take_no_more_executable_memory_than_sizing_counts():
     # captured while the copies are held, so the graphs can't reuse their memory
     graphs = [capture(pool=pool) for _ in range(8)]
     executable = free - torch.cuda.mem_get_info()[0] - (torch.cuda.memory_reserved() - reserved)
-    # captured again after the copies are released, as a runner captures
-    measured.release()
+    # captured again after the copies are released, as a runner captures: counted from while they were held, as the
+    # plan counts
     free, reserved = torch.cuda.mem_get_info()[0], torch.cuda.memory_reserved()
+    measured.release()
     graphs += [capture(pool=pool) for _ in range(8)]
-    fresh = free - torch.cuda.mem_get_info()[0] - (torch.cuda.memory_reserved() - reserved)
+    taken = free - torch.cuda.mem_get_info()[0] - (torch.cuda.memory_reserved() - reserved)
     del graphs
 
     assert 0.75 * 8 * memory.outside <= executable <= 8 * memory.outside, (
         f"8 graphs took {executable / _MIB:.0f} MiB outside their pool, sizing counted {8 * memory.outside / _MIB:.0f}"
     )
-    assert 0 < measured.held and fresh <= 8 * memory.outside - measured.held, (
-        f"8 graphs took {fresh / _MIB:.0f} MiB of new memory, the plan expected "
+    assert 0 < measured.held and taken <= 8 * memory.outside - measured.held, (
+        f"8 graphs took {taken / _MIB:.0f} MiB beyond what the copies held, the plan expected "
         f"{(8 * memory.outside - measured.held) / _MIB:.0f}"
     )
 
@@ -522,8 +526,14 @@ def _measured(monkeypatch, driver: _StubDriver) -> ExecutableMemory:
     monkeypatch.setattr(ctypes, "CDLL", lambda name: driver)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (driver.free, 80 * _GIB))
     executable = ExecutableMemory()
-    executable.measure(SimpleNamespace(raw_cuda_graph=lambda: 1), nodes=1)
+    executable.measure(SimpleNamespace(raw_cuda_graph=lambda: 1), nodes=1, driver=CudaPlatform().graph_driver())
     return executable
+
+
+def _graphs_have(monkeypatch, nodes: int) -> None:
+    """A platform whose driver counts ``nodes`` in every graph."""
+    driver = SimpleNamespace(nodes=lambda graph: nodes)
+    monkeypatch.setattr(accelerator_graph_runner, "current_platform", SimpleNamespace(graph_driver=lambda: driver))
 
 
 @pytest.mark.parametrize(
@@ -634,18 +644,72 @@ def test_a_measurement_that_runs_out_of_memory_keeps_what_it_counted(monkeypatch
 def test_a_graph_whose_executable_memory_cannot_be_measured_is_left_unsized(monkeypatch):
     """Every copy can fail to instantiate on a crowded GPU. Counted as zero,
     the graph's executable memory would go unplanned."""
-    monkeypatch.setattr(accelerator_graph_runner, "current_platform", SimpleNamespace(is_cuda=lambda: True))
+    _graphs_have(monkeypatch, 1400)
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (0, 1))
     monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda *args, **kwargs: [])
     monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", lambda: None, raising=False)
-    monkeypatch.setattr(accelerator_graph_runner, "_graph_nodes", lambda graph: 1400)
-    monkeypatch.setattr(ExecutableMemory, "measure", lambda self, graph, nodes: None)
+    monkeypatch.setattr(ExecutableMemory, "measure", lambda self, graph, nodes, driver: None)
 
     memory = accelerator_graph_runner._capture_thrown_away(
         lambda pool, keep_graph: (object(), {}), "decode", ExecutableMemory(),
     )
 
     assert memory is None, "a graph whose executable memory went unmeasured must not be planned"
+
+
+def test_each_gpu_platform_measures_graphs_through_its_own_driver():
+    """libcuda on NVIDIA, HIP's runtime on AMD; elsewhere capture sizing counts no executable memory."""
+    cuda, hip = CudaPlatform().graph_driver(), RocmPlatform().graph_driver()
+    assert (cuda.library, cuda.prefix) == ("libcuda.so.1", "cu")
+    assert hip.prefix == "hip" and hip.library.rsplit("/", 1)[-1].startswith("libamdhip64.so")
+    assert CpuPlatform().graph_driver() is None and XpuPlatform().graph_driver() is None
+
+
+def test_the_hip_driver_is_the_runtime_torch_loaded(tmp_path):
+    """A ROCm wheel of torch carries its own HIP runtime; loading the system's by name beside it would start a
+    second runtime, which knows none of torch's graphs."""
+    maps = tmp_path / "maps"
+    maps.write_text(
+        "7f00-7f10 r--p 00000000 08:01 1 /usr/lib/libc.so.6\n"
+        "7f20-7f30 r-xp 00000000 00:00 0\n"
+        "7f40-7f50 r-xp 00000000 08:01 2 /venv/torch/lib/libamdhip64.so.7\n"
+    )
+    assert loaded_library("libamdhip64.so", str(maps)) == "/venv/torch/lib/libamdhip64.so.7"
+    assert loaded_library("libamdhip64.so", str(tmp_path / "none")) == "libamdhip64.so"
+
+
+def test_a_rocm_capture_is_sized_with_its_executable_memory(monkeypatch):
+    """On an MI300X, 8 graphs of 4096 adds took 16 MiB outside their pool while sizing, which measured
+    through libcuda alone, counted none of it."""
+    stub = _StubDriver({})
+
+    def count_one(graph, nodes, count):
+        count._obj.value = 1
+        return 0
+
+    hip = SimpleNamespace(
+        hipGraphInstantiateWithFlags=stub.cuGraphInstantiateWithFlags, hipGraphExecDestroy=stub.cuGraphExecDestroy,
+        hipGraphGetNodes=count_one,
+    )
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: hip)
+    monkeypatch.setattr(accelerator_graph_runner, "current_platform", RocmPlatform())
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (stub.free, 80 * _GIB))
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (0, 1))
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda *args, **kwargs: [])
+    monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", lambda: None, raising=False)
+    kept = []
+
+    def capture(pool, keep_graph):
+        kept.append(keep_graph)
+        return SimpleNamespace(raw_cuda_graph=lambda: 1), {}
+
+    executable = ExecutableMemory()
+    memory = accelerator_graph_runner._capture_thrown_away(capture, "decode", executable)
+    executable.release()
+
+    assert kept == [True], "the graph must be kept for its nodes to be counted"
+    assert memory.outside >= _COPY, f"sizing counted {memory.outside} bytes outside the pool for a {_COPY}-byte graph"
+    assert stub.destroyed == stub.copies > 0, "every copy must be destroyed through HIP"
 
 
 def test_a_throwaway_capture_reads_its_pool_as_the_installed_torch_takes_it(monkeypatch):
@@ -657,7 +721,7 @@ def test_a_throwaway_capture_reads_its_pool_as_the_installed_torch_takes_it(monk
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (0, 1))
     monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda *args, **kwargs: calls.append((args, kwargs)) or [])
     monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", lambda: None, raising=False)
-    monkeypatch.setattr(accelerator_graph_runner, "_graph_nodes", lambda graph: 0)
+    _graphs_have(monkeypatch, 0)
     measured = ExecutableMemory()
     measured.per_node = 0.0
 
@@ -677,7 +741,7 @@ def test_sizing_a_throwaway_capture_keeps_the_references_to_its_pool_id(monkeypa
     pool_id = (0, int("1000007"))
     held = [pool_id[1]] * 4  # so the id outlives a dropped reference and the count stays readable
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: pool_id)
-    monkeypatch.setattr(accelerator_graph_runner, "_graph_nodes", lambda graph: 0)
+    _graphs_have(monkeypatch, 0)
     measured = ExecutableMemory()
     measured.per_node = 0.0
     before = sys.getrefcount(pool_id[1])

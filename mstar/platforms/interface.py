@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Callable
 from pathlib import Path
 
 import torch
 
+from mstar.platforms.graph_driver import GraphDriver, loaded_library
 from mstar.platforms.ptxas import blackwell_ptxas_env
 
 
@@ -96,6 +98,12 @@ class Platform:
         return frozenset(a for i in range(torch.accelerator.device_count())
                          if (a := self.pci_address(i)) is not None)
 
+    def graph_driver(self) -> GraphDriver | None:
+        """The driver a captured graph is instantiated through to measure the
+        executable memory it takes outside its pool; None where none is, and
+        capture sizing counts that memory as zero."""
+        return None
+
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
 
@@ -158,6 +166,9 @@ class CudaPlatform(Platform):
         # NCCL registering the buffers captured in CUDA graphs gave wrong Cosmos3 SP4 images
         return {"NCCL_GRAPH_REGISTER": "0", **blackwell_ptxas_env()}
 
+    def graph_driver(self) -> GraphDriver:
+        return GraphDriver("libcuda.so.1", "cu")
+
 
 class RocmPlatform(Platform):
     name = "rocm"
@@ -179,6 +190,15 @@ class RocmPlatform(Platform):
 
     def pci_address(self, device_index: int) -> str | None:
         return _torch_pci_address(device_index)
+
+    def graph_driver(self) -> GraphDriver:
+        return _hip_graph_driver()
+
+
+@functools.cache
+def _hip_graph_driver() -> GraphDriver:
+    # the HIP runtime torch loaded, which a ROCm wheel carries
+    return GraphDriver(loaded_library("libamdhip64.so"), "hip")
 
 
 class XpuPlatform(Platform):

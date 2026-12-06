@@ -44,6 +44,7 @@ from mstar.model.submodule_base import (
 )
 from mstar.platforms import current_platform
 from mstar.platforms.compile import deterministic_inductor_options, with_inductor_overrides
+from mstar.platforms.graph_driver import GraphDriver
 from mstar.utils import profiler
 from mstar.utils.device import DeviceCapability
 
@@ -329,14 +330,16 @@ class GraphMemory(NamedTuple):
 class ExecutableMemory:
     """The executable memory a walk's graphs take per node, outside any pool,
     measured on copies of its first throwaway graph: executables instantiated
-    from it through libcuda. The cost per node changes with a graph's size,
-    even for the same kernels: a chain of adds takes 3.1 KiB a node at 300
-    nodes and 2.4 at 2222. A walk's graphs are about the same size, so the
-    first graph's cost per node holds for all of them.
+    from it through the platform's driver, libcuda or HIP's libamdhip64. The
+    cost per node changes with a graph's size, even for the same kernels: a
+    chain of adds takes 3.1 KiB a node at 300 nodes and 2.4 at 2222. A walk's
+    graphs are about the same size, so the first graph's cost per node holds
+    for all of them.
 
-    The copies are held until the runner captures. The driver keeps a destroyed
-    graph's executable memory to reuse, and maps new memory beside it, so after
-    any destroy, free memory drops by less than a copy takes.
+    The copies are held until the runner captures, whose graphs then take their
+    memory: CUDA's driver keeps a destroyed graph's executable memory to reuse,
+    and maps new memory beside it, so after any destroy, free memory drops by
+    less than a copy takes; HIP hands it back to the device.
     """
 
     def __init__(self):
@@ -344,9 +347,10 @@ class ExecutableMemory:
         # a lower bound on the bytes the copies hold
         self.held = 0
         self._copies: list[ctypes.c_void_p] = []
+        self._driver: GraphDriver | None = None
 
-    def measure(self, graph, nodes: int) -> None:
-        """Set ``per_node`` and ``held`` from copies of ``graph``, held until `release`.
+    def measure(self, graph, nodes: int, driver: GraphDriver) -> None:
+        """Set ``per_node`` and ``held`` from copies of ``graph`` made through ``driver``, held until `release`.
 
         The count starts after the first copy that takes free memory, since
         copies until then fill pieces the driver mapped earlier. It adds one
@@ -357,19 +361,16 @@ class ExecutableMemory:
         ``per_node`` is the largest rate a count gave. None if no copy could be
         counted.
         """
-        cuda = ctypes.CDLL("libcuda.so.1")
+        self._driver = driver
         largest: float | None = None
         drops: list[int] | None = None
         free = torch.cuda.mem_get_info()[0]
         tries = 0
         first = len(self._copies)
         while tries < _MEASURE_TRIES and len(self._copies) < _MEASURE_COPIES:
-            copy = ctypes.c_void_p()
-            status = cuda.cuGraphInstantiateWithFlags(
-                ctypes.byref(copy), ctypes.c_void_p(graph.raw_cuda_graph()), ctypes.c_ulonglong(0),
-            )
+            copy, status = driver.instantiate(graph)
             if status != 0:
-                logger.warning("Stopped measuring graph executable memory: CUresult %d", status)
+                logger.warning("Stopped measuring graph executable memory: %s status %d", driver, status)
                 break
             self._copies.append(copy)
             drop = free - torch.cuda.mem_get_info()[0]
@@ -402,12 +403,9 @@ class ExecutableMemory:
         self.per_node = largest
 
     def release(self) -> None:
-        # copies are made only on NVIDIA GPUs, since others may have no libcuda
-        if self._copies:
-            cuda = ctypes.CDLL("libcuda.so.1")
-            for copy in self._copies:
-                cuda.cuGraphExecDestroy(copy)
-            self._copies.clear()
+        for copy in self._copies:
+            self._driver.destroy(copy)
+        self._copies.clear()
 
 
 #: the driver maps executable memory in pieces of 2 MiB
@@ -448,16 +446,16 @@ def _capture_thrown_away(
     torch.cuda.empty_cache()
     pool = DeviceCapability.of("cuda").graph_backend.graph_pool_handle()
     # Keep the graph so its nodes can be counted. It is never instantiated, so no executable is
-    # destroyed before `ExecutableMemory` measures. The measurement calls libcuda, so a ROCm
-    # graph's executable memory is counted as zero.
-    counted = current_platform.is_cuda()
+    # destroyed before `ExecutableMemory` measures. Where the platform has no driver to measure
+    # through, a graph's executable memory is counted as zero.
+    driver = current_platform.graph_driver()
     nodes = 0
     try:
-        graph, outputs = capture(pool=pool, keep_graph=counted)
-        if counted:
-            nodes = _graph_nodes(graph)
+        graph, outputs = capture(pool=pool, keep_graph=driver is not None)
+        if driver is not None:
+            nodes = driver.nodes(graph)
             if nodes and executable.per_node is None:
-                executable.measure(graph, nodes)
+                executable.measure(graph, nodes, driver)
                 if executable.per_node is None:
                     # Leave the graph unsized. Counted as zero, its executable memory would go unplanned.
                     logger.warning("Could not measure the executable memory of %s", what)
@@ -489,16 +487,6 @@ def _pool_bytes(pool_id) -> int:
         segment["total_size"] for segment in torch.cuda.memory_snapshot()
         if tuple(segment.get("segment_pool_id", ())) == pool_id
     )
-
-
-def _graph_nodes(graph) -> int:
-    """``graph`` must be captured with ``keep_graph=True``, so the driver still holds it to count."""
-    count = ctypes.c_size_t(0)
-    status = ctypes.CDLL("libcuda.so.1").cuGraphGetNodes(
-        ctypes.c_void_p(graph.raw_cuda_graph()), None, ctypes.byref(count),
-    )
-    assert status == 0, f"cuGraphGetNodes failed with CUresult {status}"
-    return count.value
 
 
 def _size_in_walk(
