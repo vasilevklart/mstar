@@ -1303,6 +1303,12 @@ class Model(ABC):
         `materialize(module, precision, device)` in place of ``to_empty``. The
         engine manager then applies the policy to the returned module
         (`apply_loaded_precision`).
+
+        A caller outside the engine (a reference pipeline, a test) may omit
+        ``precision``. The base default keeps the build dtypes, which some
+        models' fp32 oracles rely on; a model may default to its own
+        ``get_node_precision(node_name)`` instead, as Cosmos3 does. Either way
+        such a load skips the deployment's overrides and `apply_loaded_precision`.
         """
         pass
 
