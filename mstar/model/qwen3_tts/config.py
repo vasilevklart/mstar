@@ -342,6 +342,11 @@ class Qwen3TTSCodecConfig:
         """PCM samples the decoder emits per frame."""
         return math.prod((*self.upsample_rates, *self.upsampling_ratios))
 
+    @property
+    def chunk_lengths(self) -> tuple[int, ...]:
+        """PCM samples of each chunk length the stream pops: the ramp's and the steady one."""
+        return tuple(frames * self.samples_per_frame for frames in sorted({*self.chunk_schedule, self.chunk_frames}))
+
     def frames_for_samples(self, num_samples: int) -> int:
         """Codec frames the encoder emits for ``num_samples`` of input audio."""
         return -(-int(num_samples) // self.encode_downsample_rate)

@@ -19,6 +19,8 @@ import pytest
 import torch
 from packaging.version import Version
 
+from benchmark import audio_watermark_check as check
+from mstar.engine import accelerator_graph_backend, accelerator_graph_runner
 from mstar.model.audio_watermark import (
     DEFAULT_DETECTOR,
     DEFAULT_GENERATOR,
@@ -355,14 +357,13 @@ def test_engine_captures_replay_the_eager_watermark_bit_for_bit():
     Detection is unchanged either way."""
     from mstar.platforms import current_platform
 
-    check = pytest.importorskip("benchmark.audio_watermark_check")
     padded_bound = 2 if current_platform.has_cuda_capability(9, 0) else 33
     frame = 320 * 6
     wmk = AudioSealWatermarker(_random_generator().cuda(), AudioWatermarkConfig(enabled=True, message=0xBEEF),
                                import_audioseal()[1])
     runners = check.captured_runners(wmk, [frame, 3 * frame], [1, 2, 4])  # refuses a dropped shape
     assert len(runners) == 2 and all(runner.any_graphs for runner in runners.values())
-    pcm =[(_speechlike(7 * frame, seed=s).clamp(-1, 1) * 32767).to(torch.int16).cuda() for s in range(30, 34)]
+    pcm = [(_speechlike(7 * frame, seed=s).clamp(-1, 1) * 32767).to(torch.int16).cuda() for s in range(30, 34)]
 
     def steps(streams_used, exact):
         replayed, eager = [WatermarkStream() for _ in streams_used], [WatermarkStream() for _ in streams_used]
@@ -606,7 +607,6 @@ def test_stream_check_batches_at_most_the_codecs_rows(monkeypatch, tmp_path):
     serving does, so ``--captured`` replays every group instead of running it eagerly."""
     import numpy as np
 
-    check = pytest.importorskip("benchmark.audio_watermark_check")
     rows = []
 
     class _Marker:
@@ -630,10 +630,7 @@ def test_the_checks_captures_are_called_as_the_engine_takes_them(monkeypatch):
     is a stand-in."""
     import inspect
 
-    check = pytest.importorskip("benchmark.audio_watermark_check")
-    runner_module = pytest.importorskip("mstar.engine.accelerator_graph_runner")
-    backend_module = pytest.importorskip("mstar.engine.accelerator_graph_backend")
-    engine_runner = runner_module.PiecewiseAcceleratorGraphRunner
+    engine_runner = accelerator_graph_runner.PiecewiseAcceleratorGraphRunner
     build, capture = inspect.signature(engine_runner.__init__), inspect.signature(engine_runner.warmup_and_capture)
     plans, drop = [], set()
 
@@ -646,8 +643,8 @@ def test_the_checks_captures_are_called_as_the_engine_takes_them(monkeypatch):
             if self.label in drop:
                 self.dropped_shapes.append((8, 200))
 
-    monkeypatch.setattr(runner_module, "PiecewiseAcceleratorGraphRunner", _Runner)
-    monkeypatch.setattr(backend_module, "get_accelerator_graph_backend",
+    monkeypatch.setattr(accelerator_graph_runner, "PiecewiseAcceleratorGraphRunner", _Runner)
+    monkeypatch.setattr(accelerator_graph_backend, "get_accelerator_graph_backend",
                         lambda device: SimpleNamespace(graph_pool_handle=lambda: None))
     wmk = SimpleNamespace(device="cpu", piecewise_configs=lambda lengths, sizes: {
         f"watermark_{n}": None for n in sorted(lengths)})

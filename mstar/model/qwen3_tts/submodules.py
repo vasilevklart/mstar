@@ -1270,9 +1270,7 @@ class CodecSubmodule(ARNodeSubmodule):
         del device, autocast_dtype, tp_world_size
         if self.watermarker is None:
             return {}
-        codec = self.config.codec
-        lengths = [frames * self.total_upsample for frames in {*codec.chunk_schedule, codec.chunk_frames}]
-        return self.watermarker.piecewise_configs(lengths, self.WATERMARK_BATCH_SIZES)
+        return self.watermarker.piecewise_configs(list(self.config.codec.chunk_lengths), self.WATERMARK_BATCH_SIZES)
 
     def can_batch(self, batch: ExecutingBatch, model_inputs: list[NodeInputs]) -> bool:
         """Any mix of chunks batches (``preprocess`` pads to the widest)."""

@@ -46,13 +46,16 @@ import numpy as np
 import torch
 
 from mstar.model.audio_watermark import AudioSealDetector, AudioSealWatermarker, AudioWatermarkConfig, WatermarkStream
+from mstar.model.qwen3_tts.config import Qwen3TTSCodecConfig
+from mstar.model.qwen3_tts.submodules import CodecSubmodule
 
 MESSAGE = 0xBEEF
-FRAME = 1920  # Qwen3-TTS samples per codec frame (24 kHz)
-SCHEDULE = (1, 3, 8, 16)  # the codec's first windows, in frames
-CHUNK = 25  # frames per window after the ramp
-CAPTURE_LENGTHS = tuple(f * FRAME for f in sorted({*SCHEDULE, CHUNK}))  # samples, a window each
-CAPTURE_BATCH_SIZES = (1, 2, 4, 8, 16, 32)  # the codec's
+CODEC = Qwen3TTSCodecConfig()  # Qwen3-TTS's codec as served by default (24 kHz)
+FRAME = CODEC.samples_per_frame  # samples per codec frame
+SCHEDULE = CODEC.chunk_schedule  # the codec's first windows, in frames
+CHUNK = CODEC.chunk_frames  # frames per window after the ramp
+CAPTURE_LENGTHS = CODEC.chunk_lengths  # samples, a window each
+CAPTURE_BATCH_SIZES = tuple(CodecSubmodule.WATERMARK_BATCH_SIZES)
 RESAMPLED_RATES = (16000, 48000)  # copies the detector must still find the mark in
 
 
