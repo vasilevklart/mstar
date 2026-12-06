@@ -181,13 +181,16 @@ class GDNKernels(ABC):
         twin.qk_l2norm = False
         return twin
 
-    def uncapturable_prefill(self, num_tokens: int, rows: int, split_walk_tokens: int | None) -> str | None:
-        """Why a prefill bucket of ``num_tokens`` cannot be captured, or None
-        if it can. The bucket's token count bounds its longest row; ``rows``
-        is how many rows its steps plan, which may pick the kernel that
-        serves it (see `captured_prefill`); ``split_walk_tokens`` is the
-        longest bucket a step of a split's walks replays
-        (`GDNManager.note_capture_buckets`), None if none is known."""
+    def uncapturable_prefill(
+        self, num_tokens: int, rows: int, split_walk_tokens: int | None, bucket_tokens: int | None = None,
+    ) -> str | None:
+        """Why a prefill bucket whose longest row holds ``num_tokens`` cannot
+        be captured, or None if it can. ``rows`` is how many rows its steps
+        plan and ``bucket_tokens`` the bucket's own count (None where one row
+        may hold them all), which may pick the kernel that serves it (see
+        `captured_prefill`); ``split_walk_tokens`` is the longest bucket a
+        step of a split's walks replays (`GDNManager.note_capture_buckets`),
+        None if none is known."""
         return None
 
     @abstractmethod

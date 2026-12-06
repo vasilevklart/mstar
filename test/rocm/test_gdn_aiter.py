@@ -636,14 +636,36 @@ def test_where_aiter_declines_flydsls_prepare_a_captured_bucket_runs_the_sequent
 
 
 def test_the_captured_chunked_prefill_never_hands_aiters_triton_prepare_a_column_view(flydsl_prepare_declined):
-    """Where AITER's check declines FlyDSL's prepare after the build chose the
-    chunked kernel (only a v of 2**31 elements or more does, a bucket far past
-    any default bound), warm-up stops with the setting to lower, rather than
-    the Triton prepare reading the column view as rows."""
+    """A backstop: where AITER's check declines FlyDSL's prepare although the
+    build and the bucket choice expected it to serve, warm-up stops, rather
+    than the Triton prepare reading the column view as rows."""
     pool, manager = build_captured("chunked")
     flydsl_prepare_declined()
     with pytest.raises(NotImplementedError, match="declines FlyDSL's prepare for this 64-token GDN prefill bucket"):
         replay_bucket(pool, manager, (4, 64), REPLAYS[(4, 64)], AiterCapturedChunkedPrefill, strided=True)
+
+
+HEADS48 = DeltaNetGeometry(num_k_heads=4, num_v_heads=48, head_k_dim=128, head_v_dim=128, conv_kernel_size=4)
+
+
+@pytest.mark.parametrize("geometry", [GQA, HEADS48], ids=["gqa", "48-heads"])
+def test_the_chunked_token_limit_is_where_aiters_own_check_stops(geometry):
+    """The bucket choice's limit (`AiterGDNKernels.chunked_tokens_limit`) is the
+    bucket length at which AITER's own check stops letting FlyDSL's prepare
+    serve: asked of a v expanded to that many tokens, so nothing is allocated.
+    48 heads don't divide 2**31, so the limit rounds up there."""
+    from aiter.ops.flydsl import linear_attention_prefill_kernels as prepare_kernels
+
+    if not gdn_kernels_aiter._flydsl_prepares(DEV):
+        pytest.skip("AITER's own check declines FlyDSL's prepare on this GPU")
+    assert prepare_kernels._MAX_FLAT_ELEMS == gdn_kernels_aiter._PREPARE_MAX_V_ELEMS
+    _, manager = build(geometry)
+    limit = manager._kernels.chunked_tokens_limit()
+    hk, hv = geometry.num_k_heads, geometry.num_v_heads
+    k = torch.empty(1, 1, hk, 128, dtype=torch.bfloat16, device=DEV)
+    for tokens, serves in ((limit - 1, True), (limit, False)):
+        v = torch.empty(1, 1, hv, 128, dtype=torch.bfloat16, device=DEV).expand(1, tokens, hv, 128)
+        assert prepare_kernels.gdn_prepare_flydsl_supported(k, v) is serves, (tokens, limit)
 
 
 def test_a_bucket_of_more_rows_than_the_pools_state_runs_the_sequential_kernel():

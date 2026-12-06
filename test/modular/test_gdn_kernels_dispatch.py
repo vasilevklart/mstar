@@ -399,6 +399,59 @@ def test_the_default_bound_follows_the_kernel_that_serves_the_bucket(on_platform
     assert not captures(build(device=cuda, max_captured_prefill_tokens=64), packed(1, 128))
 
 
+def test_a_bucket_too_long_for_flydsls_prepare_is_chosen_off_the_chunked_kernel(
+    on_platform, aiter_installed, caplog,
+):
+    """AITER's own check declines FlyDSL's prepare for a v of 2**31 elements or
+    more (524288 tokens at 32 value heads of 128 on a rank), and the captured
+    chunked kernel refuses the Triton prepare AITER runs instead. The bucket
+    choice keeps such a bucket off the chunked kernel, so it takes the
+    sequential kernel and that kernel's bound rather than stopping warm-up."""
+    on_platform(_Mi300x())
+    cuda = torch.device("cuda")
+    kernels = build(device=cuda)._kernels
+    limit = kernels.chunked_tokens_limit()
+    assert limit == 524288
+    assert kernels.captures_chunked(1, limit - 1) and not kernels.captures_chunked(1, limit)
+    assert type(kernels.captured_prefill(1, limit - 1)) is AiterCapturedChunkedPrefill
+    assert type(kernels.captured_prefill(1, limit)) is AiterSequentialPrefill
+    # a step budget that long bounds the chunked kernel's buckets past it, but not the sequential one's
+    assert kernels.uncapturable_prefill(limit - 1, 1, limit) is None
+    assert "the chunked kernel's prepare takes a bucket of fewer than 524288 tokens" in (
+        kernels.uncapturable_prefill(limit, 1, limit)
+    )
+    # as the engine asks it: a mixed walk whose step budget fills the bucket runs it eagerly
+    mixed = build(device=cuda, splits=(MIXED,))
+    for tokens, captured in ((limit - 1, True), (limit, False)):
+        mixed.note_capture_buckets([packed(1, tokens, walk="mixed")], lambda spec, tokens=tokens: tokens)
+        assert captures(mixed, packed(1, tokens, walk="mixed")) is captured
+    # a deployment's bound that high captures it, on the sequential kernel
+    bounded = build(device=cuda, max_captured_prefill_tokens=limit)
+    assert captures(bounded, packed(1, limit))
+    assert type(bounded._get_wrapper("main", False, lease=lease("prefill_text", 1, limit))._kernel) is (
+        AiterSequentialPrefill
+    )
+    # a batched bucket's rows share its tokens: 128 rows of 4096 fill the limit, and the walk's bound, its
+    # 4096-token rows, is the chunked kernel's, not the sequential one's 512
+    wide = build(device=cuda, pool=pool_spec(max_slots=129), splits=(MIXED,))
+    config = BatchedAcceleratorGraphConfig(
+        capture_graph_walk="prefill_text", single_request_inputs=SimpleNamespace(input_seq_len=4096),
+    )
+    bucket = CGSlotSpec(BucketKey(graph_walk="prefill_text", bs=128, num_tokens=128 * 4096), 0, config)
+    assert (bucket.max_row_tokens, bucket.num_tokens) == (4096, limit)
+    wide.note_capture_buckets([bucket], lambda spec: None)
+    assert type(wide._kernels.captured_prefill(128, limit, rows=128)) is AiterSequentialPrefill
+    assert not captures(wide, bucket)
+    with caplog.at_level("INFO", logger="mstar.engine.resources.linear_attn.gdn"):
+        wide.build_accelerator_graph_buffers([bucket], max_bs=128, max_seq_len=4096)
+    assert "the chunked kernel's prepare takes a bucket of fewer than 524288 tokens" in caplog.text, caplog.text
+    # the limit rounds up where the heads don't divide 2**31: 2**31 / (48 x 128) = 349525.3
+    heads48 = DeltaNetGeometry(num_k_heads=16, num_v_heads=48, head_k_dim=128, head_v_dim=128, conv_kernel_size=4)
+    kernels48 = build(device=cuda, pool=pool_spec(geometry=heads48))._kernels
+    assert kernels48.chunked_tokens_limit() == 349526
+    assert kernels48.captures_chunked(1, 349525) and not kernels48.captures_chunked(1, 349526)
+
+
 # Qwen3.5's LLM captures, by walk: (config index, batch sizes, token ladder). The model's own, and
 # configs/qwen3_5_9b.yaml's text ladders; test_the_qwen35_captures_here_are_the_models pins both. The LLM's step
 # budget, 2048 tokens, bounds a step of either text walk: a mixed step's decode rows (128 at most) leave its prompts

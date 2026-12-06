@@ -1334,7 +1334,9 @@ The spec types are:
        builds its schedule on the host, so a captured prefill bucket runs it on a chunk
        schedule the bucket bounds, or else a sequential kernel whose cost grows with the
        longest row. The chunked one needs bf16 activations, K = V = 128 on gfx942/gfx950,
-       and no more rows than the pool has slots. It also needs
+       no more rows than the pool has slots, and a bucket whose v stays under the 2**31
+       elements FlyDSL's prepare takes (fewer than 524288 tokens at 32 value heads of
+       128 on a rank); a longer one takes the sequential kernel. It also needs
        AITER 0.1.25, whose stages that schedule was checked against, both as the installed
        distribution and as the package Python imports (that distribution's own copy), and
        AITER's own check letting FlyDSL's prepare serve. ``GDNManager.can_capture_step``

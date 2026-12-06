@@ -495,6 +495,7 @@ class GDNManager(LinearAttnManager):
                 "GDN runs %d capture buckets eagerly: %s", len({spec.bucket for spec in eager}),
                 self._kernels.uncapturable_prefill(
                     first.max_row_tokens, self._prefill_rows(first), self._split_walk_bound(first),
+                    first.num_tokens,
                 ),
             )
         self._eager_buckets.update(spec.bucket for spec in eager)
@@ -566,7 +567,7 @@ class GDNManager(LinearAttnManager):
         # captures where the backend can, its cost growing with the longest row.
         decodes = spec.max_row_tokens <= 1 and not spec.forces_prefill and spec.bucket.graph_walk not in self._splits
         return decodes or self._kernels.uncapturable_prefill(
-            spec.max_row_tokens, self._prefill_rows(spec), self._split_walk_bound(spec),
+            spec.max_row_tokens, self._prefill_rows(spec), self._split_walk_bound(spec), spec.num_tokens,
         ) is None
 
     def _prefill_rows(self, spec: CGSlotSpec) -> int:
