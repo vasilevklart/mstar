@@ -420,9 +420,11 @@ def _fails_in_capture_end(x: torch.Tensor) -> torch.Tensor:
     _succeeds, _runs_out_of_memory,
     pytest.param(_fails_in_capture_end, marks=pytest.mark.skipif(
         current_platform.is_rocm(),
-        reason="the matmul on the side stream never returns, before capture_end could refuse the capture: "
-               "hipBLASLt reports 'operation not permitted when stream is capturing' (hipblaslt.cpp:147) and "
-               "blocks in the call, a hang in C that pytest-timeout can't stop; issue not filed yet")),
+        reason="the process deadlocks before capture_end could refuse the capture: the side stream's matmul "
+               "creates a hipBLASLt handle in the capture, hipblasLtCreate fails with 'operation not permitted "
+               "when stream is capturing' (hipblaslt.cpp:147, ROCm 7.2) and calls exit(), and exit's "
+               "thread-local destructors wait on the lock of torch's BLASLt handle pool, which the creating "
+               "call holds; a hang in C that pytest-timeout can't stop; issue not filed yet")),
 ])
 def test_a_throwaway_capture_frees_its_memory_pass_or_fail(forward, monkeypatch):
     """torch releases a graph's pool only for a capture that ended. One that
@@ -516,7 +518,8 @@ def test_graphs_take_no_more_executable_memory_than_sizing_counts():
 @pytest.mark.gpu_exclusive
 @pytest.mark.skipif(
     not current_platform.is_cuda(),
-    reason="sizing holds copies of a graph only where it measures them, through libcuda (`ExecutableMemory`)")
+    reason="sizing holds copies of a graph only where it measures them, through libcuda (`ExecutableMemory`): "
+           "on ROCm it counts no executable memory, the gap the strict xfail above marks; issue not filed yet")
 def test_graphs_captured_after_the_copies_are_released_reuse_their_memory():
     """The plan credits a walk's graphs with what its copies held, so once the
     copies are released the graphs must reuse at least that."""
