@@ -3410,7 +3410,7 @@ class Engine:
         ctx.resident_plan = None
         if lease is not None:
             batch.lease_slot(lease)
-            ctx.force_prefill = cg_runner.is_packed(lease)
+            ctx.force_prefill = cg_runner.forces_prefill(lease)
             ctx.lean = lease.bucket.lean
         return lease
 

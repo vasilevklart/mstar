@@ -62,16 +62,11 @@ class CGSlotSpec:
     @property
     def forces_prefill(self) -> bool:
         """Whether a step of this bucket plans as prefill whatever its rows'
-        lengths (`StepContext.force_prefill`): the runners set it for a packed
-        capture, whose replays may carry prompts."""
-        from mstar.engine.accelerator_graph_config import (
-            AcceleratorGraphConfigType,
-            PiecewiseConfigType,
-        )
+        lengths (`StepContext.force_prefill`), as the runners set it: see
+        `accelerator_graph_config.forces_prefill`."""
+        from mstar.engine.accelerator_graph_config import forces_prefill
 
-        return self.config.get_config_type() in (
-            AcceleratorGraphConfigType.FLASH_INFER_PACKED, PiecewiseConfigType.PACKED,
-        )
+        return forces_prefill(self.config)
 
     def __str__(self) -> str:
         return f"{self.bucket} slot={self.slot}"

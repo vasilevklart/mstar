@@ -27,6 +27,7 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseCaptureShape,
     PiecewiseConfigType,
     apply_token_ladders,
+    forces_prefill,
     replayed_step_tokens,
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, KVStep, Resource, SlotLease, StepContext, StepRunner
@@ -301,10 +302,6 @@ def fail_if_required_regions_dropped(missing: list[str]) -> None:
             "accelerator graph capture left out " + ", ".join(missing) + ", which their regions "
             "require (no eager path serves them): free GPU memory, or capture fewer of their shapes"
         )
-
-
-def _is_packed(config: AcceleratorGraphConfig) -> bool:
-    return config.get_config_type() == AcceleratorGraphConfigType.FLASH_INFER_PACKED
 
 
 class CaptureCost(NamedTuple):
@@ -1353,7 +1350,7 @@ class AcceleratorGraphRunner:
                 slot=spec.slot,
                 capture=True,
                 slot_lease=lease,
-                force_prefill=_is_packed(config),
+                force_prefill=spec.forces_prefill,
                 # a lean twin records none of its lean resources' kernels
                 lean=spec.bucket.lean,
             ))
@@ -1651,9 +1648,9 @@ class AcceleratorGraphRunner:
             graph_walk, bs, num_tokens, cg_key_info
         ) is not None
 
-    def is_packed(self, lease: SlotLease) -> bool:
-        """Whether ``lease`` replays a packed capture."""
-        return _is_packed(self._buckets[lease.bucket].config)
+    def forces_prefill(self, lease: SlotLease) -> bool:
+        """Whether a step that replays ``lease`` plans as prefill whatever its rows' lengths (`forces_prefill`)."""
+        return forces_prefill(self._buckets[lease.bucket].config)
 
     def lease_slot(
         self, graph_walk: str, bs: int,
@@ -2519,7 +2516,7 @@ class PiecewiseAcceleratorGraphRunner:
             slot=slot,
             capture=capture,
             slot_lease=None if bucket is None else SlotLease(slot=slot, bucket=bucket),
-            force_prefill=self._config.get_config_type() == PiecewiseConfigType.PACKED,
+            force_prefill=forces_prefill(self._config),
             lean=self._lean,
         )
         ctx.set_padded_rids(tuple(request_ids))

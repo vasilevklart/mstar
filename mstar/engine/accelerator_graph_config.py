@@ -696,3 +696,13 @@ class PiecewisePackedConfig(PiecewiseAcceleratorGraphConfig):
         # zero-length padding rows keep the planned qo_indptr summing to the
         # real token count, so attention skips the padded tail
         return list(seq_lens) + [0] * (shape.bs - real_bs)
+
+
+def forces_prefill(config: AcceleratorGraphConfig | PiecewiseAcceleratorGraphConfig) -> bool:
+    """Whether a step that replays ``config``'s captures, or runs its region
+    eagerly, plans as prefill whatever its rows' lengths
+    (`StepContext.force_prefill`): a packed capture's replays may carry
+    one-token prompts, which a resource would otherwise take for decode rows.
+    The runners set the flag from this alone, and a resource answering for a
+    bucket reads it through `CGSlotSpec.forces_prefill`."""
+    return config.get_config_type() in (AcceleratorGraphConfigType.FLASH_INFER_PACKED, PiecewiseConfigType.PACKED)
