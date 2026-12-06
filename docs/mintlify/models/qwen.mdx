@@ -54,7 +54,7 @@ For a first request on one GPU, start with Qwen3.5-0.8B. The 27B checkpoints sha
    "configs": [{"file": "qwen3_8b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU."}]}
 ]} />
 
-A request's prompt and output together can use up to the `max_position_embeddings` in the checkpoint's `config.json`: 262144 on the Qwen3.5 and Qwen3.8 checkpoints, and 40960 on Qwen3-8B. Every Qwen3.5 and Qwen3.8 config warms the vision path before it accepts requests. To send video, install FFmpeg's shared libraries so TorchCodec can decode it.
+A request's prompt and output together can use up to the `max_position_embeddings` in the checkpoint's `config.json`: 262144 on the Qwen3.5 and Qwen3.8 checkpoints, and 40960 on Qwen3-8B. Every Qwen3.5 and Qwen3.8 config warms the vision path before it accepts requests. To send video, install FFmpeg's shared libraries so TorchCodec can decode it. M\* replaces the template's `<|vision_start|><|video_pad|><|vision_end|>` with each frame group's own `<t seconds><|vision_start|>...<|vision_end|>`, with no pair around the groups, as transformers 5.25 and later lay it out and as [Qwen suggests](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/discussions/87) for its released checkpoints. It writes that layout whatever transformers version is installed, so on 5.17 to 5.24, which keep the template's pair as well, its prompt differs from the installed processor's.
 
 ## Send a request {#request}
 

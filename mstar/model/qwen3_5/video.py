@@ -1,11 +1,15 @@
 """Qwen3.5 video input: frame sampling, timestamps and the prompt layout.
 
-Mirrors transformers' ``Qwen3VLProcessor`` / ``Qwen3VLVideoProcessor``, which
-Qwen3.5 checkpoints name. A video renders as its chat-template triple with the
-pad replaced, per temporal group of ``temporal_patch_size`` frames, by
-``<{t:.1f} seconds><|vision_start|><|video_pad|>*n<|vision_end|>``; the outer
-sentinels stay. Only the pads are vision tokens: timestamps and every sentinel
-take text positions, and each group is placed in MRoPE like a one-frame image.
+Sampling, resizing and timestamps follow transformers' ``Qwen3VLProcessor`` /
+``Qwen3VLVideoProcessor``, which Qwen3.5 checkpoints name. The prompt is laid out
+as transformers 5.25 and later lay it out, whatever version is installed, so on
+5.17 to 5.24 it differs from the installed processor's. A video's chat-template triple
+``<|vision_start|><|video_pad|><|vision_end|>`` is replaced, per temporal group
+of ``temporal_patch_size`` frames, by
+``<{t:.1f} seconds><|vision_start|><|video_pad|>*n<|vision_end|>``, with no
+pair around the groups. Only the pads are vision tokens: timestamps and every
+sentinel take text positions, and each group is placed in MRoPE like a
+one-frame image.
 
 Kept free of engine imports so the parts that must match transformers can be
 tested without Triton.
@@ -109,12 +113,14 @@ def group_timestamps(
 def expand_video_pads(
     text: str, pad: str, start: str, end: str, timestamps: Sequence[Sequence[float]],
 ) -> str:
-    """Replace the nth ``pad`` in ``text`` with the nth video's groups.
+    """Replace the nth video placeholder in ``text`` with the nth video's groups.
 
-    One pad per group, expanded to the group's tokens afterwards
+    A placeholder is the template's ``start + pad + end``, or a ``pad`` outside
+    one; either becomes ``<t seconds>`` + ``start + pad + end`` per group. One
+    pad per group, expanded to the group's tokens afterwards
     (`expand_media_pads`), as an image's pad is.
     """
-    pieces = text.split(pad)
+    pieces = text.replace(start + pad + end, pad).split(pad)
     if len(pieces) != len(timestamps) + 1:
         raise ValueError(
             f"the rendered prompt has {len(pieces) - 1} video placeholders "
