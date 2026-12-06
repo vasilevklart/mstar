@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import inspect
+import logging
 import sys
 from contextlib import contextmanager
 from functools import partial
@@ -36,7 +37,8 @@ from mstar.engine.accelerator_graph_runner import (
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, SubmoduleStep
 from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform, XpuPlatform
-from mstar.platforms.graph_driver import loaded_library
+from mstar.platforms import interface as platform_interface
+from mstar.platforms.runtime_library import mapped_library
 from mstar.testing_utils.engine import make_engine, make_mgmt
 
 _GIB = 2**30
@@ -657,28 +659,67 @@ def test_a_graph_whose_executable_memory_cannot_be_measured_is_left_unsized(monk
     assert memory is None, "a graph whose executable memory went unmeasured must not be planned"
 
 
-def test_each_gpu_platform_measures_graphs_through_its_own_driver():
+_TORCH_HIP = "/venv/torch/lib/libamdhip64.so.7"
+
+
+@pytest.fixture
+def hip_runtime(monkeypatch):
+    """A ROCm process whose torch mapped its HIP runtime at ``_TORCH_HIP``, or (``.missing()``) none."""
+
+    def missing():
+        def raise_(stem):
+            raise OSError(f"expected one {stem} mapped by torch, found []")
+        monkeypatch.setattr(platform_interface, "mapped_library", raise_)
+
+    monkeypatch.setattr(platform_interface, "mapped_library", lambda stem: _TORCH_HIP)
+    platform_interface._hip_graph_driver.cache_clear()
+    platform_interface._warn_once.cache_clear()
+    yield SimpleNamespace(missing=missing)
+    platform_interface._hip_graph_driver.cache_clear()
+    platform_interface._warn_once.cache_clear()
+
+
+def test_each_gpu_platform_measures_graphs_through_its_own_driver(hip_runtime):
     """libcuda on NVIDIA, HIP's runtime on AMD; elsewhere capture sizing counts no executable memory."""
     cuda, hip = CudaPlatform().graph_driver(), RocmPlatform().graph_driver()
     assert (cuda.library, cuda.prefix) == ("libcuda.so.1", "cu")
-    assert hip.prefix == "hip" and hip.library.rsplit("/", 1)[-1].startswith("libamdhip64.so")
+    assert (hip.library, hip.prefix) == (_TORCH_HIP, "hip")
     assert CpuPlatform().graph_driver() is None and XpuPlatform().graph_driver() is None
 
 
-def test_the_hip_driver_is_the_runtime_torch_loaded(tmp_path):
-    """A ROCm wheel of torch carries its own HIP runtime; loading the system's by name beside it would start a
-    second runtime, which knows none of torch's graphs."""
-    maps = tmp_path / "maps"
-    maps.write_text(
+def test_the_hip_runtime_is_the_one_copy_torch_mapped(tmp_path):
+    """A ROCm wheel of torch carries its own HIP runtime; loading another by name beside it would start a second
+    runtime, which knows none of torch's graphs. So it is found by its mapping, and only one that is sure."""
+    one = (
         "7f00-7f10 r--p 00000000 08:01 1 /usr/lib/libc.so.6\n"
         "7f20-7f30 r-xp 00000000 00:00 0\n"
-        "7f40-7f50 r-xp 00000000 08:01 2 /venv/torch/lib/libamdhip64.so.7\n"
+        f"7f40-7f50 r-xp 00000000 08:01 2 {_TORCH_HIP}\n"
+        f"7f50-7f60 r--p 00010000 08:01 2 {_TORCH_HIP}\n"
     )
-    assert loaded_library("libamdhip64.so", str(maps)) == "/venv/torch/lib/libamdhip64.so.7"
-    assert loaded_library("libamdhip64.so", str(tmp_path / "none")) == "libamdhip64.so"
+    maps = tmp_path / "maps"
+    maps.write_text(one)
+    assert mapped_library("libamdhip64", str(maps)) == _TORCH_HIP
+    for unsure in (
+        "7f00-7f10 r--p 00000000 08:01 1 /usr/lib/libc.so.6\n",
+        one + "7f70-7f80 r-xp 00000000 08:01 3 /opt/rocm/lib/libamdhip64.so.7\n",
+        f"7f40-7f50 r-xp 00000000 08:01 2 {_TORCH_HIP} (deleted)\n",
+    ):
+        maps.write_text(unsure)
+        with pytest.raises(OSError, match="expected one libamdhip64"):
+            mapped_library("libamdhip64", str(maps))
 
 
-def test_a_rocm_capture_is_sized_with_its_executable_memory(monkeypatch):
+def test_rocm_counts_no_executable_memory_where_torchs_hip_runtime_is_not_found(hip_runtime, caplog):
+    """as before graphs were measured on ROCm, with one warning, rather than failing the worker's start"""
+    hip_runtime.missing()
+    with caplog.at_level(logging.WARNING, logger="mstar.platforms.interface"):
+        assert RocmPlatform().graph_driver() is None and RocmPlatform().graph_driver() is None
+    assert [r.getMessage() for r in caplog.records] == [
+        "Capture sizing counts no graph executable memory on ROCm: expected one libamdhip64 mapped by torch, found []",
+    ]
+
+
+def test_a_rocm_capture_is_sized_with_its_executable_memory(monkeypatch, hip_runtime):
     """On an MI300X, 8 graphs of 4096 adds took 16 MiB outside their pool while sizing, which measured
     through libcuda alone, counted none of it."""
     stub = _StubDriver({})

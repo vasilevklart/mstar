@@ -408,7 +408,8 @@ class ExecutableMemory:
         self._copies.clear()
 
 
-#: the driver maps executable memory in pieces of 2 MiB
+#: CUDA's driver maps executable memory in pieces of 2 MiB. HIP's is taken to be the same, which errs high on an
+#: MI300X: 18 MiB counted for 8 graphs that took 16.
 _EXEC_PIECE = 2 * 2**20
 #: copies are counted until they take 16 MiB, so the one piece added to a count is an eighth of it at most
 _MEASURE_BYTES = 16 * 2**20

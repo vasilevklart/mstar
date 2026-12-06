@@ -42,17 +42,3 @@ class GraphDriver:
 
     def __repr__(self) -> str:
         return f"GraphDriver({self.library!r}, {self.prefix!r})"
-
-
-def loaded_library(name: str, maps: str = "/proc/self/maps") -> str:
-    """The path of the copy of library ``name`` this process has loaded, else ``name``. A ROCm wheel of
-    torch carries its own HIP runtime, and loading another one beside it by name would start a second."""
-    try:
-        with open(maps) as f:
-            for line in f:
-                path = line.split()[-1]
-                if path.rsplit("/", 1)[-1].startswith(name):
-                    return path
-    except OSError:
-        pass
-    return name

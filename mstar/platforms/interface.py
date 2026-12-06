@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import functools
+import logging
 import re
 from collections.abc import Callable
 from pathlib import Path
 
 import torch
 
-from mstar.platforms.graph_driver import GraphDriver, loaded_library
+from mstar.platforms.graph_driver import GraphDriver
 from mstar.platforms.ptxas import blackwell_ptxas_env
+from mstar.platforms.runtime_library import mapped_library
+
+logger = logging.getLogger(__name__)
 
 
 class Platform:
@@ -191,14 +195,23 @@ class RocmPlatform(Platform):
     def pci_address(self, device_index: int) -> str | None:
         return _torch_pci_address(device_index)
 
-    def graph_driver(self) -> GraphDriver:
-        return _hip_graph_driver()
+    def graph_driver(self) -> GraphDriver | None:
+        # the HIP runtime torch loaded, which a ROCm wheel carries
+        try:
+            return _hip_graph_driver()
+        except OSError as error:
+            _warn_once(f"Capture sizing counts no graph executable memory on ROCm: {error}")
+            return None
+
+
+@functools.cache  # a hit only: a lookup that raised is tried again
+def _hip_graph_driver() -> GraphDriver:
+    return GraphDriver(mapped_library("libamdhip64"), "hip")
 
 
 @functools.cache
-def _hip_graph_driver() -> GraphDriver:
-    # the HIP runtime torch loaded, which a ROCm wheel carries
-    return GraphDriver(loaded_library("libamdhip64.so"), "hip")
+def _warn_once(message: str) -> None:
+    logger.warning(message)
 
 
 class XpuPlatform(Platform):

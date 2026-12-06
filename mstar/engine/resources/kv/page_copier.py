@@ -24,6 +24,7 @@ from typing import NamedTuple
 import torch
 
 from mstar.platforms import current_platform
+from mstar.platforms.runtime_library import mapped_library
 
 logger = logging.getLogger(__name__)
 
@@ -193,13 +194,7 @@ class _MappedRuntimeCopier(_Memcpy2DCopier):
     def __init__(self):
         super().__init__()
         torch.cuda.init()
-        with open("/proc/self/maps") as maps:
-            paths = {
-                line.split()[-1] for line in maps if f"/{self._lib}.so" in line
-            }
-        if len(paths) != 1:
-            raise OSError(f"expected one {self._lib} mapped by torch, found {sorted(paths)}")
-        lib = self._dll(paths.pop())
+        lib = self._dll(mapped_library(self._lib))
         max_pitch = ctypes.c_int()
         err = getattr(lib, self._attr_symbol)(
             ctypes.byref(max_pitch), self._max_pitch_attr, torch.cuda.current_device()
