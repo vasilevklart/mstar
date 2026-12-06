@@ -209,6 +209,36 @@ def _gpu_neighbours(request, _gpu_locks):
         fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+# --- a conductor to launch workers from ----------------------------------------
+
+@pytest.fixture
+def fake_conductor():
+    """``make(workers, devices, **attrs)``: a stand-in ``self`` for
+    ``Conductor._launch_workers`` with every attribute the launch reads, for
+    ``workers`` on ``devices``, and ``attrs`` on top. One copy, so an attribute the
+    launch starts reading is added here once rather than in every test that
+    launches."""
+    from types import SimpleNamespace
+
+    def make(workers, devices, **attrs):
+        conductor = SimpleNamespace(
+            worker_ids=workers, _worker_devices=devices, _worker_processes=[],
+            _per_worker_graphs=dict.fromkeys(workers), per_worker_sharding_config=dict.fromkeys(workers),
+            parallel_config=SimpleNamespace(per_worker_config=dict.fromkeys(workers)),
+            model_config={}, _all_worker_graph_ids_to_graph_walks={}, _all_worker_graph_ids_to_nodes={},
+            _all_worker_graph_ids_to_dyn_loops={}, _all_worker_graph_ids_to_instances={},
+            hostname="localhost", socket_path_prefix="/tmp/x", _dist_init_method="", model=None,
+            enable_nvtx=False, enable_prof=False, log_level="INFO", tensor_comm_protocol=None,
+            tcp_transfer_device="", _status_interval_s=None, _mps_requested=False, _mps=None,
+            _declaration_digests={}, shutdown=None,
+        )
+        for name, value in attrs.items():
+            setattr(conductor, name, value)
+        return conductor
+
+    return make
+
+
 # --- host GPUs -----------------------------------------------------------------
 
 @pytest.fixture

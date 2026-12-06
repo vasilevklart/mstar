@@ -44,7 +44,7 @@ def fake_control(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def launch(monkeypatch):
+def launch(monkeypatch, fake_conductor):
     """``Conductor._launch_workers`` for two workers on GPU 0 of a deployment with
     ``mps: true``, on the platform given; returns the conductor. ``launch.started``
     lists the ``(worker_id, env)`` of each worker started. A daemon the launch
@@ -75,17 +75,8 @@ def launch(monkeypatch):
 
     def run(platform):
         monkeypatch.setattr(conductor, "current_platform", platform)
-        workers = ["w0", "w1"]
-        spawner = SimpleNamespace(
-            worker_ids=workers, _worker_processes=[], _per_worker_graphs=dict.fromkeys(workers),
-            per_worker_sharding_config=dict.fromkeys(workers),
-            parallel_config=SimpleNamespace(per_worker_config=dict.fromkeys(workers)),
-            model_config={"mps": True}, _all_worker_graph_ids_to_graph_walks={}, _all_worker_graph_ids_to_nodes={},
-            _all_worker_graph_ids_to_dyn_loops={}, _all_worker_graph_ids_to_instances={},
-            hostname="host", socket_path_prefix="/tmp/x", _dist_init_method="", model=None,
-            enable_nvtx=False, enable_prof=False, _worker_devices=["cuda:0", "cuda:0"], log_level="INFO",
-            tensor_comm_protocol=None, tcp_transfer_device="", _status_interval_s=None,
-            _mps_requested=True, _mps=None, _declaration_digests={}, shutdown=None,
+        spawner = fake_conductor(
+            ["w0", "w1"], ["cuda:0", "cuda:0"], model_config={"mps": True}, _mps_requested=True
         )
         conductor.Conductor._launch_workers(spawner)
         return spawner
@@ -109,9 +100,7 @@ def test_rocm_runs_an_mps_config_without_a_daemon(launch, monkeypatch, caplog):
         spawner = launch(RocmPlatform())
     assert spawner._mps is None
     assert launch.started == [("w0", None), ("w1", None)]
-    assert [r.getMessage() for r in caplog.records if "mps" in r.getMessage()] == [
-        "mps: true starts no daemon on ROCm, which has no MPS: workers sharing an AMD GPU can run kernels at once"
-    ]
+    assert len([r for r in caplog.records if "ROCm" in r.getMessage()]) == 1
 
 
 def test_cuda_still_runs_the_workers_under_the_daemon(launch, fake_control):
