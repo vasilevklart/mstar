@@ -5,10 +5,9 @@ Qwen3.5 checkpoints name. A video's chat-template triple
 ``<|vision_start|><|video_pad|><|vision_end|>`` is replaced, per temporal group
 of ``temporal_patch_size`` frames, by
 ``<{t:.1f} seconds><|vision_start|><|video_pad|>*n<|vision_end|>``, with no
-pair around the groups: the layout the checkpoints were trained on
-(transformers 5.10 to 5.24 kept the template's pair too, a bug 5.25 fixed).
-Only the pads are vision tokens: timestamps and every sentinel take text
-positions, and each group is placed in MRoPE like a one-frame image.
+pair around the groups. Only the pads are vision tokens: timestamps and every
+sentinel take text positions, and each group is placed in MRoPE like a
+one-frame image.
 
 Kept free of engine imports so the parts that must match transformers can be
 tested without Triton.

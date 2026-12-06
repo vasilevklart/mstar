@@ -331,8 +331,8 @@ def test_expand_video_pads_writes_a_triple_per_group():
     out = expand_video_pads(
         text, "<|video_pad|>", "<|vision_start|>", "<|vision_end|>", [[0.25, 1.5], [3.0]],
     )
-    # no pair around the groups; on 5.10-5.24 the processor comparison sees
-    # only a bare pad (`OUTER_PAIR`), so this literal pins the layout there
+    # no pair around the groups; where `OUTER_PAIR` is set the processor
+    # comparison sees only a bare pad, so this literal pins the layout there
     assert out == (
         "a<0.2 seconds><|vision_start|><|video_pad|><|vision_end|>"
         "<1.5 seconds><|vision_start|><|video_pad|><|vision_end|>b"
