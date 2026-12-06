@@ -144,7 +144,6 @@ def test_cfg_ranks_keep_every_head(tp, sp, ulysses, heads):
     shards."""
     from mstar.distributed.communication import CommGroup, JointGroups
     from mstar.engine.resources import RaggedAttentionConfig, RaggedAttentionSpec
-    from mstar.engine.resources.attn.ragged.config import RaggedAttnBackend
     from mstar.engine.resources.base import EngineResourceInfo, build_resource
     from mstar.engine.resources.sequence_shard import SeqShardSpec
 
@@ -154,9 +153,7 @@ def test_cfg_ranks_keep_every_head(tp, sp, ulysses, heads):
     joint = JointGroups(tp_group=group(tp), sp_group=group(sp), cfg_group=group(2), instance=group(tp * sp * 2))
     spec = RaggedAttentionSpec(
         resource_key="by_hand", nodes={"dit"},
-        # named, so every platform builds the manager whose plan arguments (`_kwargs`) this reads,
-        # FlashInfer's: on ROCm, AUTO is AITER's where the steps don't split, which keeps none
-        config=RaggedAttentionConfig(num_qo_heads=8, num_kv_heads=8, head_dim=64, backend=RaggedAttnBackend.FLASHINFER),
+        config=RaggedAttentionConfig(num_qo_heads=8, num_kv_heads=8, head_dim=64),
     )
     # what `RaggedAttentionSpec.derive` sets over a node whose sequence shard splits a label the spec lists
     spec.shard_key, spec.sp_exchange = ("shard", "ulysses") if ulysses else (None, "none")

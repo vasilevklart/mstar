@@ -25,7 +25,7 @@ from mstar.distributed import communication
 from mstar.distributed.communication import CommGroup, JointGroups, gather_sequence, sp_seq_split
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec
 from mstar.engine.resources.attn.ragged.base import RaggedAttnManager
-from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec, RaggedAttnBackend
+from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.context_parallel import gather_merge, merge, stripe_owners
 from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig
@@ -612,12 +612,7 @@ def test_a_shard_that_never_splits_plans_every_step_copied():
                                               num_qo_heads=1, context_parallel=True)),
             AttentionSpec("attn", {"n"}, AttentionConfig(kv_cache="kv")),
             SeqShardSpec("shard", {"n"}, ("main",), 0),
-            # named, so every platform builds the manager whose plan arguments (`_kwargs`) the
-            # assertion reads, FlashInfer's: on ROCm, AUTO is AITER's on the copied node, which keeps
-            # none, and the dense one on the splitting node
-            RaggedAttentionSpec(
-                "ragged", {"n"}, RaggedAttentionConfig(2, 2, 8, backend=RaggedAttnBackend.FLASHINFER), labels={"main"},
-            ),
+            RaggedAttentionSpec("ragged", {"n"}, RaggedAttentionConfig(2, 2, 8), labels={"main"}),
         ]
         apply_yaml_overrides(specs, {"resources": {} if choice is None else {"shard": {"exchange": choice}}})
         by_key = resolve_spec_dependencies(specs)

@@ -34,16 +34,12 @@ def reference_attention(q, k, v, causal=True, window_left=-1):
 
 def cpu_reference_specs(specs: dict) -> dict:
     """``specs``, a node's by key, with every ragged attention set to run on the reference: in fp32,
-    the CPU math's dtype, on the FlashInfer backend, with a 1 MiB workspace. The backend is named
-    because ``AUTO`` follows the platform, not the device: on ROCm it is AITER's GPU kernel even for
-    a CPU device, which refuses the CPU tensors."""
+    the CPU math's dtype, with a 1 MiB workspace."""
     from mstar.engine.resources import RaggedAttentionConfig
-    from mstar.engine.resources.attn.ragged.config import RaggedAttnBackend
 
     for spec in specs.values():
         if isinstance(getattr(spec, "config", None), RaggedAttentionConfig):
             spec.config.dtype, spec.config.workspace_mb = torch.float32, 1
-            spec.config.backend = RaggedAttnBackend.FLASHINFER
     return specs
 
 

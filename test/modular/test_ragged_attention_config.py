@@ -18,20 +18,15 @@ sys.path.insert(0, ".")
 
 from mstar.engine.resources import RaggedAttentionConfig, RaggedAttentionSpec  # noqa: E402
 from mstar.engine.resources.attn.ragged.base import RaggedAttnManager  # noqa: E402
-from mstar.engine.resources.attn.ragged.config import RaggedAttnBackend  # noqa: E402
 from mstar.engine.resources.base import EngineResourceInfo  # noqa: E402
 
 CPU = torch.device("cpu")
 
 
 def _spec(dtype=None) -> RaggedAttentionSpec:
-    # named, so every platform builds the manager whose plan arguments (`_kwargs`) the dtype tests
-    # read, FlashInfer's: on ROCm, AUTO is AITER's, which keeps none
     return RaggedAttentionSpec(
         resource_key="dit_attn", nodes={"dit"},
-        config=RaggedAttentionConfig(
-            num_qo_heads=2, num_kv_heads=2, head_dim=128, dtype=dtype, backend=RaggedAttnBackend.FLASHINFER,
-        ),
+        config=RaggedAttentionConfig(num_qo_heads=2, num_kv_heads=2, head_dim=128, dtype=dtype),
     )
 
 
