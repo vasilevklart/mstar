@@ -357,7 +357,8 @@ def test_a_rows_hip_options_reach_the_traced_launch():
     """Traced as the engine compiles (dynamic=None: the batch static, then symbolic from its
     second size), each GEMM launches with its row's options in the config Inductor compiles from,
     in one graph per compile. Dynamo gives a plain launch's warps and stages a config of its own,
-    with no kwargs, so HIP options passed at the launch are gone."""
+    with no kwargs; HIP options passed at the launch stay among the launch's arguments, which
+    Inductor's code drops."""
     from mstar.utils.fused_moe import align, fused_experts, kernels
 
     assert align._cuda_op_available(), "the align op did not build, so fused_experts takes the default tiles"
