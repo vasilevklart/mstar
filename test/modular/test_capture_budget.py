@@ -17,7 +17,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Collection
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -1237,6 +1237,42 @@ def test_the_plan_keeps_room_for_the_blas_workspaces_of_every_stream_that_runs_s
     engine._plan_captures({"Talker": talker}, {"Talker": {}})
 
     assert read == [8 * _GIB - (1 + len(side)) * 33 * _MIB] * 2, "free memory, read after the clear, less a stream's"
+
+
+def test_measuring_a_streams_blas_workspaces_needs_no_room_beside_the_ones_held(monkeypatch):
+    """The sizing thread still holds its stream's workspaces as the plan
+    measures a scratch stream's. Made beside them, the probe needs a stream's
+    more room (33 MiB on H200), and on a device with less one rank raises out
+    of memory while the others wait at their next collective. Cleared, and
+    given back to the device, the held ones leave the probe their room. The
+    device here has none besides."""
+    workspace = 33 * _MIB
+    # allocated: the workspaces held; cached: freed to the allocator, not yet to the device
+    memory = {"allocated": workspace, "cached": 0, "free": 0}
+
+    def clear():
+        memory["cached"] += memory["allocated"]
+        memory["allocated"] = 0
+
+    def empty_cache():
+        memory["free"] += memory["cached"]
+        memory["cached"] = 0
+
+    def make(device):
+        if memory["free"] < workspace:
+            raise torch.OutOfMemoryError("no room for the scratch stream's workspaces")
+        memory["free"] -= workspace
+        memory["allocated"] += workspace
+
+    monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", clear, raising=False)
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: memory["allocated"])
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: object())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(accelerator_graph_runner, "_make_blas_workspaces", make)
+
+    assert accelerator_graph_runner.clear_blas_workspaces(torch.device("cuda", 0)) == workspace
+    assert memory["allocated"] == 0, "the scratch stream's workspaces go too"
 
 
 _STEPS = """

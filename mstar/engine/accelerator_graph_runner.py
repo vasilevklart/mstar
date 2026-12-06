@@ -503,7 +503,14 @@ def clear_blas_workspaces(device: torch.device) -> int:
     what the sizing thread's streams hold when the plan reads free memory is
     not what serving holds: the thread that runs steps (``knobs:
     step_threads``) makes its own, on each stream it steps on. So the plan
-    clears them all and keeps these bytes free for each of those streams."""
+    clears them all and keeps these bytes free for each of those streams.
+
+    The scratch stream's are made once every other's has gone back to the
+    device: made beside the sizing thread's, they would need a stream's more
+    room (33 MiB on H200), and on a device that full one rank would raise out
+    of memory while the others wait at their next collective."""
+    torch._C._cuda_clearCublasWorkspaces()
+    torch.cuda.empty_cache()
     scratch = torch.cuda.Stream(device)
     before = torch.cuda.memory_allocated(device)
     with torch.cuda.stream(scratch):
