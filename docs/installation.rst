@@ -230,20 +230,23 @@ Set up every shell that runs M* the same way, from the directory the script ran 
 
    source mstar/.venv/bin/activate
    export ROCM_PATH=/opt/rocm-7.2.0
-   export PATH="$ROCM_PATH/bin:$PATH"
+   # ffmpeg/bin goes last, so the host's own programs, such as openssl, come first
+   export PATH="$ROCM_PATH/bin:$PATH:$PWD/ffmpeg/bin"
    export LD_LIBRARY_PATH="$PWD/ffmpeg/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-Then check the install on the GPU. The first ``python`` line stops if PyTorch doesn't see an
-AMD GPU, and the tests check attention, RoPE and sampling on the GPU against references:
+Then check the install on the GPU, from the same directory. Each command runs only if the one
+before it passed, and the parentheses leave the shell in that directory, so you can run the check
+again later. The first ``python`` command fails if PyTorch doesn't see an AMD GPU, and the tests
+check attention, RoPE and sampling on the GPU against references:
 
 .. code-block:: bash
 
-   cd mstar
-   python -c "from mstar.platforms import current_platform as p; assert p.is_rocm(), p; print(p, p.arch())"
-   # RocmPlatform() gfx942
-   # on Rocky Linux 9, openssl fails to start here if conda-forge's OpenSSL is back in ffmpeg/lib
-   openssl version
-   python -m pytest -q test/rocm/test_attention_aiter.py test/rocm/test_rope.py test/rocm/test_sampler.py
+   # prints RocmPlatform() gfx942, OpenSSL's version, then the tests' results
+   # (on Rocky Linux 9, openssl fails to start if conda-forge's OpenSSL is back in ffmpeg/lib)
+   (cd mstar &&
+     python -c "from mstar.platforms import current_platform as p; assert p.is_rocm(), p; print(p, p.arch())" &&
+     openssl version &&
+     python -m pytest -q test/rocm/test_attention_aiter.py test/rocm/test_rope.py test/rocm/test_sampler.py)
 
 Whenever you change extras, pass the constraints and overrides files to ``uv pip install``
 again, or it replaces AMD's FlashInfer with NVIDIA's, and run the check again.
@@ -251,10 +254,14 @@ again, or it replaces AMD's FlashInfer with NVIDIA's, and run the check again.
 AMD FlashInfer, AITER and the mixture-of-experts kernel find ``hipcc`` through ``ROCM_PATH`` and
 ``PATH`` the first time a kernel builds, and AMD FlashInfer caches its builds in
 ``~/.cache/flashinfer``. torchcodec finds FFmpeg through ``LD_LIBRARY_PATH``. If it finds none,
-WAV, FLAC, OGG and MP3 uploads still decode through soundfile and Cosmos3 decodes video through
-PyAV, but other models refuse video and the other audio formats. ``ffmpeg/lib`` also holds
+uploads that a model decodes with soundfile (WAV, FLAC, OGG and MP3) or PyAV (Cosmos3's and
+Qwen3-Omni's video) still work, but those it decodes with torchcodec, which covers the other
+models' video and the other audio formats, are refused. ``ffmpeg/lib`` also holds
 conda-forge's libstdc++ and zlib, which then load before the system's in every program in that
-shell, so set it in the shells that run M* rather than in a shell profile.
+shell, so set it in the shells that run M* rather than in a shell profile. The servers put
+generated sound into generated video by running ``ffmpeg`` and ``ffprobe``, which the serving
+shell finds in ``ffmpeg/bin`` if the host has none of its own. Without them, a video generation
+that asks for sound returns the video without it.
 
 If a 64-bit process on the host loads OpenSSL 3's ``libssl.so.3`` and ``libcrypto.so.3`` from
 outside ``ffmpeg``, the block deletes conda-forge's copies from ``ffmpeg/lib``, so FFmpeg loads
