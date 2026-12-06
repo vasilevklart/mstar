@@ -13,13 +13,11 @@ model_kwargs:
   moe_quant_kernel: "auto"
   mtp_num_draft_tokens: 0
   prefill_graphs: true
-  # image and video input, through the vision_encoder node below
+  # image and video input, through the vision_encoder node below. The 2048-token
+  # window holds a prompt's images and videos too, so one image, and one whole
+  # video, is resized to at most half of it (1024 tokens) unless
+  # max_image_tokens or max_video_tokens sets another budget that fits.
   vision: true
-  # The 2048-token window holds a prompt's images and videos too: resize one
-  # image, and one whole video, to at most this many tokens (the checkpoint's
-  # processors allow 8000 and 240000).
-  max_image_tokens: 1024
-  max_video_tokens: 1024
 resources:
   kv_cache:
     max_num_pages: 1025

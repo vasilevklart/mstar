@@ -415,11 +415,11 @@ def test_budgets_cap_an_image_and_a_whole_video():
     from transformers.video_utils import VideoMetadata
 
     model = Glm5NextModel("x", config_variant="reduced", vision=True, kda_conv_dtype=torch.float32,
-                          max_image_tokens=64, max_video_tokens=48)
+                          max_image_tokens=16, max_video_tokens=48)
     model._image_processor = _image_processor()
     model._video_processor = Glm5NextVideoProcessor()
     image = model._image_intake(_image(560, 840, 6), {})
-    assert sum(image.tokens) <= 64 and sum(_model()._image_intake(_image(560, 840, 6), {}).tokens) > 64
+    assert sum(image.tokens) <= 16 and sum(_model()._image_intake(_image(560, 840, 6), {}).tokens) > 16
     meta = {"total_num_frames": 8, "fps": 4.0, "width": 336, "height": 224, "duration": 2.0,
             "video_backend": "torchcodec", "frames_indices": list(range(8))}
     torch.manual_seed(7)
@@ -437,6 +437,25 @@ def test_budgets_cap_an_image_and_a_whole_video():
     torch.testing.assert_close(normalize_byte_patches(patches, normalizer), want, rtol=0, atol=1e-6)
     with pytest.raises(ValueError, match="max_image_tokens"):
         Glm5NextModel("x", config_variant="reduced", max_image_tokens=8)
+
+
+def test_an_unset_budget_is_half_the_window_and_one_past_the_prompt_is_refused():
+    """Unset, one image, and one whole video, is resized to at most half the context window, which a prompt always
+    holds: 1024 tokens of the shipped vision config's 2048, 32 of the reduced model's 64. A budget set past the tokens
+    a prompt holds would turn every attachment resized to it into a 400, so startup refuses it."""
+    import yaml
+
+    serve = yaml.safe_load((Path(__file__).parents[2] / "configs" / "glm5_next_tp2_vision.yaml").read_text())
+    assert Glm5NextModel("x", **serve["model_kwargs"])._media_budgets == {"image": 1024, VIDEO: 1024}
+    # an image of 600 tokens at the processor's own 8000
+    assert sum(_model()._image_intake(_image(560, 840, 6), {}).tokens) <= 32
+    # the prompt leaves two decode steps of the window free, an MTP step's k + 1 tokens each
+    for k, room in ((0, 2046), (3, 2040)):
+        fits = Glm5NextModel("x", vision=True, mtp_num_draft_tokens=k, max_image_tokens=room, max_video_tokens=room)
+        assert fits._media_budgets == {"image": room, VIDEO: room}
+        for key in ("max_image_tokens", "max_video_tokens"):
+            with pytest.raises(ValueError, match=f"{key} is {room + 1}, past the {room} tokens a prompt holds"):
+                Glm5NextModel("x", vision=True, mtp_num_draft_tokens=k, **{key: room + 1})
 
 
 def test_a_video_too_short_for_a_frame_is_refused(tmp_path, monkeypatch):

@@ -300,6 +300,13 @@ class Glm5NextModelConfig:
         return min(self.index_topk, self.max_seq_len)
 
     @property
+    def prompt_limit(self) -> int:
+        """The most tokens a prompt may hold: decode runs at least one step, and one more may
+        already be scheduled when it stops, so the prompt leaves two steps' tokens of the
+        context free (an MTP step's k + 1)."""
+        return self.context_limit - 2 * (self.mtp_num_draft_tokens + 1)
+
+    @property
     def padded_head_dim(self) -> int:
         """qk_head_dim rounded up to a FlashInfer paged-kernel head dim (64, 128 or 256)."""
         for supported in (64, 128, 256):

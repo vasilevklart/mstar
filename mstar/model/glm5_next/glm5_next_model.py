@@ -194,15 +194,25 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                 MediaIntake("image", VISION, pad, self._image_intake),
                 MediaIntake(VIDEO, VISION, pad, self._video_intake, runs=self._video_runs),
             )
-        # The most tokens one image, and one whole video, is resized to: the processors' own budgets (8000 and
-        # 240000) unless the deployment sets less, as one whose context window is shorter than those does.
+        # The most tokens one image, and one whole video, is resized to, never past the processors' own budgets
+        # (`_budget`). Unset, half the context window (1024 of 2048), so an attachment at it leaves the other half
+        # to the rest of the prompt and the reply. One the prompt can't hold would turn every large attachment
+        # into a 400, so it is refused here.
+        window, limit = self.config.context_limit, self.config.prompt_limit
         self._media_budgets: dict[str, int] = {}
         for modality, key in (("image", "max_image_tokens"), (VIDEO, "max_video_tokens")):
             budget = kwargs.get(key)
             if budget is None:
+                self._media_budgets[modality] = min(window // 2, limit)
                 continue
             if isinstance(budget, bool) or not isinstance(budget, int) or budget < 16:
                 raise ValueError(f"{key} must be an integer of at least 16 (the processors' floor), got {budget!r}")
+            if budget > limit:
+                raise ValueError(
+                    f"{key} is {budget}, past the {limit} tokens a prompt holds in GLM-5.3-Flash's {window}-token "
+                    f"window, so every attachment resized to it would get a 400; set at most {limit}, or leave it "
+                    f"unset for {min(window // 2, limit)}"
+                )
             self._media_budgets[modality] = budget
         self._image_processor = None
         self._video_processor = None
@@ -452,11 +462,8 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         else:
             input_ids = self.tokenizer(prompt, return_tensors="pt").input_ids[0]
 
-        # Decode runs at least one step, and one more may already be scheduled
-        # when it stops, so the prompt leaves two steps' tokens of the context
-        # free (an MTP step keeps k + 1). A ValueError here reaches the client
-        # as a 400.
-        limit = self.config.context_limit - 2 * (self.config.mtp_num_draft_tokens + 1)
+        # A ValueError here reaches the client as a 400.
+        limit = self.config.prompt_limit
         if input_ids.numel() > limit:
             media = ""
             if prompt_in is not None:
@@ -621,10 +628,11 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         return PreparedMedia({"pixel_values": out["pixel_values"]}, [int(grid.prod()) // merge ** 2], [grid])
 
     def _budget(self, modality: str) -> dict[str, int]:
-        """The processor kwarg that caps an attachment's tokens, when the deployment sets one; the video processor
-        names its whole-video budget as the image processor does."""
-        budget = self._media_budgets.get(modality)
-        return {} if budget is None else {"max_image_tokens": budget}
+        """The processor kwarg that caps an attachment's tokens: the budget `__init__` set, within the processor's
+        own, which the checkpoint's config may set. The video processor names its whole-video budget as the image
+        processor does."""
+        processor = self.image_processor if modality == "image" else self.video_processor
+        return {"max_image_tokens": min(self._media_budgets[modality], processor.max_image_tokens)}
 
     def _video_runs(self, video: torch.Tensor, metadata: dict) -> int:
         """A video's runs of pads: one per frame group of ``temporal_patch_size`` sampled frames."""
