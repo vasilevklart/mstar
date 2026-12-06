@@ -783,8 +783,9 @@ default, so the model's 2176-8192 rungs, which no text step fills, stay eager) a
 vision bucket no longer than that. While chunking is on, the 4096-token vision buckets
 run eagerly: capturing them lengthens a cold start and serves text no faster. Where the
 chunked stages don't serve a bucket (other head dims, fp16 activations, an AITER release
-other than 0.1.25, which its schedule was checked against, or more rows than
-``gdn_state`` has slots), it captures a sequential kernel instead, up to 512 tokens;
+other than 0.1.25, which its schedule was checked against, a GPU where AITER's own check
+declines FlyDSL's prepare, or more rows than ``gdn_state`` has slots), it captures a
+sequential kernel instead, up to 512 tokens;
 larger ones run eagerly. ``linear_attn.max_captured_prefill_tokens`` sets one bound for
 both kernels, so setting it also caps the chunked kernel's buckets. Where the sequential
 kernel serves and steps are host-bound, as on a MoE, a bound past 512 can pay. Prefix

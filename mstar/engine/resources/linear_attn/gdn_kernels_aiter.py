@@ -119,6 +119,19 @@ def _imported_aiter_version() -> str | None:
     return __version__
 
 
+def _flydsl_prepares(device: torch.device) -> bool:
+    """Whether AITER's own check (``gdn_prepare_flydsl_supported``) lets
+    FlyDSL's prepare serve bf16 K = V = 128 on ``device``; where it declines,
+    AITER runs its Triton prepare pair instead. Besides shapes and dtypes it
+    probes the GPU through rocminfo, and a probe that fails declines on any
+    GPU. (It also declines a v of 2**31 elements or more, a bucket of that many
+    over its heads; see `AiterCapturedChunkedPrefill.run`.)"""
+    from aiter.ops.flydsl.linear_attention_prefill_kernels import gdn_prepare_flydsl_supported
+
+    probe = torch.empty((1, 1, 1, 128), dtype=torch.bfloat16, device=device)
+    return gdn_prepare_flydsl_supported(probe, probe)
+
+
 class _FreshSlots:
     """Zeroes the slot of every row that starts fresh, before each layer's
     kernel.
@@ -264,8 +277,11 @@ class AiterGDNKernels(GDNKernels):
         stage, which take bf16 K = V = 128 on gfx942/gfx950. The Triton stages
         AITER falls back to elsewhere (fp16 among them) are not, so fp16 or an
         unknown compute dtype keeps the sequential kernel, as does another
-        AITER release. The release is the imported package's, which must agree
-        with the installed distribution's.
+        AITER release, and a GPU where AITER's own check declines FlyDSL's
+        prepare: its Triton prepare pair also reads v as contiguous rows, where
+        the model hands the kernel a column view of its fused projection. The
+        release is the imported package's, which must agree with the installed
+        distribution's.
         """
         if compute_dtype is not torch.bfloat16:
             return (
@@ -295,6 +311,11 @@ class AiterGDNKernels(GDNKernels):
             return (
                 f"its bucket schedule is checked against AITER {_CHUNKED_CAPTURE_AITER}'s stages, and the "
                 f"AITER here is {imported or 'of no known release'}"
+            )
+        if not _flydsl_prepares(device):
+            return (
+                "AITER's own check declines FlyDSL's prepare here (it probes the GPU with rocminfo), and the "
+                "Triton prepare it runs instead reads v as contiguous rows"
             )
         return None
 
@@ -542,7 +563,8 @@ class AiterCapturedChunkedPrefill(GDNPrefillKernel):
 
     qk_l2norm_in_kernel = False
     # q and k are made contiguous here (the output stage reads them as rows),
-    # v by the prepare stage; the gates read a and b in place
+    # v by the prepare stage, FlyDSL's (`run` checks AITER picks it); the gates
+    # read a and b in place
     takes_strided_inputs = True
 
     def __init__(self, kernels: AiterGDNKernels, num_tokens: int):
@@ -632,6 +654,7 @@ class AiterCapturedChunkedPrefill(GDNPrefillKernel):
         self._fresh.plan(plan)
 
     def run(self, plan, q, k, v, a, b, state, a_log, dt_bias):
+        from aiter.ops.flydsl.linear_attention_prefill_kernels import gdn_prepare_flydsl_supported
         from aiter.ops.triton.gated_delta_net import chunk_gated_delta_rule_opt_vk
 
         if q.dtype is not torch.bfloat16:
@@ -640,13 +663,28 @@ class AiterCapturedChunkedPrefill(GDNPrefillKernel):
                 f"{q.dtype}; its fp16 stages are not checked against a "
                 "bucket's schedule"
             )
+        q, k, v = q.contiguous().unsqueeze(0), k.contiguous().unsqueeze(0), v.unsqueeze(0)
+        # AITER's own check, which `use_prepare_flydsl` asks: where it declines,
+        # AITER runs its Triton prepare pair, which reads this v (a column view)
+        # as contiguous rows and is not checked against the bucket's schedule.
+        # The build keeps a GPU it declines on the sequential kernel
+        # (`_chunked_capture_unsupported`), which leaves a v of 2**31 elements
+        # or more: a bucket of 2**31 / (heads * V) tokens, 524288 at Qwen3.5's
+        # 32 x 128, far past any default bound, so one set that large stops
+        # here, at warm-up (this never runs at replay).
+        if not gdn_prepare_flydsl_supported(k, v):
+            raise NotImplementedError(
+                f"AITER declines FlyDSL's prepare for this {self._num_tokens}-token GDN prefill bucket (v "
+                f"{tuple(v.shape)}), and the Triton prepare it would run instead is not checked against a "
+                "bucket's schedule; lower linear_attn.max_captured_prefill_tokens"
+            )
         self._fresh.zero(state)
         g, beta = compiled(gdn_gates, dynamic_args=(0, 1))(a, b, a_log, dt_bias)
         # Only the rows' tokens are written; zeros keep the bucket's tail
         # finite for the layers after.
-        out = torch.zeros((1, *v.shape), dtype=q.dtype, device=q.device)
+        out = torch.zeros(v.shape, dtype=q.dtype, device=q.device)
         chunk_gated_delta_rule_opt_vk(
-            q=q.contiguous().unsqueeze(0), k=k.contiguous().unsqueeze(0), v=v.unsqueeze(0),
+            q=q, k=k, v=v,
             o=out,
             g=g.unsqueeze(0), beta=beta.unsqueeze(0),
             scale=self._kernels.scale,

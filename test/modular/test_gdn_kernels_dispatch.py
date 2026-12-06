@@ -95,10 +95,11 @@ AITER_WHEEL_RECORDS = "0.1.25+rocm7.2.manylinux_2_28"
 @pytest.fixture
 def aiter_installed(monkeypatch):
     """The AITER strategy probes for its packages at build; pretend both exist, AITER as the release wheel the
-    captured chunked prefill was checked on."""
+    captured chunked prefill was checked on, whose own check lets FlyDSL's prepare serve."""
     monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: True)
     monkeypatch.setattr(gdn_kernels_aiter, "_aiter_version", lambda: AITER_WHEEL_VERSION)
     monkeypatch.setattr(gdn_kernels_aiter, "_imported_aiter_version", lambda: AITER_WHEEL_RECORDS)
+    monkeypatch.setattr(gdn_kernels_aiter, "_flydsl_prepares", lambda device: True)
 
 
 def pool_spec(
@@ -657,6 +658,22 @@ def test_a_captured_bucket_takes_the_sequential_kernel_where_the_chunked_stages_
     monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: True)
     on_platform(_Mi210())
     assert not build(device=cuda)._kernels.chunked_capture
+
+
+def test_where_aiters_own_check_declines_flydsls_prepare_a_captured_bucket_takes_the_sequential_kernel(
+    on_platform, aiter_installed, monkeypatch, caplog,
+):
+    """AITER runs its Triton prepare pair wherever its own check declines FlyDSL's, which a failed rocminfo probe
+    does on any GPU, and that pair reads v as contiguous rows where the model hands a column view. So the build asks
+    the same check, keeps the sequential kernel where it declines, and says why."""
+    on_platform(_Mi300x())
+    monkeypatch.setattr(gdn_kernels_aiter, "_flydsl_prepares", lambda device: False)
+    with caplog.at_level("INFO", logger=gdn_kernels_aiter.__name__):
+        manager = build(device=torch.device("cuda"))
+    assert not manager._kernels.chunked_capture
+    captured = manager._get_wrapper("main", False, lease=lease("prefill_text", 1, 64))
+    assert type(captured._kernel) is AiterSequentialPrefill
+    assert "AITER's own check declines FlyDSL's prepare here" in caplog.text, caplog.text
 
 
 @pytest.mark.parametrize("version", ["0.1.26", "0.1.25.post1+rocm7.2", "0.1.24+rocm7.2", None])

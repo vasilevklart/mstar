@@ -176,6 +176,19 @@ def inputs(tokens: int, geometry=GQA, seed: int = 0, dtype=torch.bfloat16):
     )
 
 
+def fused_views(x):
+    """``x`` with q, k and v as column views of one fused projection, as the
+    model hands them over: each token's row strided by the whole width."""
+    tokens = x["q"].shape[0]
+    fused = torch.cat([x[name].reshape(tokens, -1) for name in ("q", "k", "v")], dim=1)
+    views = fused.split([x[name][0].numel() for name in ("q", "k", "v")], dim=1)
+    out = dict(x)
+    for name, view in zip(("q", "k", "v"), views, strict=True):
+        out[name] = view.view(x[name].shape)
+    assert not out["v"].is_contiguous()
+    return out
+
+
 def weights(geometry=GQA, seed: int = 1):
     gen = torch.Generator(device=DEV).manual_seed(seed)
     hv = geometry.num_v_heads
@@ -460,14 +473,17 @@ REPLAYS = {
 
 
 def replay_bucket(pool, manager, bucket, layouts, kernel, *, max_slots=MAX_SLOTS,
-                  dtype=torch.bfloat16):
+                  dtype=torch.bfloat16, strided=False):
     """Capture a packed prefill bucket of (rows, tokens) on its dummy rows, as the
     runner does (warm-up included), check it picked ``kernel``, then replay
-    ``layouts`` it never saw, each row against the reference."""
+    ``layouts`` it never saw, each row against the reference. ``strided``: the
+    bucket's inputs are views of one fused projection (`fused_views`)."""
     bs, tokens = bucket
     w = weights()
     lease = SlotLease(slot=0, bucket=BucketKey("prefill", bs=bs, num_tokens=tokens))
     static = inputs(tokens, seed=99, dtype=dtype)
+    if strided:
+        static = fused_views(static)
     dummies = [f"__cg_{i}" for i in range(bs)]
     for rid in dummies:
         pool.ingest_request(rid)
@@ -537,6 +553,50 @@ def test_where_the_chunked_stages_dont_serve_a_captured_bucket_runs_the_sequenti
     pool, manager = build()
     assert not manager._kernels.chunked_capture
     replay_bucket(pool, manager, (4, 64), REPLAYS[(4, 64)], AiterSequentialPrefill)
+
+
+def test_a_captured_chunked_bucket_reads_v_as_the_models_column_view():
+    """The model hands the kernel v as a column view of its fused projection,
+    which the captured chunked kernel passes to FlyDSL's prepare as it is."""
+    pool, manager = build_captured("chunked")
+    replay_bucket(pool, manager, (4, 512), REPLAYS[(4, 512)], AiterCapturedChunkedPrefill, strided=True)
+
+
+@pytest.fixture
+def flydsl_prepare_declined(monkeypatch):
+    """AITER's own check declines FlyDSL's prepare from here on, as it does on
+    any GPU where its rocminfo probe fails: AITER then runs its Triton prepare
+    pair, which reads v as contiguous rows."""
+    if chunked_unsupported() is not None:
+        pytest.skip(f"production captures the sequential kernel here: {chunked_unsupported()}")
+    from aiter.ops.flydsl import linear_attention_prefill_kernels as prepare
+
+    def decline():
+        monkeypatch.setattr(prepare, "_is_cdna_mfma_arch", lambda: False)
+
+    return decline
+
+
+def test_where_aiter_declines_flydsls_prepare_a_captured_bucket_runs_the_sequential_kernel(
+    flydsl_prepare_declined,
+):
+    """The build asks AITER's own check, so a GPU where it declines captures
+    the sequential kernel, which takes the model's column view of v."""
+    flydsl_prepare_declined()
+    assert "AITER's own check declines FlyDSL's prepare" in chunked_unsupported()
+    pool, manager = build()
+    replay_bucket(pool, manager, (4, 64), REPLAYS[(4, 64)], AiterSequentialPrefill, strided=True)
+
+
+def test_the_captured_chunked_prefill_never_hands_aiters_triton_prepare_a_column_view(flydsl_prepare_declined):
+    """Where AITER's check declines FlyDSL's prepare after the build chose the
+    chunked kernel (only a v of 2**31 elements or more does, a bucket far past
+    any default bound), warm-up stops with the setting to lower, rather than
+    the Triton prepare reading the column view as rows."""
+    pool, manager = build_captured("chunked")
+    flydsl_prepare_declined()
+    with pytest.raises(NotImplementedError, match="declines FlyDSL's prepare for this 64-token GDN prefill bucket"):
+        replay_bucket(pool, manager, (4, 64), REPLAYS[(4, 64)], AiterCapturedChunkedPrefill, strided=True)
 
 
 def test_a_bucket_of_more_rows_than_the_pools_state_runs_the_sequential_kernel():
