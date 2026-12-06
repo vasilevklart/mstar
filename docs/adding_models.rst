@@ -1339,7 +1339,10 @@ The spec types are:
        128 on a rank); a longer one takes the sequential kernel. It also needs
        AITER 0.1.25, whose stages that schedule was checked against, both as the installed
        distribution and as the package Python imports (that distribution's own copy), and
-       AITER's own check letting FlyDSL's prepare serve. ``GDNManager.can_capture_step``
+       AITER's own check letting FlyDSL's prepare serve. As a known limit, an editable
+       install of AITER, once built at 0.1.25, passes the release check whatever revision
+       its checkout later moves to, since its distribution points at the tree and
+       ``aiter/_version.py`` changes only when it is rebuilt. ``GDNManager.can_capture_step``
        refuses a prefill capture bucket larger than ``max_captured_prefill_tokens``, which
        runs eagerly while the config's other buckets capture. Unset, the bound depends on
        the kernel that serves the bucket: for the chunked one, the longest bucket a step
