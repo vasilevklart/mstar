@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from pathlib import Path
+from typing import Literal
 
 import torch
 
@@ -77,6 +78,12 @@ class Platform:
         has its addition unchanged.
         """
         return {}
+
+    def gpu_sharing(self) -> Literal["mps", "native"] | None:
+        """How worker processes that share one GPU overlap their kernels: ``"mps"``
+        only as clients of a CUDA MPS daemon, ``"native"`` without one, None if
+        they can't. The conductor acts on it for ``mps: true``."""
+        return None
 
     def pci_address(self, device_index: int) -> str | None:
         """The device's PCI address (``0000:40:00.0``), its name under
@@ -158,6 +165,10 @@ class CudaPlatform(Platform):
         # NCCL registering the buffers captured in CUDA graphs gave wrong Cosmos3 SP4 images
         return {"NCCL_GRAPH_REGISTER": "0", **blackwell_ptxas_env()}
 
+    def gpu_sharing(self) -> Literal["mps"]:
+        # without a daemon, kernels from processes on one GPU time-slice
+        return "mps"
+
 
 class RocmPlatform(Platform):
     name = "rocm"
@@ -176,6 +187,10 @@ class RocmPlatform(Platform):
     def process_env_defaults(self) -> dict[str, str]:
         # none until one is measured to help on AMD GPUs
         return {}
+
+    def gpu_sharing(self) -> Literal["native"]:
+        # ROCm has no MPS: each process submits to hardware queues of its own
+        return "native"
 
     def pci_address(self, device_index: int) -> str | None:
         return _torch_pci_address(device_index)

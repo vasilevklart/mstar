@@ -8,8 +8,7 @@ max_seq_len: 16384
 # 55.6 GiB after startup, highest sample 63.0 GiB under load; not booted on an
 # H100.
 rank_devices: {0: 0, 1: 0, 2: 0}
-# On NVIDIA the three workers' kernels overlap as clients of one MPS daemon,
-# rather than time-slicing the GPU.
+# The three workers' kernels overlap (see `mps` in docs/serving.rst).
 mps: true
 # Requests past 32 in flight queue here. Nothing else caps the spoken replies
 # the TTS holds at once (the vocoder's slots gate only the vocoder), so tts_kv

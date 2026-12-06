@@ -1,6 +1,6 @@
 # The encoder and the decoder in separate worker processes on one GPU, so a decode step never queues
-# behind an encoder batch on the same stream. On NVIDIA, `mps: true` runs both as clients of one MPS
-# daemon so their kernels overlap rather than time-slice.
+# behind an encoder batch on the same stream. `mps: true` lets their kernels overlap (see `mps` in
+# docs/serving.rst).
 model: "qwen3_asr"
 max_seq_len: 65536
 # Requests past the cap queue in the conductor. A 20 min file holds about 122

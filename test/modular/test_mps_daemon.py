@@ -32,6 +32,8 @@ read cmd
 exit 0
 """
 
+REFUSAL = r"mps: true needs a GPU M\* can share between workers"
+
 
 @pytest.fixture
 def fake_control(tmp_path, monkeypatch):
@@ -112,7 +114,7 @@ def test_rocm_runs_an_mps_config_without_a_daemon(launch, monkeypatch, caplog):
         spawner = launch(RocmPlatform())
     assert spawner._mps is None
     assert launch.started == [("w0", None), ("w1", None)]
-    assert len([r for r in caplog.records if "ROCm" in r.getMessage()]) == 1
+    assert len([r for r in caplog.records if "starts no daemon on RocmPlatform()" in r.getMessage()]) == 1
     launch.shutdown(spawner)
     assert spawner._worker_processes == []
 
@@ -135,9 +137,23 @@ def test_cuda_shutdown_stops_the_daemon_the_launch_started(launch, fake_control)
 
 @pytest.mark.parametrize("platform", [XpuPlatform(), CpuPlatform()], ids=repr)
 def test_other_platforms_still_refuse_mps(launch, platform):
-    with pytest.raises(ValueError, match="mps: true needs an NVIDIA or AMD GPU"):
+    with pytest.raises(ValueError, match=REFUSAL):
         launch(platform)
     assert launch.started == []
+
+
+@pytest.mark.parametrize("answer", ["mps", "native", None])
+@pytest.mark.parametrize("vendor", [CudaPlatform, RocmPlatform, XpuPlatform], ids=lambda p: p.__name__)
+def test_the_launch_follows_the_platforms_gpu_sharing_whatever_its_vendor(launch, fake_control, vendor, answer):
+    """What ``mps: true`` does comes from ``Platform.gpu_sharing`` alone: a daemon
+    for ``"mps"``, none for ``"native"``, a refusal for None."""
+    platform = type(vendor.__name__, (vendor,), {"gpu_sharing": lambda self: answer})()
+    if answer is None:
+        with pytest.raises(ValueError, match=REFUSAL):
+            launch(platform)
+    else:
+        assert (launch(platform)._mps is not None) == (answer == "mps")
+    assert len(launch.started) == (0 if answer is None else 2)
 
 
 def test_the_daemon_runs_in_its_own_directory_until_stopped(fake_control, tmp_path):

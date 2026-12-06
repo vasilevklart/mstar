@@ -1,8 +1,8 @@
 # configs/chatterbox.yaml with S3Gen on its own worker. Both workers run on GPU 0
 # (rank_devices), so T3's decode steps no longer alternate with S3Gen's flow
-# solves on one worker loop. On NVIDIA, `mps: true` runs both as clients of one
-# MPS daemon so their kernels overlap rather than time-slice; without it the split
-# measured the same as one worker. Same graph, resources and checkpoint.
+# solves on one worker loop. `mps: true` lets their kernels overlap (see `mps` in
+# docs/serving.rst); without it the split measured the same as one worker. Same
+# graph, resources and checkpoint.
 model: "chatterbox"
 # cond (34) + text (<= 512) + speech (<= 4096) tokens per stream
 max_seq_len: 4680

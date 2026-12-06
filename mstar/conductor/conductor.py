@@ -564,10 +564,9 @@ class Conductor:
             "max_concurrent_requests", None
         )
         self._unpausable_outputs = frozenset(self.model_config.get("unpausable_outputs", model.UNPAUSABLE_OUTPUTS))
-        # Optional ``mps: true``: on NVIDIA, workers run as clients of a CUDA MPS
-        # daemon the conductor owns, so workers sharing a GPU overlap their kernels
-        # instead of time-slicing (see _launch_workers for ROCm). validate_deployment
-        # checked the value.
+        # Optional ``mps: true``: workers sharing a GPU overlap their kernels, under
+        # a CUDA MPS daemon the conductor owns where the platform needs one
+        # (``gpu_sharing``, see _launch_workers). validate_deployment checked the value.
         self._mps_requested = self.model_config.get("mps", False)
         self._mps: MpsDaemon | None = None
 
@@ -942,18 +941,17 @@ class Conductor:
         atexit.register(self.shutdown)
         if self._mps_requested:
             # a host check, not a config one: shipped configs validate on any machine
-            if current_platform.is_rocm():
-                # ROCm has no MPS: each process gets hardware queues of its own, so
-                # kernels from processes sharing the GPU can overlap without a daemon
-                logger.info(
-                    "mps: true starts no daemon on ROCm, which has no MPS: "
-                    "workers sharing an AMD GPU start without one"
-                )
-            elif current_platform.is_cuda():
+            sharing = current_platform.gpu_sharing()
+            if sharing == "mps":
                 self._mps = MpsDaemon()
                 self._mps.start()
+            elif sharing == "native":
+                logger.info(
+                    "mps: true starts no daemon on %r: workers sharing its GPU overlap their kernels without one",
+                    current_platform,
+                )
             else:
-                raise ValueError(f"mps: true needs an NVIDIA or AMD GPU, not {current_platform!r}")
+                raise ValueError(f"mps: true needs a GPU M* can share between workers, not {current_platform!r}")
         # every worker runs on this host and builds the same CPU plan from all
         # of their devices (see mstar.utils.cpus)
         for worker_id, device in zip(self.worker_ids, self._worker_devices, strict=True):

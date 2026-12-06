@@ -1,8 +1,8 @@
 # Qwen3-TTS-12Hz-1.7B-Base on NVIDIA: the Talker, the Codec and the RefEncoder run on
-# workers of their own, all on GPU 0 (rank_devices) as clients of one MPS daemon, so the
-# Talker's decode steps overlap codec windows and reference encodes. It serves more audio
-# a second than configs/qwen3tts_base.yaml (one worker) from c=8 up and is level
-# at c=1; see docs/models.rst. On NVIDIA it needs nvidia-cuda-mps-control on PATH.
+# workers of their own, all on GPU 0 (rank_devices) with `mps: true` (see `mps` in
+# docs/serving.rst), so the Talker's decode steps overlap codec windows and reference
+# encodes. It serves more audio a second than configs/qwen3tts_base.yaml (one worker)
+# from c=8 up and is level at c=1; see docs/models.rst.
 # Model settings and pool sizes are configs/qwen3tts_base.yaml's.
 model: "qwen3_tts_base"
 max_seq_len: 32768

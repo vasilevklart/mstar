@@ -1,10 +1,9 @@
 """CUDA MPS for a deployment that runs several workers on one GPU (``mps: true``).
 
-On NVIDIA, without MPS, kernels from different processes on one GPU time-slice; under
-MPS they overlap. ROCm has no MPS, and their kernels can overlap without it (the
-conductor starts no daemon there). Each deployment runs its own control daemon in a private pipe
-directory, so only its workers become MPS clients and other processes on the GPU are
-unaffected.
+Without MPS, kernels from different processes on one NVIDIA GPU time-slice; under MPS
+they overlap. The conductor starts it only where the platform's ``gpu_sharing`` is
+``"mps"``. Each deployment runs its own control daemon in a private pipe directory, so
+only its workers become MPS clients and other processes on the GPU are unaffected.
 """
 
 import logging

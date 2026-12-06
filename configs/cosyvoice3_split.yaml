@@ -1,7 +1,8 @@
 # CosyVoice3 with the flow and vocoder on their own worker, sharing GPU 0. The LM's decode no
 # longer takes turns with them on one worker loop, so stream chunks arrive together and the flow
-# batches them. On NVIDIA, `mps: true` overlaps the two workers' kernels. A throughput-oriented
-# alternative to configs/cosyvoice3.yaml. About 67 GB of GPU memory, most of it resources.flow_kv.
+# batches them; `mps: true` lets the two workers' kernels overlap (see `mps` in docs/serving.rst).
+# A throughput-oriented alternative to configs/cosyvoice3.yaml. About 67 GB of GPU memory, most of
+# it resources.flow_kv.
 model: "cosyvoice3"
 max_seq_len: 3312
 max_concurrent_requests: 32

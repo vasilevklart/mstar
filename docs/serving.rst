@@ -286,12 +286,15 @@ A config maps the model's computation-graph nodes to physical GPU ranks. The key
        whatever is free. A node that sets ``capture_cudnn_benchmark`` is held to the
        share while its captures are sized, so its eager step must fit in it.
    * - ``mps``
-     - *(optional)* On NVIDIA, ``true`` runs the workers as clients of a CUDA MPS control
-       daemon the conductor starts in a private directory, so workers that share a GPU
-       overlap their kernels instead of time-slicing. It needs ``nvidia-cuda-mps-control`` on
-       ``PATH``. On ROCm it starts nothing (see below), and other platforms refuse it. The
-       conductor stops the daemon on shutdown; on Linux the daemon also gets SIGTERM if the
-       conductor is killed. Default ``false``.
+     - *(optional)* Lets workers that share a GPU overlap their kernels; what ``true`` does
+       depends on the platform. On NVIDIA such workers otherwise time-slice the GPU, so the
+       conductor starts a CUDA MPS control daemon in a private pipe directory before it spawns
+       them and runs each as its client; other processes on the GPU are unaffected. It needs
+       ``nvidia-cuda-mps-control`` (part of the NVIDIA driver) on ``PATH``. The conductor stops
+       the daemon on shutdown; on Linux the daemon also gets SIGTERM if the conductor is
+       killed. ROCm has no MPS: each process submits to hardware queues of its own, so the
+       workers' kernels overlap without a daemon, and ``true`` starts nothing there beyond one
+       log line. Other platforms refuse it. Default ``false``.
    * - ``max_call_input_mb``
      - *(optional, default 512)* For a model that takes live client input: how many MiB
        of files (and append text) one call may send over its whole life, its opening
@@ -854,19 +857,12 @@ other's memory only as used, so the first to capture can take the other's room. 
 ``gpu_memory_fraction`` (``0.45`` for two workers, as ``configs/omnivoice_split.yaml`` sets)
 to bound what each plans for. It counts PyTorch allocations, not the CUDA context or NCCL
 buffers, so leave room for those. On ROCm the sizing also counts the memory a HIP graph's
-executable takes outside the graph pool as zero, so leave more room there.
+executable takes outside the graph pool as zero, so leave more room there (issue not filed
+yet).
 
-On NVIDIA, workers that share a GPU time-slice it by default: one process's kernels wait
-for the other's. ``mps: true`` makes the conductor start a CUDA MPS control daemon of its own
-before it spawns the workers, run every worker as its client so their kernels overlap,
-and quit the daemon at shutdown. The daemon uses a private pipe directory, so other
-processes on the GPU are unaffected. ``nvidia-cuda-mps-control`` (part of the NVIDIA
-driver) must be on ``PATH``. ``grep -l 'mps: true' configs/*.yaml`` lists the shipped
-configs that set it.
-
-ROCm has no MPS. Each process submits to hardware queues of its own, so kernels from
-processes sharing an AMD GPU can overlap without a daemon. There ``mps: true`` starts nothing
-and the conductor logs one line saying so. Whether a split gains on an AMD GPU depends on the
+``mps: true`` lets workers that share a GPU overlap their kernels; its entry in the keys
+table above says what it does on each platform. ``grep -l 'mps: true' configs/*.yaml``
+lists the shipped configs that set it. Whether a split gains on an AMD GPU depends on the
 deployment: Whisper's encoder and decoder split served slower than one worker on an MI300X.
 Compare a split config with its single-worker config there before you choose it.
 
