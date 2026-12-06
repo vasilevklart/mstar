@@ -347,6 +347,10 @@ def test_warm_cache_switch_off_keeps_no_cache(monkeypatch, vae) -> None:
 def _record_cudnn_benchmark(monkeypatch) -> list:
     import torch.nn.functional as F
 
+    from mstar.engine import fp32_precision
+
+    # cudnn_benchmark does nothing on ROCm (test_node_fp32_precision.py), so these hold on any build
+    monkeypatch.setattr(fp32_precision, "current_platform", SimpleNamespace(is_rocm=lambda: False))
     seen = []
     conv3d = F.conv3d
 

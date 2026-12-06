@@ -4,7 +4,10 @@ replacing what they hold, and the starts that get no table. CPU only: the device
 MIOpen are faked."""
 import gzip
 import logging
+import os
 import re
+import socket
+import stat
 import subprocess
 import sys
 import time
@@ -16,7 +19,15 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from mstar.kernels import miopen_db  # noqa: E402
-from mstar.kernels.miopen_db import TABLE_DIR, db_basename, merge_missing, miopen_db_version, seed_user_db  # noqa: E402
+from mstar.kernels.miopen_db import (  # noqa: E402
+    LOCKED_IN_DB_DIR,
+    SEED_VAR,
+    TABLE_DIR,
+    db_basename,
+    merge_missing,
+    miopen_db_version,
+    seed_user_db,
+)
 
 VERSION = "HIP.3_5_1_dabb6df2b9"
 
@@ -35,24 +46,62 @@ def test_a_device_is_named_by_its_arch_and_cus(arch, cus, name):
     assert db_basename(arch, cus) == name
 
 
-def test_the_user_db_is_where_miopen_keeps_it(tmp_path, monkeypatch):
+def _unset(monkeypatch, var):
+    """Unset ``var`` for the test; set then deleted, so teardown also removes what the code sets."""
+    monkeypatch.setenv(var, "")
+    monkeypatch.delenv(var)
+
+
+@pytest.fixture
+def homes(tmp_path, monkeypatch):
+    """HOME, XDG_CACHE_HOME and TMPDIR under tmp_path on a local filesystem, seeding on and
+    MIOPEN_USER_DB_PATH unset."""
     monkeypatch.setattr(miopen_db, "_on_network_fs", lambda path: False)  # tmp_path may be on NFS
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
-    monkeypatch.delenv("MIOPEN_USER_DB_PATH", raising=False)
-    assert miopen_db.user_db_dir() == tmp_path / "home" / ".config" / "miopen"
-    monkeypatch.setenv("MIOPEN_USER_DB_PATH", "")
-    assert miopen_db.user_db_dir() == tmp_path / "home" / ".config" / "miopen"
+    monkeypatch.delenv(SEED_VAR, raising=False)
+    _unset(monkeypatch, "MIOPEN_USER_DB_PATH")
+    return SimpleNamespace(owned=tmp_path / "cache" / "mstar" / "miopen", miopen_default=tmp_path / "home" / ".config")
+
+
+def test_m_star_owns_the_user_db_unless_one_is_named(homes, tmp_path, monkeypatch):
+    assert miopen_db.owned_user_db_dir() == homes.owned and homes.owned.is_dir()
+    # the user's own: merge_missing opens the db file itself to every user, as MIOpen's shared dbs are
+    assert stat.S_IMODE(homes.owned.stat().st_mode) == 0o700
+    (default,) = miopen_db.user_db_env().values()
+    assert default(None) == default("") == str(homes.owned)
     monkeypatch.setenv("MIOPEN_USER_DB_PATH", "~/db")
+    assert miopen_db.user_db_env() == {}
     assert miopen_db.user_db_dir() == tmp_path / "home" / "db"
-    monkeypatch.delenv("MIOPEN_USER_DB_PATH")
     # no usable HOME: MIOpen's ~ is the temp directory
     monkeypatch.setenv("HOME", "/")
-    assert miopen_db.user_db_dir() == tmp_path / "tmp" / ".config" / "miopen"
-    # a home on a network filesystem: the temp directory itself
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert miopen_db.user_db_dir() == tmp_path / "tmp" / "db"
+    # a cache on a network filesystem: the user's own dir in the temp directory, as MIOpen keeps
+    # its db off one
     monkeypatch.setattr(miopen_db, "_on_network_fs", lambda path: True)
-    assert miopen_db.user_db_dir() == tmp_path / "tmp"
+    assert miopen_db.owned_user_db_dir() == tmp_path / "tmp" / f"mstar-miopen-{os.getuid()}"
+    assert not homes.miopen_default.exists()
+
+
+@pytest.mark.parametrize("off", ["0", "off", "False"])
+def test_with_seeding_off_m_star_owns_no_user_db(homes, monkeypatch, off):
+    monkeypatch.setenv(SEED_VAR, off)
+    assert miopen_db.owned_user_db_dir() is None
+    assert miopen_db.user_db_env() == {}
+    assert not homes.owned.exists()
+
+
+def test_a_rocm_process_gets_m_star_s_user_db(homes, monkeypatch):
+    """The conductor and each worker set it before their first device call (``Platform.process_env_defaults``)."""
+    from mstar import platforms
+
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    platforms.apply_process_env_defaults()
+    assert os.environ["MIOPEN_USER_DB_PATH"] == str(homes.owned)
+    monkeypatch.setenv("MIOPEN_USER_DB_PATH", "/theirs")
+    platforms.apply_process_env_defaults()
+    assert os.environ["MIOPEN_USER_DB_PATH"] == "/theirs"
 
 
 def test_a_local_dir_is_not_a_network_filesystem():
@@ -159,7 +208,7 @@ def mi300x(tmp_path, monkeypatch):
     props = SimpleNamespace(gcnArchName="gfx942:sramecc+:xnack-", multi_processor_count=304)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: props)
     monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: VERSION)
-    for var in ("MIOPEN_DEVICE_ARCH", "MIOPEN_DEVICE_CU"):
+    for var in ("MIOPEN_DEVICE_ARCH", "MIOPEN_DEVICE_CU", SEED_VAR):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("MIOPEN_USER_DB_PATH", str(tmp_path / "user"))
     tables = tmp_path / "tables"
@@ -178,6 +227,38 @@ def test_seeding_fills_the_file_miopen_reads(mi300x, caplog):
     assert seed_user_db(0, mi300x.tables) == (0, 2)
 
 
+def test_seeding_with_no_db_named_fills_m_star_s_own(mi300x, homes, monkeypatch):
+    """An engine built outside a worker, which set no ``MIOPEN_USER_DB_PATH``: the seeding sets it
+    for this process's MIOpen, which reads it at its first db access, and fills the db there."""
+    assert seed_user_db(0, mi300x.tables) == (2, 2)
+    assert os.environ["MIOPEN_USER_DB_PATH"] == str(homes.owned)
+    seeded = (homes.owned / f"gfx942130.{VERSION}.ufdb.txt").read_bytes()
+    assert seeded == b"p1=ConvA:0.1,0,ConvA\np2=ConvB:0.2,0,ConvB\n"
+    assert not homes.miopen_default.exists()
+    assert not mi300x.user.exists()
+
+
+def test_seeding_off_adds_nothing(mi300x, monkeypatch, caplog):
+    monkeypatch.setenv(SEED_VAR, "0")
+    with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
+        assert seed_user_db(0, mi300x.tables) is None
+    assert not mi300x.user.exists()
+    assert f"{SEED_VAR}=0" in caplog.text
+
+
+def test_a_build_whose_db_lock_is_not_known_is_not_seeded(mi300x, monkeypatch, caplog):
+    """Another 3.5.1 build (ROCm 7.1's is one) can lock its db under the temp dir: a merge under
+    the wrong lock could lose a record MIOpen writes meanwhile."""
+    other = "HIP.3_5_1_0123456789"
+    monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: other)
+    _table(mi300x.tables / f"gfx942130.{other}.ufdb.txt.gz", b"p1=ConvA:0.1,0,ConvA\n")
+    with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
+        assert seed_user_db(0, mi300x.tables) is None
+    assert not mi300x.user.exists()
+    (record,) = caplog.records
+    assert record.levelname == "WARNING" and f"where MIOpen {other} locks its db is not known" in record.getMessage()
+
+
 @pytest.mark.parametrize("change, wanted", [
     (lambda mp, props: mp.setattr(miopen_db, "miopen_db_version", lambda: "HIP.3_5_2_cd957402"),
      "gfx942130.HIP.3_5_2_cd957402"),                                            # another MIOpen build
@@ -188,19 +269,35 @@ def test_seeding_fills_the_file_miopen_reads(mi300x, caplog):
     (lambda mp, props: mp.setenv("MIOPEN_DEVICE_CU", "80"), f"gfx94250.{VERSION}"),   # MIOpen's overrides
     (lambda mp, props: mp.setenv("MIOPEN_DEVICE_ARCH", "gfx90a"), f"gfx90a130.{VERSION}"),
 ])
-def test_a_start_without_a_table_changes_nothing(mi300x, monkeypatch, caplog, change, wanted):
+@pytest.mark.parametrize("convs", [True, False])
+def test_a_start_without_a_table_changes_nothing(mi300x, monkeypatch, caplog, change, wanted, convs):
+    """And says so, as a warning for a start with conv layers, whose first start MIOpen's find
+    then takes minutes of."""
     change(monkeypatch, mi300x.props)
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) is None
+        assert seed_user_db(0, mi300x.tables, warn_missing=convs) is None
     assert not mi300x.user.exists()
-    (line,) = [r.getMessage() for r in caplog.records]
-    assert f"no shipped find table for {wanted} (shipped: gfx942130.{VERSION})" in line
+    (record,) = caplog.records
+    assert f"no shipped find table for {wanted} (shipped: gfx942130.{VERSION})" in record.getMessage()
+    assert record.levelname == ("WARNING" if convs else "INFO")
+
+
+def test_a_later_start_without_a_table_is_no_warning(mi300x, monkeypatch, caplog):
+    """MIOpen's find recorded the first start's conv problems in its user db; a later start reads them."""
+    other = "HIP.3_5_2_cd957402"
+    monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: other)
+    _db(mi300x.user / f"gfx942130.{other}.ufdb.txt", b"p1=ConvMine:0.3,0,ConvMine\n")
+    with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
+        assert seed_user_db(0, mi300x.tables) is None
+    (record,) = caplog.records
+    assert f"no shipped find table for gfx942130.{other}" in record.getMessage()
+    assert record.levelname == "INFO"
 
 
 def test_an_unreadable_build_table_or_db_is_logged_not_raised(mi300x, monkeypatch, caplog):
     monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: None)
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) is None
+        assert seed_user_db(0, mi300x.tables, warn_missing=False) is None
     monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: VERSION)
     mi300x.user.write_text("a file where the dir should be")
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
@@ -227,3 +324,30 @@ def test_shipped_tables_are_well_formed():
         assert lines and all(line.endswith(b"\n") and b"=" in line for line in lines), path.name
         keys = [line.partition(b"=")[0] for line in lines]
         assert len(keys) == len(set(keys)), f"{path.name}: a problem twice"
+        # a table seeds only on a build whose db lock is known
+        version = path.name.removesuffix(miopen_db.TABLE_SUFFIX).partition(".")[2]
+        assert version in LOCKED_IN_DB_DIR, f"{path.name}: where MIOpen {version} locks its db is not known"
+
+
+def test_the_table_script_writes_sorted_records_without_a_timestamp():
+    from benchmark.kernels.miopen_table import read_records, table_bytes
+
+    records = read_records(b"p2=b\np1=a\n\np3=c\np1=a2")
+    assert records == {b"p2": b"p2=b\n", b"p1": b"p1=a2\n", b"p3": b"p3=c\n"}
+    data = table_bytes(records)
+    assert gzip.decompress(data) == b"p1=a2\np2=b\np3=c\n"
+    assert data[4:8] == bytes(4)   # gzip's header MTIME
+    assert table_bytes(dict(reversed(records.items()))) == data
+
+
+def test_the_table_script_refuses_a_taken_port(tmp_path, monkeypatch):
+    """Something else answering /health there would end the cold start before its convs ran."""
+    from benchmark.kernels import miopen_table
+
+    monkeypatch.setattr(miopen_table.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("started a server"))
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        with pytest.raises(SystemExit, match=f"port {port} is taken"):
+            miopen_table.cold_start("kokoro", tmp_path / "db", port, 1, [])

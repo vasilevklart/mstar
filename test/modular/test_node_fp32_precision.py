@@ -18,6 +18,7 @@ sys.path.insert(0, ".")
 import mstar.engine.engine as engine_module  # noqa: E402
 from mstar.conductor.request_info import CurrentForwardPassInfo  # noqa: E402
 from mstar.distributed.communication import CommGroup, JointGroups  # noqa: E402
+from mstar.engine import fp32_precision  # noqa: E402
 from mstar.engine.engine import Engine, ExecutingBatch  # noqa: E402
 from mstar.engine.resources import StepContext  # noqa: E402
 from mstar.model.submodule_base import NodeInputs, NodeSubmodule  # noqa: E402
@@ -106,9 +107,16 @@ def _engine_default():
 
 @pytest.fixture(autouse=True)
 def _no_miopen_seeding(monkeypatch):
-    """On a ROCm build the engine seeds MIOpen's user db before sizing; no test here writes the
-    real one (the test of that order records the call instead)."""
-    monkeypatch.setattr(engine_module, "seed_user_db", lambda device: None)
+    """On ROCm the engine seeds MIOpen's user db as its warm-up starts; no test here writes the
+    real one (the test of the seeding records the call instead)."""
+    monkeypatch.setattr(engine_module, "seed_user_db", lambda device, **kwargs: None)
+
+
+def _platform(monkeypatch, rocm: bool) -> None:
+    """Pin the platform ``cudnn_benchmark`` and the engine see, so a test holds on either build."""
+    platform = SimpleNamespace(is_rocm=lambda: rocm)
+    monkeypatch.setattr(fp32_precision, "current_platform", platform)
+    monkeypatch.setattr(engine_module, "current_platform", platform)
 
 
 def test_a_node_s_forward_runs_under_its_declared_precision():
@@ -402,9 +410,10 @@ def test_the_setting_holds_under_the_graph_runtime():
 
 
 @pytest.mark.parametrize("before", [False, True])
-def test_cudnn_benchmark_is_scoped(before, torch_flag) -> None:
+def test_cudnn_benchmark_is_scoped(before, torch_flag, monkeypatch) -> None:
     from mstar.engine.fp32_precision import cudnn_benchmark
 
+    _platform(monkeypatch, rocm=False)
     torch_flag(torch.backends.cudnn, "benchmark", before)
     with cudnn_benchmark(True):
         assert torch.backends.cudnn.benchmark
@@ -413,6 +422,19 @@ def test_cudnn_benchmark_is_scoped(before, torch_flag) -> None:
         raise RuntimeError
     assert torch.backends.cudnn.benchmark is before
     with cudnn_benchmark(False):
+        assert torch.backends.cudnn.benchmark is before
+    assert torch.backends.cudnn.benchmark is before
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_cudnn_benchmark_does_nothing_on_rocm(before, torch_flag, monkeypatch) -> None:
+    """On ROCm torch hands ``cudnn.benchmark`` to MIOpen's find as its exhaustive search, which
+    tunes every solver for each new conv shape: Kokoro's sizing, the Cosmos3 VAE decode's opt-in."""
+    from mstar.engine.fp32_precision import cudnn_benchmark
+
+    _platform(monkeypatch, rocm=True)
+    torch_flag(torch.backends.cudnn, "benchmark", before)
+    with cudnn_benchmark(True):
         assert torch.backends.cudnn.benchmark is before
     assert torch.backends.cudnn.benchmark is before
 
@@ -444,8 +466,7 @@ def test_capture_cudnn_benchmark_covers_sizing_only(monkeypatch):
             return {}
 
     monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
-    monkeypatch.setattr(engine_module, "current_platform", SimpleNamespace(is_rocm=lambda: False))
-    monkeypatch.setattr(engine_module, "seed_user_db", lambda device: seen.append(("seed", True)))
+    _platform(monkeypatch, rocm=False)
     engine = _engine({"tuned": _Tuned(), "plain": _Recorder()})
     monkeypatch.setattr(engine, "_device", torch.device("cuda"))
     monkeypatch.setattr(engine, "_gpu_memory_fraction", None)
@@ -455,7 +476,6 @@ def test_capture_cudnn_benchmark_covers_sizing_only(monkeypatch):
         {node: _Sizer(node) for node in ("tuned", "plain")},
         {node: {"blocks": _Sizer(f"{node}/region")} for node in ("tuned", "plain")},
     )
-    # no MIOpen seeding off ROCm
     assert seen == [("tuned", True), ("tuned/region", True), ("plain", False), ("plain/region", False)]
     assert torch.backends.cudnn.benchmark is False
     monkeypatch.setattr(engine, "_device", torch.device("cpu"))
@@ -463,17 +483,14 @@ def test_capture_cudnn_benchmark_covers_sizing_only(monkeypatch):
     assert seen[-1] == ("forward", False)
 
 
-@pytest.mark.parametrize("tuned", [True, False])
-def test_capture_cudnn_benchmark_searches_nothing_on_rocm(monkeypatch, tuned):
+def test_capture_cudnn_benchmark_searches_nothing_on_rocm(monkeypatch):
     """On ROCm torch hands ``cudnn.benchmark`` to MIOpen's find as its exhaustive
     search, which tunes each solver per conv shape, so a node's sizing there keeps
-    the process setting; MIOpen's find still times its solvers. Before the sizing
-    of a node that asks for the search, MIOpen's user db is seeded from the
-    shipped table, once; with no such node it is left alone."""
+    the process setting; MIOpen's find still times its solvers, once per shape."""
     seen: list[tuple[str, object]] = []
 
-    class _Node(_Recorder):
-        capture_cudnn_benchmark = tuned
+    class _Tuned(_Recorder):
+        capture_cudnn_benchmark = True
 
     class _Sizer:
         def __init__(self, label):
@@ -487,19 +504,52 @@ def test_capture_cudnn_benchmark_searches_nothing_on_rocm(monkeypatch, tuned):
             return {}
 
     monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
-    monkeypatch.setattr(engine_module, "current_platform", SimpleNamespace(is_rocm=lambda: True))
-    monkeypatch.setattr(engine_module, "seed_user_db", lambda device: seen.append(("seed", device)))
-    engine = _engine({"node": _Node(), "plain": _Recorder()})
+    _platform(monkeypatch, rocm=True)
+    engine = _engine({"tuned": _Tuned(), "plain": _Recorder()})
     monkeypatch.setattr(engine, "_device", torch.device("cuda"))
     monkeypatch.setattr(engine, "_gpu_memory_fraction", None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1 << 30, 1 << 31))
     engine._plan_captures(
-        {node: _Sizer(node) for node in ("node", "plain")},
-        {node: {"blocks": _Sizer(f"{node}/region")} for node in ("node", "plain")},
+        {node: _Sizer(node) for node in ("tuned", "plain")},
+        {node: {"blocks": _Sizer(f"{node}/region")} for node in ("tuned", "plain")},
     )
-    sized = [("node", False), ("node/region", False), ("plain", False), ("plain/region", False)]
-    assert seen == ([("seed", torch.device("cuda"))] if tuned else []) + sized
+    assert seen == [("tuned", False), ("tuned/region", False), ("plain", False), ("plain/region", False)]
+
+
+class _Conv(_Recorder):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv1d(1, 1, 3)
+
+
+@pytest.mark.parametrize("rocm, device, nodes, seeded", [
+    (True, "cuda", {"conv": _Conv, "plain": _Recorder}, [True]),
+    (True, "cuda", {"plain": _Recorder}, [False]),   # seeded too, but no table is no warning
+    (False, "cuda", {"conv": _Conv}, []),
+    (True, "cpu", {"conv": _Conv}, []),
+])
+def test_the_warmup_seeds_miopen_first_on_rocm(monkeypatch, rocm, device, nodes, seeded):
+    """On ROCm the engine adds the shipped MIOpen find results to MIOpen's user db before its
+    first forward, for every start (``mstar.kernels.miopen_db``); a missing table warns only
+    when a node holds a conv layer."""
+    seen: list = []
+
+    class _StopError(Exception):
+        """Raised by the warm-up's next stage, so nothing after it runs."""
+
+    def compile_regions():
+        seen.append("compile")
+        raise _StopError
+
+    _platform(monkeypatch, rocm=rocm)
+    monkeypatch.setattr(engine_module, "seed_user_db", lambda dev, warn_missing: seen.append((dev, warn_missing)))
+    engine = _engine({name: node() for name, node in nodes.items()})
+    monkeypatch.setattr(engine, "_device", torch.device(device))
+    monkeypatch.setattr(engine, "_compile_regions", compile_regions)
+    with pytest.raises(_StopError):
+        engine.warmup()
+    assert seen == [(torch.device(device), warn) for warn in seeded] + ["compile"]
 
 
 @pytest.mark.parametrize("fails", [False, True])

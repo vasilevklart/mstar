@@ -27,6 +27,8 @@ from typing import NamedTuple
 
 import torch
 
+from mstar.platforms import current_platform
+
 _MATMUL_PRECISIONS = ("highest", "high", "medium")
 _NO_CHANGE = contextlib.nullcontext()
 
@@ -64,8 +66,12 @@ def cudnn_benchmark(enabled: bool):
     process-wide flag on exit. Not safe against convs on other threads, like
     the scope below: the engine applies it around a node's capture sizing
     (``NodeSubmodule.capture_cudnn_benchmark``), and the VAE decoders around
-    their forward on the worker's one GPU thread."""
-    if not enabled:
+    their forward on the worker's one GPU thread.
+
+    On ROCm it changes nothing: there torch passes the flag to MIOpen's find as its exhaustive
+    search, which tunes every solver for each new conv shape, hours for a conv-heavy model
+    (docs/mintlify/cold-start.mdx, compile-cache)."""
+    if not enabled or current_platform.is_rocm():
         yield
         return
     previous = torch.backends.cudnn.benchmark

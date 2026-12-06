@@ -1156,6 +1156,8 @@ class Engine:
         return self._submodules[node_name].precision.autocast_dtype
 
     def warmup(self) -> None:
+        # before the engine's first forwards, all of which run below
+        self._seed_miopen()
         # before capture: a region inside a captured graph compiles in its warm-up
         self._compile_regions()
         ag_runners: dict[str, AcceleratorGraphRunner] = {}
@@ -1282,6 +1284,17 @@ class Engine:
                 f"none of at load ({kept}), and it has {room / 2**20:.0f} MiB left after load; lower one of them "
                 "under the deployment's resources:, as a sized Value's max_bytes")
 
+    def _seed_miopen(self) -> None:
+        """On ROCm, add the shipped MIOpen find results for this GPU and MIOpen build to MIOpen's
+        user db, so that its find takes their picks instead of timing each new conv problem's
+        solvers (docs/mintlify/cold-start.mdx, compile-cache). Having no table to add warns only
+        when a node holds a torch conv layer."""
+        if self._device is None or self._device.type != "cuda" or not current_platform.is_rocm():
+            return
+        convs = any(isinstance(module, torch.nn.modules.conv._ConvNd)
+                    for mgmt in self._submodules.values() for module in mgmt.submodule.modules())
+        seed_user_db(self._device, warn_missing=convs)
+
     def _plan_captures(
         self, ag_runners: dict[str, AcceleratorGraphRunner],
         piecewise: dict[str, dict[str, PiecewiseAcceleratorGraphRunner]],
@@ -1294,27 +1307,15 @@ class Engine:
         """
         if self._device is None or self._device.type != "cuda":
             return None
-        if current_platform.is_rocm() and any(
-            m.submodule.capture_cudnn_benchmark for m in self._submodules.values()
-        ):
-            # MIOpen's find, in the sizing below, picks each conv problem's solver. For a problem
-            # the shipped table holds it takes the table's pick instead of timing them
-            seed_user_db(self._device)
-
         def planned(size: Callable[[Any], dict]) -> tuple[dict[str, dict], int, CapturePlan]:
             """A plan over what ``size`` says each runner's buckets cost."""
             pools: dict[str, dict] = {}
             for node_name, submodule_mgmt in self._submodules.items():
                 # sizing runs the forwards and captures, so under the node's precision too,
-                # and it runs a node's only warm-up forwards, where cuDNN can time its convs.
-                # Not on ROCm: there torch hands cudnn.benchmark to MIOpen's find as its
-                # exhaustive search, which tunes each solver for every new conv shape, and
-                # MIOpen's find times its solvers without it (or takes the pick `seed_user_db`
-                # added from the shipped table)
-                search = submodule_mgmt.submodule.capture_cudnn_benchmark and not current_platform.is_rocm()
+                # and it runs a node's only warm-up forwards, where cuDNN can time its convs
                 with fp32_precision_scope(submodule_mgmt.fp32_precision), \
                         _search_cap(submodule_mgmt, self._gpu_memory_fraction, self._device), \
-                        cudnn_benchmark(search):
+                        cudnn_benchmark(submodule_mgmt.submodule.capture_cudnn_benchmark):
                     pools[node_name] = size(ag_runners[node_name])
                     # one pool for all of a node's regions (see `_build_piecewise_runners`)
                     pools[f"{node_name} piecewise"] = {

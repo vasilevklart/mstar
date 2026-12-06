@@ -130,8 +130,7 @@ class KokoroSynthSubmodule(NodeSubmodule):
     disable_torch_compile = True
     # cuDNN times the conv algorithms of both captured halves once per bucket,
     # in their capture sizing; eager steps keep its heuristic pick, so a new
-    # frame count does not search again (on ROCm MIOpen's find times its
-    # solvers for each new shape either way; see `NodeSubmodule`)
+    # frame count does not search again (ROCm: docs/mintlify/cold-start.mdx)
     capture_cudnn_benchmark = True
 
     def __init__(self, model: KokoroTTS, config: KokoroModelConfig):

@@ -173,9 +173,11 @@ class RocmPlatform(Platform):
         # none until one is measured to help on AMD GPUs
         return {}
 
-    def process_env_defaults(self) -> dict[str, str]:
-        # none until one is measured to help on AMD GPUs
-        return {}
+    def process_env_defaults(self) -> dict[str, str | Callable[[str | None], str]]:
+        # MIOpen's user db in a directory M* owns, which the engine seeds (docs/mintlify/cold-start.mdx)
+        from mstar.kernels.miopen_db import user_db_env
+
+        return user_db_env()
 
     def pci_address(self, device_index: int) -> str | None:
         return _torch_pci_address(device_index)

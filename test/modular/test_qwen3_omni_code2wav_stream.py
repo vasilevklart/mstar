@@ -725,3 +725,31 @@ def test_a_full_scale_bf16_sample_stays_at_the_top_of_int16():
         codec_tokens=_codes(1).t()[None], position_ids=torch.arange(1)[None],
     )
     assert outputs["r"]["audio_chunk"][0].tolist() == [32767, -32767]
+
+
+@pytest.mark.parametrize("rocm", [False, True])
+def test_loading_code2wav_turns_on_the_cudnn_search_except_on_rocm(monkeypatch, rocm):
+    """Off ROCm the load turns cuDNN's algorithm search on for the process, as it always did;
+    on ROCm torch would pass it to MIOpen's find as an exhaustive search of every conv shape."""
+    import mstar.model.utils as model_utils
+    from mstar.model.qwen3_omni import qwen3_omni_model, submodules
+
+    class _Vocoder:
+        def __init__(self, config):
+            pass
+
+        def eval(self):
+            return self
+
+        def consolidate(self):
+            pass
+
+    monkeypatch.setattr(code2wav_module, "Qwen3OmniMoeCode2Wav", _Vocoder)
+    monkeypatch.setattr(model_utils, "load_weights_from_hf_shards", lambda **kwargs: None)
+    monkeypatch.setattr(submodules, "Code2WavSubmodule", lambda **kwargs: "code2wav")
+    monkeypatch.setattr(qwen3_omni_model, "current_platform", SimpleNamespace(is_rocm=lambda: rocm))
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    model = qwen3_omni_model.Qwen3OmniModel.__new__(qwen3_omni_model.Qwen3OmniModel)
+    model.config, model.local_dir = Qwen3OmniModelConfig(), "unused"
+    assert model._create_code2wav_submodule("cpu") == "code2wav"
+    assert torch.backends.cudnn.benchmark is (not rocm)

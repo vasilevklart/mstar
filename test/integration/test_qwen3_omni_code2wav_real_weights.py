@@ -80,6 +80,7 @@ from mstar.model.qwen3_omni.config import Code2WavConfig, Qwen3OmniModelConfig  
 from mstar.model.qwen3_omni.submodules import Code2WavSubmodule  # noqa: E402
 from mstar.model.submodule_base import InputMetadata, ModelInputsFromEngine  # noqa: E402
 from mstar.model.utils import ModuleAndPrefix, load_weights_from_hf_shards  # noqa: E402
+from mstar.platforms import current_platform  # noqa: E402
 from mstar.streaming.stream_buffer import StreamBuffer, StreamChunkInfo  # noqa: E402
 
 
@@ -90,8 +91,9 @@ def code2wav():
     model = Qwen3OmniMoeCode2Wav(config)
     load_weights_from_hf_shards(repo_dir=SNAPSHOT, modules=[ModuleAndPrefix(model, prefix="code2wav")], device="cuda:0")
     benchmark = torch.backends.cudnn.benchmark
-    # what _create_code2wav_submodule sets before the warm-up and capture
-    torch.backends.cudnn.benchmark = True
+    # what _create_code2wav_submodule sets before the warm-up and capture (not on ROCm)
+    if not current_platform.is_rocm():
+        torch.backends.cudnn.benchmark = True
     model.eval()
     eager_forward = type(model).forward.__get__(model)
     model.consolidate()
