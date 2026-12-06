@@ -21,6 +21,7 @@ sys.path.insert(0, ".")
 
 from mstar.distributed.communication import CommGroup, JointGroups, sp_seq_split  # noqa: E402
 from mstar.engine.resources import RaggedAttentionConfig, StepContext, StepRunner  # noqa: E402
+from mstar.engine.resources.attn.ragged.config import RaggedAttnBackend  # noqa: E402
 from mstar.engine.resources.base import EngineResourceInfo, build_resource  # noqa: E402
 from mstar.engine.resources.spec import resolve_spec_dependencies  # noqa: E402
 from mstar.engine.state.adapters import node_handles, node_resources  # noqa: E402
@@ -76,7 +77,9 @@ def _resources(cfg: LTX25Config, joint: JointGroups) -> dict:
     specs = resolve_spec_dependencies(node_resources(_model(cfg)))
     for spec in specs.values():
         if isinstance(getattr(spec, "config", None), RaggedAttentionConfig):
+            # the CPU reference on every platform: AUTO on ROCm is AITER's GPU kernel, even for a CPU device
             spec.config.dtype, spec.config.workspace_mb = torch.float32, 1
+            spec.config.backend = RaggedAttnBackend.FLASHINFER
     info = EngineResourceInfo(device=CPU, joint_comm_group=joint, compute_dtype=torch.float32)
     res = {
         key: build_resource(spec, dataclasses.replace(info, dependencies={k: specs[k] for k in spec.depends_on()}))

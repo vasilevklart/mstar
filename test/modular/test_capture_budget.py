@@ -415,7 +415,13 @@ def _fails_in_capture_end(x: torch.Tensor) -> torch.Tensor:
 
 
 @requires_cuda
-@pytest.mark.parametrize("forward", [_succeeds, _runs_out_of_memory, _fails_in_capture_end])
+@pytest.mark.parametrize("forward", [
+    _succeeds, _runs_out_of_memory,
+    pytest.param(_fails_in_capture_end, marks=pytest.mark.skipif(
+        torch.version.hip is not None,
+        reason="HIP doesn't refuse the unjoined side stream at capture_end: the matmul on it never returns, "
+               "a hang in C that pytest-timeout can't stop")),
+])
 def test_a_throwaway_capture_frees_its_memory_pass_or_fail(forward, monkeypatch):
     """torch releases a graph's pool only for a capture that ended. One that
     failed in capture_end kept its pool, and the cuBLAS workspace the capture
