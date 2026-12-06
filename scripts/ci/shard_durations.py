@@ -1,8 +1,9 @@
 """Write scripts/ci/shard_durations.json, each CPU Core test file's seconds, from CI's JUnit reports.
 
 shard_plugin.py balances the CPU Core shards on these seconds. Refresh them when the shards drift apart: download
-a green run's reports (`gh run download <run id> -p 'cpu-tests-*-results'`) and run
-    python scripts/ci/shard_durations.py cpu-tests-*-results/*.xml
+a green run's numbered shards' reports (`gh run download <run id> -p 'cpu-tests-[0-9]-results'`; the TP lockstep
+sim's and the emulator audit's legs run beside the shards, so their files' seconds would only skew them) and run
+    python scripts/ci/shard_durations.py cpu-tests-[0-9]-results/*.xml
 """
 
 import json

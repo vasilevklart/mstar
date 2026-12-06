@@ -57,23 +57,27 @@ attention features), Maya (one interposed process per device, symmetric collecti
 
 ## Emulator tests and upstream compatibility
 
-CI does not run the emulator's tests. Run `python -m pytest mstar_sim/tests` when changing the
-emulator; they cover its behavior and the planner port against its pinned golden. Updating
-mstar's FlashInfer dependency does not require regenerating that golden; updating the
-emulator's planner port does.
+CI does not run the emulator's tests: many bound real time, which a loaded runner overruns
+(#1367). Run `python -m pytest mstar_sim/tests` when changing the emulator; they cover its
+behavior and the planner port against its pinned golden. Updating mstar's FlashInfer dependency
+does not require regenerating that golden; updating the emulator's planner port does.
 
-Run the upstream compatibility audit separately when maintaining the emulator:
+CPU Core runs the upstream compatibility audit, in a leg of its own, "CPU Core (emulator audit)"
+in `.github/workflows/ci.yml`, so a change to mstar that the emulator no longer covers fails
+there rather than for the next person who runs it:
 
 ```bash
 python -m pytest mstar_sim/audits -q
 ```
 
-It reports new CUDA, accelerator, FlashInfer, torch.ops and ctypes entry points, private
+The audit reports new CUDA, accelerator, FlashInfer, torch.ops and ctypes entry points, private
 wrappers that no longer apply, upstream FlashInfer version changes, and parameter drift
-in every kept resident Triton kernel (including constexpr keywords). It is outside
-required CPU Core so an unrelated mstar change need not extend the emulator. Optional
-capability probes must retain their meaning: an absent `flashinfer.rocm` must not be faked
-into existence to make the stand-in appear to be AMD's fork.
+in every kept resident Triton kernel (including constexpr keywords). A change that reaches
+CUDA through a new name adds its stand-in, or a row with the reason in the table of the module
+that owns the seam (`device.OPS_NAMESPACES`, `device.ABSENT_MODULES`, `libcuda.LIBRARIES`,
+`cuda.PASSTHROUGH`). Optional capability probes must retain their meaning: an absent
+`flashinfer.rocm` must not be faked into existence to make the stand-in appear to be AMD's
+fork, and the audit checks that it stays absent.
 
 ## Fast mode, for bug repros
 

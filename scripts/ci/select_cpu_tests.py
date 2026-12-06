@@ -23,8 +23,10 @@ CPU_TEST_PATHS = (
     "benchmark/worker_phases",
 )
 NOT_CPU_CORE = {
-    "mstar_sim/tests": "opt-in emulator tests, not CI: python -m pytest mstar_sim/tests",
-    "mstar_sim/audits": "opt-in emulator compatibility audit: python -m pytest mstar_sim/audits",
+    # Linux only (eventfd, futex, /proc), so not under CPU_TEST_PATHS, which other runners take too
+    "mstar_sim/tests": "the CPU emulator's tests, by hand when it changes: their real-time bounds fail on a loaded "
+                       "runner (#1367): python -m pytest mstar_sim/tests",
+    "mstar_sim/audits": "the CPU emulator's audit of the CUDA seams mstar reaches: CPU Core's emulator audit leg",
     "test/ci": "the build job runs it with unittest, without PyTorch",
     "test/rust": "the rust-transport job runs it against the built mstar_rust extension",
     "test/integration": "needs a GPU and real weights; skips without the checkpoint",

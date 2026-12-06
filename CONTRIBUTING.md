@@ -146,8 +146,9 @@ stable hash of its path while it has none
 ([scripts/ci/shard_plugin.py](scripts/ci/shard_plugin.py), `MSTAR_CI_SHARD=i/n`). When
 the shards drift apart, refresh the seconds from a green run's reports with
 [scripts/ci/shard_durations.py](scripts/ci/shard_durations.py). `test_tp_async_lockstep_sim.py`
-runs in a job beside them, "CPU Core (TP lockstep sim)", and a "CPU Core" job
-passes only when all five did. It needs no GPU or model weights. New updates cancel
+runs in a job beside them, "CPU Core (TP lockstep sim)", as does the CPU emulator's
+audit of the CUDA seams mstar reaches (`mstar_sim/audits`), "CPU Core (emulator
+audit)", and a "CPU Core" job passes only when all six did. It needs no GPU or model weights. New updates cancel
 an older CPU Core run for the same PR. The installation and invocation commands are in
 [the CI workflow](.github/workflows/ci.yml).
 

@@ -71,6 +71,12 @@ jobs:
           - name: CPU Core (TP lockstep sim)
             id: cpu-tests-tp-sim
             args: -n 3 test/modular/test_tp_async_lockstep_sim.py
+          # The CPU emulator's audit of the CUDA seams mstar reaches and of the patches
+          # it applies to mstar (mstar_sim/README.md), about 10 s: a change to mstar the
+          # emulator no longer covers fails here. Linux only, so not under CPU_TEST_PATHS.
+          - name: CPU Core (emulator audit)
+            id: cpu-tests-emulator-audit
+            args: mstar_sim/audits
     # A new push to a PR cancels its older run. On main each merge commit gets
     # its own group and is never cancelled, so every merge reports a result.
     concurrency:
@@ -169,7 +175,7 @@ jobs:
           path: ${{ matrix.id }}.xml
           retention-days: 7
   # The required check "CPU Core": it passes only when every cpu-tests job
-  # passed (both shards and the TP lockstep sim), and fails when one failed,
+  # passed (the shards, the TP lockstep sim and the emulator audit), and fails when one failed,
   # timed out or was cancelled. It runs on every event the workflow runs on.
   cpu-core:
     name: CPU Core

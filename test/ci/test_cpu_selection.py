@@ -23,6 +23,8 @@ SHARDS = runpy.run_path(str(REPO_ROOT / "scripts/ci/shard_plugin.py"))  # the CP
 TEST_MODULE_PATTERNS = ("test_*.py", "*_test.py")
 # runs in its own CPU Core shard, beside the rest
 TP_SIM = "test/modular/test_tp_async_lockstep_sim.py"
+# the CPU emulator's tests and its seam audit: a CPU Core leg of their own, beside the shards
+EMULATOR_AUDIT = "mstar_sim/audits"
 
 # test/cpu-core.txt as it was when CPU Core stopped reading it. Every module
 # it ran must stay selected; a module deleted on purpose moves to RETIRED.
@@ -341,6 +343,28 @@ class CpuSelectionTests(unittest.TestCase):
         self.assertTrue(IS_COLLECTED(TP_SIM, EXPANDED_PATHS))
         self.assertIn(f"--ignore={TP_SIM}", workflow)
         self.assertIn(f"args: -n 3 {TP_SIM}", workflow)
+
+    def test_the_emulator_audit_runs_in_cpu_core(self):
+        """In the cpu-tests job, whose every leg the required check "CPU Core" waits on: a change that reaches CUDA
+        through a seam the emulator doesn't cover, or moves a name its patches need, fails there and not for the
+        emulator's next user."""
+        import yaml  # the build job installs it for test/ci
+
+        jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+        self.assertTrue((REPO_ROOT / EMULATOR_AUDIT).is_dir())
+        self.assertIn(EMULATOR_AUDIT, NOT_CPU_CORE, "CPU_TEST_PATHS would run it on every runner, Linux or not")
+        legs = [leg for leg in jobs["cpu-tests"]["strategy"]["matrix"]["include"]
+                if EMULATOR_AUDIT in leg.get("args", "").split()]
+        self.assertEqual(len(legs), 1, "CPU Core would no longer run the emulator audit, or would run it twice")
+        self.assertNotIn("--ignore", legs[0]["args"])
+        self.assertNotIn("--deselect", legs[0]["args"])
+        # the pytest step runs every leg, this one on its args, and the required check waits on every leg
+        (step,) = [s for s in jobs["cpu-tests"]["steps"] if "python -m pytest" in s.get("run", "")]
+        self.assertIn("${{ matrix.args || env.CPU_CORE }}", step["run"])
+        self.assertNotIn("if", step)
+        self.assertNotIn("continue-on-error", step)
+        self.assertNotIn("continue-on-error", jobs["cpu-tests"])
+        self.assertEqual(jobs["cpu-core"]["needs"], "cpu-tests")
 
     def test_real_manifest_excludes_only_documented_incompatible_modules(self):
         excluded = manifest_lines("test/cpu-mac-exclude.txt")

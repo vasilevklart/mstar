@@ -1,9 +1,10 @@
-"""Upstream compatibility audit, run explicitly by emulator maintainers.
+"""Upstream compatibility audit: does the emulator still cover the mstar it runs?
 
     python -m pytest mstar_sim/audits -q
 
-These checks inspect mstar's current interfaces, so they are outside CPU Core.
-Emulator behavior and its pinned planner golden remain in mstar_sim/tests.
+These checks inspect mstar's current interfaces, so a change to mstar can fail them; CPU Core runs
+them in its emulator audit leg. Emulator behavior and its pinned planner golden remain in
+mstar_sim/tests, run by hand.
 """
 
 from mstar_sim.tests.test_device import ROOT, run_sim
@@ -13,7 +14,7 @@ def test_every_cuda_seam_mstar_reaches_is_emulated():
     """The contract with mstar: every CUDA entry point, kernel-library name, ctypes
     library and torch.ops namespace mstar's source reaches is a stand-in, or is
     listed with a reason in the table of the module that owns that seam. A new one
-    is reported here for emulator maintenance, outside the required CPU Core suite."""
+    fails CPU Core here until it gets either."""
     out = run_sim("""
         import ast, importlib, pathlib, re, torch
         from mstar_sim import cuda, device, libcuda, patches
