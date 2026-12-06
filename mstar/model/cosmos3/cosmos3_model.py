@@ -64,7 +64,7 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import PartitionDefinition
 from mstar.distributed.base import ShardingConfig
-from mstar.engine.precision import NodePrecision, apply_precision, materialize
+from mstar.engine.precision import NodePrecision, apply_precision, fp32_names, materialize
 from mstar.engine.resources.attn.ragged.config import RaggedAttnBackend
 from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.state import (
@@ -194,6 +194,9 @@ REASONER_MIXED_SPLIT = CombinedSplit(
     MIXED, prefill_walks=(constants.REASONER_PREFILL_WALK, constants.REASONER_PREFILL_VISION_WALK),
 )
 REASONER_NODE = "reasoner"
+# Where the two nodes that share the transformer hold it: their policies' globs
+# are rooted there, so whichever node loads first builds it at its own path.
+TRANSFORMER_PATH = {DIT_NODE: "transformer", REASONER_NODE: "model.transformer"}
 
 # every request key the model reads; the Cosmos3 adapters map onto these names
 _REQUEST_KWARGS = frozenset({
@@ -1950,10 +1953,8 @@ class Cosmos3Model(Model):
         built. The decode VAEs keep the cuDNN-gated dtype
         ``Cosmos3VAEDecoderSubmodule`` casts them to.
         """
-        if node_name == DIT_NODE:
-            return _under("transformer", TRANSFORMER_PRECISION)
-        if node_name == REASONER_NODE:
-            return _under("model.transformer", TRANSFORMER_PRECISION)
+        if node_name in TRANSFORMER_PATH:
+            return _under(TRANSFORMER_PATH[node_name], TRANSFORMER_PRECISION)
         if node_name == VISION_ENCODER_NODE:
             # the tower is built bf16 and runs so, norms included: autocast's
             # fp32 norm outputs cost ~18% of its block loop for the same rounding
@@ -1964,11 +1965,26 @@ class Cosmos3Model(Model):
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        precision: NodePrecision = NodePrecision(None),
+        precision: NodePrecision | None = None,
     ) -> torch.nn.Module | None:
+        """``precision`` defaults to the node's own policy, so a direct call gets the dtypes the
+        node serves in: the transformer is built on the meta device, whose float32 would otherwise
+        stay. A caller outside the engine loads through `load_node`, which also runs the engine's
+        checks and cast.
+
+        The dit and the reasoner share the transformer the first of them builds. That load checks
+        its policy's globs on the whole node before the transformer's weights load (`fp32_names`,
+        which `apply_loaded_precision` runs again after it), so a misspelled glob costs no
+        checkpoint load and leaves nothing built for the load with it fixed."""
+        if precision is None:
+            precision = self.get_node_precision(node_name)
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
+        builds_transformer = node_name in TRANSFORMER_PATH and self._transformer is None
         submodule = self._create_submodule(node_name, device, precision, tp_group)
+        if builds_transformer:
+            fp32_names(submodule, precision.fp32_modules)
+            self._transformer = self._load_transformer(submodule.get_submodule(TRANSFORMER_PATH[node_name]), device)
         self._submodule_cache[node_name] = submodule
         if submodule is not None:
             logger.info("Loaded Cosmos3 submodule for %s", node_name)
@@ -1977,7 +1993,7 @@ class Cosmos3Model(Model):
     def _create_submodule(self, node_name: str, device: str, precision: NodePrecision, tp_group=None):
         if node_name == DIT_NODE:
             return Cosmos3DiTSubmodule(
-                transformer=self._build_transformer(device, precision, tp_group=tp_group),
+                transformer=self._build_transformer(device, precision, TRANSFORMER_PATH[node_name], tp_group=tp_group),
                 config=self.config,
                 scheduler=self._build_scheduler(),
                 # Chained windows re-encode the frames they continue from: the
@@ -2015,10 +2031,11 @@ class Cosmos3Model(Model):
                 sound_tokenizer=self._build_sound_tokenizer(device), config=self.config
             )
         if node_name == REASONER_NODE:
-            # The same transformer instance as the DiT node (built once, cached
-            # below): one copy of the text weights, shared kv/attn resources.
+            # The same transformer instance as the DiT node (whichever node loads
+            # first builds it, get_submodule keeps it): one copy of the text
+            # weights, shared kv/attn resources.
             return Cosmos3ReasonerSubmodule(
-                transformer=self._build_transformer(device, precision, tp_group=tp_group),
+                transformer=self._build_transformer(device, precision, TRANSFORMER_PATH[node_name], tp_group=tp_group),
                 config=self.config,
                 encoders=(self._vision_encoder(),),
             )
@@ -2046,21 +2063,23 @@ class Cosmos3Model(Model):
             return diffusers.UniPCMultistepScheduler
         raise ValueError(f"Unsupported Cosmos3 scheduler class {name!r}")
 
-    def _build_transformer(self, device: str, precision: NodePrecision, tp_group=None):
-        # Built once per process: the DiT and the reasoner nodes share it.
+    def _build_transformer(self, device: str, precision: NodePrecision, at: str, tp_group=None):
+        # Built once per process: the DiT and the reasoner nodes share it. A new
+        # one comes without its weights, which `get_submodule` loads once the
+        # node is built (`_load_transformer`).
         if self._transformer is not None:
             return self._transformer
-        self._transformer = self._build_transformer_uncached(device, precision, tp_group=tp_group)
-        return self._transformer
+        return self._build_transformer_uncached(device, precision, at, tp_group=tp_group)
 
-    def _build_transformer_uncached(self, device: str, precision: NodePrecision, tp_group=None):
+    def _build_transformer_uncached(self, device: str, precision: NodePrecision, at: str, tp_group=None):
+        """``at`` is the transformer's path in the node that builds it, where that
+        node's policy roots its globs."""
         from mstar.model.cosmos3.components.transformer import Cosmos3OmniTransformer
-        from mstar.model.cosmos3.loader import load_transformer_weights
 
         # Build on the meta device (shapes only, no storage), pin the
         # checkpoint's bf16 dtype, then materialize uninitialized tensors on the
-        # target device and overwrite with the checkpoint weights — the same
-        # path the other model packages use. bf16 matches the published
+        # target device, which `_load_transformer` overwrites with the checkpoint
+        # weights — the same path the other model packages use. bf16 matches the published
         # checkpoint exactly and halves resident weight memory vs the float32
         # meta default.
         # Always meta: ``materialize`` re-allocates uninitialized storage and
@@ -2070,13 +2089,15 @@ class Cosmos3Model(Model):
         # orpheus / higgs_audio builders.
         with torch.device("meta"):
             model = Cosmos3OmniTransformer(self.config, comm_group=tp_group)
-        model = materialize(model, precision, device, at="transformer")
-        if self.skip_weight_loading:
-            return model
+        return materialize(model, precision, device, at=at)
 
-        load_transformer_weights(model, self._ensure_repo(), device=device)
-        model.eval()
-        return model
+    def _load_transformer(self, transformer, device: str):
+        if self.skip_weight_loading:
+            return transformer
+        from mstar.model.cosmos3.loader import load_transformer_weights
+
+        load_transformer_weights(transformer, self._ensure_repo(), device=device)
+        return transformer.eval()
 
     def _build_vae(self, device: str):
         if self.skip_weight_loading:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import torch
 
+from mstar.engine.precision import load_node
 from mstar.model.cosmos3.components.packing import (
     action_start_frame_offset,
     build_action_static_inputs,
@@ -80,7 +81,7 @@ class Cosmos3Pipeline:
         """Build from a loaded ``Cosmos3Model`` (DiT + Wan VAE) + imported UniPC."""
         from diffusers import UniPCMultistepScheduler
 
-        transformer = model.get_submodule("dit", device=device).transformer
+        transformer = load_node(model, "dit", device).transformer
         vae = model._build_vae(device)
         scheduler = UniPCMultistepScheduler.from_pretrained(str(model._ensure_repo() / "scheduler"))
         return cls(transformer, vae, scheduler, model.tokenizer, model.config, device, dtype)

@@ -11,12 +11,7 @@ from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine.accelerator_graph_config import check_token_ladder
 from mstar.engine.chunking import DEFAULT_MIN_CHUNK_TOKENS
 from mstar.engine.engine import Engine
-from mstar.engine.precision import (
-    NodePrecision,
-    apply_loaded_precision,
-    deployment_precisions,
-    policy_dtypes,
-)
+from mstar.engine.precision import ShareRecord, deployment_precisions, load_node
 from mstar.engine.resources import ResourceReqConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.state.analysis import declaration_digests, digest_mismatch
@@ -392,23 +387,6 @@ def refuse_combined_walks_across_tp_groups(
             )
 
 
-def _refuse_conflicting_shared_modules(
-    name: str, submodule: torch.nn.Module, precision: NodePrecision,
-    cast: dict[tuple[int, ...], tuple[str, str, torch.dtype]],
-) -> None:
-    """Refuse a tensor of ``name`` that a node cast before it, or ``name`` under
-    another of the tensor's names, gives another dtype. Checked before ``name``
-    is cast, since that cast would set the other node's numerics. ``cast``
-    records each tensor's first node, name and dtype."""
-    for key, full, dtype in policy_dtypes(submodule, precision):
-        first, first_full, first_dtype = cast.setdefault(key, (name, full, dtype))
-        if first_dtype != dtype:
-            raise ValueError(
-                f"{first_full} of node {first!r} and {full} of node {name!r} are one tensor, "
-                f"which their precision policies give {first_dtype} and {dtype}"
-            )
-
-
 @dataclass
 class EngineManager:
     """Owns the worker's engine.
@@ -477,9 +455,8 @@ class EngineManager:
         submodules: dict[str, torch.nn.Module] = {}
         # Checked by the conductor's get_sharding_config before spawn.
         moe_parallel = node_moe_parallel_configs(model_config["node_groups"])
-        cast: dict[tuple[int, ...], tuple[str, str, torch.dtype]] = {}
+        cast: ShareRecord = {}
         for name in sorted(node_names):
-            precision = policies[name]
             # CFG parallelism is opt-in per node (``cfg_group``), and ``moe_parallel`` only for a
             # node group's ``ep_config``, so every other node keeps its existing get_submodule call
             extra = {}
@@ -488,13 +465,9 @@ class EngineManager:
                 extra["cfg_group"] = joint.cfg_group
             if name in moe_parallel:
                 extra["moe_parallel"] = moe_parallel[name]
-            submodule = model.get_submodule(name, device, tp_group=joint.tp_group, precision=precision, **extra)
-            if submodule is None:
-                continue
-            submodule = submodule.to(device=device)
-            _refuse_conflicting_shared_modules(name, submodule, precision, cast)
-            # the one policy the load cast and every forward and capture use
-            submodules[name] = apply_loaded_precision(submodule, precision)
+            submodule = load_node(model, name, device, policies[name], cast, tp_group=joint.tp_group, **extra)
+            if submodule is not None:
+                submodules[name] = submodule
         _refuse_split_combined_walks(submodules, model)
         _refuse_speculated_spans(submodules, model)
         _refuse_unroutable_withholds(submodules, model)

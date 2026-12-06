@@ -6,11 +6,12 @@ timestep features then failed the matmul (batched CFG requests returned 500 and 
 about half of the launches). Both nodes now declare one policy, which the engine applies and checks per node.
 """
 
+import pytest
 import torch
 
-from mstar.engine.precision import apply_precision
+from mstar.engine.precision import NodePrecision, apply_precision, apply_yaml_precision, load_node
 from mstar.model.cosmos3.components.transformer import Cosmos3OmniTransformer, TimestepEmbedder
-from mstar.model.cosmos3.cosmos3_model import REASONER_NODE, TRANSFORMER_PRECISION, Cosmos3Model
+from mstar.model.cosmos3.cosmos3_model import DIT_NODE, REASONER_NODE, TRANSFORMER_PRECISION, Cosmos3Model
 from mstar.model.cosmos3.submodules import Cosmos3ReasonerSubmodule
 from mstar.model.cosmos3.tests.test_edge import _init_all, _tiny_edge_config
 
@@ -43,6 +44,131 @@ def test_embedder_forward_takes_fp32_and_bf16_timestep_features():
     assert out32.dtype == torch.float32 and out16.dtype == torch.float32
     assert torch.allclose(out32, emb(feats.float()))
     torch.testing.assert_close(out16, emb(feats.to(torch.bfloat16).float()))
+
+
+def test_a_dit_loaded_outside_the_engine_takes_its_nodes_policy():
+    # the reference pipeline and the GPU tests load the dit with no precision, which left the meta
+    # device's fp32 on the transformer: bf16 inputs then failed its linears, and its denoise drifted
+    model = Cosmos3Model(model_path_hf="unused", skip_weight_loading=True)
+    model.config = _tiny_edge_config()
+    transformer = model.get_submodule(DIT_NODE).transformer
+    assert _embedder_dtypes(transformer) == {torch.float32}
+    assert {p.dtype for name, p in transformer.named_parameters() if not name.startswith("time_embedder.")} == {
+        torch.bfloat16
+    }
+
+
+def _tiny_model():
+    model = Cosmos3Model(model_path_hf="unused", skip_weight_loading=True)
+    model.config = _tiny_edge_config()
+    return model
+
+
+def _tiny_checkpoint(path) -> dict[str, torch.Tensor]:
+    """A ``transformer/`` shard of the tiny config's weights, named as the checkpoint names them (q, k
+    and v apart), in fp32; returns them by the loaded model's names."""
+    from safetensors.torch import save_file
+
+    transformer = Cosmos3OmniTransformer(_tiny_edge_config())
+    _init_all(transformer)
+    splits = {name: m._qkv_split for name, m in transformer.named_modules() if hasattr(m, "_qkv_split")}
+    params = {name: p.detach().clone() for name, p in transformer.named_parameters()}
+    shard = {}
+    for name, tensor in params.items():
+        owner, _, leaf = name.rpartition(".to_qkv.")
+        if leaf and owner in splits:
+            for part, rows in zip(("to_q", "to_k", "to_v"), tensor.split(splits[owner]), strict=True):
+                shard[f"{owner}.{part}.{leaf}"] = rows.contiguous()
+        else:
+            shard[name] = tensor
+    (path / "transformer").mkdir()
+    save_file(shard, path / "transformer" / "diffusion_pytorch_model.safetensors")
+    return params
+
+
+def _loading_model(monkeypatch, tmp_path):
+    """A tiny model that loads its transformer from a checkpoint in ``tmp_path``, the checkpoint's weights,
+    and the list each transformer load appends to."""
+    from mstar.model.cosmos3 import loader
+
+    saved = _tiny_checkpoint(tmp_path)
+    loads = []
+    load = loader.load_transformer_weights
+    monkeypatch.setattr(loader, "load_transformer_weights", lambda *a, **kw: loads.append(a) or load(*a, **kw))
+    monkeypatch.setattr(Cosmos3Model, "_build_scheduler", lambda self: None)  # the dit's, which this doesn't read
+    model = _tiny_model()
+    model.skip_weight_loading, model._repo_dir = False, tmp_path  # built without them, then loading for real
+    return model, saved, loads
+
+
+@pytest.mark.parametrize(
+    "order", [(DIT_NODE, REASONER_NODE), (REASONER_NODE, DIT_NODE)], ids=["dit-first", "reasoner-first"],
+)
+def test_both_nodes_share_one_transformer_whichever_loads_first(monkeypatch, tmp_path, order):
+    # the reasoner's policy names the embedder under model.transformer; built at the dit's path, its glob
+    # matched nothing and the embedder came out bf16, for the reasoner and for the dit that reuses it, and the
+    # engine's check after the load refused the reasoner
+    model, saved, loads = _loading_model(monkeypatch, tmp_path)
+    nodes, cast = {}, {}
+    for name in order:  # as the engine loads them
+        nodes[name] = load_node(model, name, "cpu", cast=cast)
+    transformer = nodes[DIT_NODE].transformer
+    assert nodes[REASONER_NODE].model.transformer is transformer
+    assert len(loads) == 1, f"the checkpoint loaded {len(loads)} times"
+    loaded = dict(transformer.named_parameters())
+    for name, p in loaded.items():
+        if name.startswith("time_embedder."):  # loaded into fp32, so unrounded
+            assert p.dtype == torch.float32 and torch.equal(p, saved[name]), name
+        else:  # the fused q / k / v too, stacked back from the checkpoint's three
+            assert p.dtype == torch.bfloat16 and torch.equal(p, saved[name].to(torch.bfloat16)), name
+
+
+def test_a_reasoner_whose_policy_pins_a_module_holding_the_transformer_loads_it_fp32():
+    # a reasoner-only worker with nodes.reasoner.precision.fp32_modules: [model]; the glob names a module above
+    # the transformer, which was built alone, so its weights came out bf16 and the check after the load refused
+    # to widen them
+    model = _tiny_model()
+    precision = apply_yaml_precision(
+        model.get_node_precision(REASONER_NODE), REASONER_NODE, {"fp32_modules": ["model"]},
+    )
+    reasoner = load_node(model, REASONER_NODE, "cpu", precision)
+    assert {p.dtype for p in reasoner.model.transformer.parameters()} == {torch.float32}
+
+
+def test_a_load_that_gives_the_shared_transformer_other_dtypes_is_refused():
+    # the engine's check, reached for Cosmos3: each node's load is refused where its policy and an earlier load's
+    # disagree on the transformer they share, before its cast would change the other node's numerics
+    model, cast = _tiny_model(), {}
+    load_node(model, DIT_NODE, "cpu", cast=cast)
+    with pytest.raises(ValueError, match=r"are one tensor, which their precision policies give torch\.bfloat16 and "):
+        load_node(model, REASONER_NODE, "cpu", NodePrecision(torch.float32), cast)
+    with pytest.raises(ValueError, match="are one tensor"):
+        load_node(model, DIT_NODE, "cpu", NodePrecision(torch.float32), cast)  # its own cached node too
+    load_node(model, REASONER_NODE, "cpu", cast=cast)  # its own policy agrees
+
+
+def test_a_misspelled_glob_is_refused_before_the_checkpoint_loads(monkeypatch, tmp_path):
+    # the transformer is built at its path in the node, where a glob that names another part is no error; the load
+    # that builds it checks the whole node's globs before the weights load, and the engine's check after the load
+    # refuses a glob of a load that shares it
+    def pinning(node, *globs):
+        return apply_yaml_precision(model.get_node_precision(node), node, {"fp32_modules": list(globs)})
+
+    model, _, loads = _loading_model(monkeypatch, tmp_path)
+    cast = {}
+    with pytest.raises(ValueError, match="'transformer.proj_in.weigth' matches no"):
+        load_node(model, DIT_NODE, "cpu", pinning(DIT_NODE, "transformer.proj_in.weigth"), cast)
+    assert not loads, "the misspelled glob cost a checkpoint load"
+    # nothing built under the refused policy, so the load with the glob fixed builds the transformer in its own
+    fixed = load_node(model, DIT_NODE, "cpu", pinning(DIT_NODE, "transformer.proj_in.weight"), cast)
+    assert fixed.transformer.proj_in.weight.dtype == torch.float32 and len(loads) == 1
+    shared = pinning(REASONER_NODE, "model.transformer.proj_in.weight", "model.transformer.proj_in.weigth")
+    with pytest.raises(ValueError, match="'model.transformer.proj_in.weigth' matches no"):
+        load_node(model, REASONER_NODE, "cpu", shared, cast)
+    cached = pinning(DIT_NODE, "transformer.proj_in.weight", "transformer.proj_in.weigth")
+    with pytest.raises(ValueError, match="'transformer.proj_in.weigth' matches no"):
+        load_node(model, DIT_NODE, "cpu", cached, cast)
+    assert len(loads) == 1
 
 
 def test_the_reasoner_pins_the_embedder_where_it_holds_the_transformer():

@@ -8,6 +8,7 @@ warm-up and capture; there is no model-wide dtype.
 from __future__ import annotations
 
 import fnmatch
+import weakref
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -61,12 +62,16 @@ def fp32_names(module: torch.nn.Module, globs: tuple[str, ...], at: str | None =
     """Names of the modules, params and buffers ``globs`` match. A glob that
     matches nothing is an error: it would otherwise be a silently ineffective
     setting. With ``at``, ``module`` is the part of a node at that path: names are
-    matched under it, and a glob that matches another part is no error here."""
+    matched under it, at it and at the modules that hold it (a glob naming one of
+    those pins all of the part, as it would in the whole node), and a glob that
+    matches another part is no error here."""
     names = [name for name, _ in module.named_modules() if name]
     names += [name for name, _ in module.named_parameters()]
     names += [name for name, _ in module.named_buffers()]
     if at is not None:
-        names = [at] + [f"{at}.{name}" for name in names]
+        parts = at.split(".")
+        holders = [".".join(parts[:i]) for i in range(1, len(parts))]
+        names = holders + [at] + [f"{at}.{name}" for name in names]
     matched: set[str] = set()
     for glob in globs:
         hits = fnmatch.filter(names, glob)
@@ -153,18 +158,82 @@ def _cast(child: torch.nn.Module, kind: dict, local: str, dtype: torch.dtype | N
         kind[local] = tensor.to(dtype)
 
 
+#: what the loads of one worker's nodes have cast: each tensor's key (`policy_dtypes`) to its first node, its
+#: name there, its dtype, and a weak reference to the object whose id the key holds (the param, or a buffer's
+#: module), so that a key whose object is gone, its id maybe reused, names nothing
+ShareRecord = dict[tuple[int, ...], tuple[str, str, torch.dtype, weakref.ref]]
+
+
 def policy_dtypes(
     module: torch.nn.Module, precision: NodePrecision,
-) -> list[tuple[tuple[int, ...], str, torch.dtype]]:
+) -> list[tuple[tuple[int, ...], str, torch.dtype, object]]:
     """Each floating param and buffer of ``module`` that ``precision`` casts, as
-    a key for the tensor, its full name and its dtype. A param is keyed by its
-    identity, which a cast keeps, and a buffer by its owner and its name there,
-    so a tensor gives the same key under every name and in every node."""
+    a key for the tensor, its full name, its dtype and the object whose id the key
+    holds. A param is keyed by its identity, which a cast keeps, and a buffer by
+    its owner and its name there, so a tensor gives the same key under every name
+    and in every node."""
     return [
-        ((id(kind[local]),) if kind is child._parameters else (id(child), local), full, dtype)
+        ((id(kind[local]),), full, dtype, kind[local]) if kind is child._parameters
+        else ((id(child), local), full, dtype, child)
         for child, kind, local, full, dtype in _target_dtypes(module, precision)
         if dtype is not None
     ]
+
+
+def _refuse_conflicting_shared_modules(
+    name: str, submodule: torch.nn.Module, precision: NodePrecision, cast: ShareRecord,
+) -> ShareRecord:
+    """Refuse a tensor of ``name`` that a node loaded before it into ``cast``, or
+    ``name`` under another of the tensor's names, gives another dtype. Checked
+    before ``name`` is cast, since that cast would set the other node's numerics.
+    Returns what ``name`` adds to ``cast`` once it has loaded, so a refused load
+    leaves no entry for a retry to be refused against."""
+    added: ShareRecord = {}
+    for key, full, dtype, holder in policy_dtypes(submodule, precision):
+        entry = cast.get(key)
+        if entry is None or entry[3]() is not holder:  # none, or of an object since freed
+            entry = added.setdefault(key, (name, full, dtype, weakref.ref(holder)))
+        first, first_full, first_dtype, _ = entry
+        if first_dtype != dtype:
+            raise ValueError(
+                f"{first_full} of node {first!r} and {full} of node {name!r} are one tensor, "
+                f"which their precision policies give {first_dtype} and {dtype}"
+            )
+    return added
+
+
+#: each model's record of the `load_node` calls that pass none, for as long as the model lives
+_RECORDS: weakref.WeakKeyDictionary[Model, ShareRecord] = weakref.WeakKeyDictionary()
+
+
+def load_node(
+    model: Model, name: str, device: torch.device | str, precision: NodePrecision | None = None,
+    cast: ShareRecord | None = None, **kwargs: Any,
+) -> torch.nn.Module | None:
+    """Node ``name`` of ``model``, loaded as `EngineManager.build` loads each node:
+    ``model.get_submodule`` in ``precision`` (by default the model's policy for the
+    node), moved to ``device``, refused where its policy has a glob that names
+    nothing in the node or it shares a tensor with a node loaded before it into the
+    same ``cast`` under another dtype, then cast to ``precision``
+    (`apply_loaded_precision`, which refuses a widening). None where the model
+    builds no submodule for the node.
+
+    A caller outside the engine (a reference pipeline, a test) loads through this
+    too. Its loads of one model share the model's own record unless it passes
+    ``cast``, as the engine passes one per worker build. ``kwargs`` go to
+    ``get_submodule``."""
+    if precision is None:
+        precision = model.get_node_precision(name)
+    submodule = model.get_submodule(name, device, precision=precision, **kwargs)
+    if submodule is None:
+        return None
+    submodule = submodule.to(device=device)
+    record = _RECORDS.setdefault(model, {}) if cast is None else cast
+    added = _refuse_conflicting_shared_modules(name, submodule, precision, record)
+    # the one policy the load cast and every forward and capture use
+    submodule = apply_loaded_precision(submodule, precision)
+    record.update(added)
+    return submodule
 
 
 def refuse_legacy_autocast_yaml(model_config: Mapping[str, Any]) -> None:

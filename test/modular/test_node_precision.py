@@ -1,7 +1,9 @@
 """A node's precision policy: allocation and the load-time cast with fp32
 islands, the YAML tighten/refuse rules, and the engine reading one policy for
 load, resources and the autocast scope (CPU, mock submodules)."""
+import gc
 import types
+import weakref
 
 import pytest
 import torch
@@ -12,6 +14,7 @@ from mstar.engine.precision import (
     NodePrecision,
     apply_loaded_precision,
     apply_precision,
+    load_node,
     materialize,
 )
 from mstar.engine.resources import KVSpec
@@ -98,6 +101,15 @@ def test_a_glob_naming_the_part_itself_pins_all_of_it():
         block = _Block()
     block = materialize(block, NodePrecision(torch.bfloat16, fp32_modules=("blocks.1",)), "cpu", "blocks.1")
     assert {p.dtype for p in block.parameters()} == {torch.float32}, "the part's own path is a name the globs match"
+
+
+def test_a_glob_naming_a_module_that_holds_the_part_pins_all_of_it():
+    # as on the whole node, where the glob matches the holder and everything under it stays fp32;
+    # loaded bf16, the whole node's apply_loaded_precision would refuse to widen the part
+    with torch.device("meta"):
+        block = _Block()
+    block = materialize(block, NodePrecision(torch.bfloat16, fp32_modules=("blocks",)), "cpu", "blocks.1")
+    assert {p.dtype for p in block.parameters()} == {torch.float32}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA for peak memory")
@@ -262,6 +274,74 @@ def test_a_param_two_nodes_hold_under_different_modules_must_agree():
     })
     with pytest.raises(ValueError, match=r"tied\.weight of node 'a' and tied\.weight of node 'b' are one tensor"):
         _build(clashing, {"a", "b"})
+
+
+def test_a_node_loaded_outside_the_engine_gets_its_policy_and_the_engines_checks():
+    # a reference pipeline or a test loads one node at a time; the loads that share one record are checked
+    # against each other as the engine's are
+    shared = torch.nn.Linear(4, 4)
+
+    class _Sharing(_Model):
+        def get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None)):
+            self.built_with[node_name] = precision
+            node = _Node()
+            node.shared = shared
+            return node
+
+    model = _Sharing({"a": NodePrecision(torch.bfloat16, fp32_modules=("head",))})
+    cast = {}
+    a = load_node(model, "a", "cpu", cast=cast)
+    assert model.built_with["a"] == model.get_node_precision("a")
+    assert a.head.weight.dtype is torch.float32 and a.blocks[0].proj.weight.dtype is torch.bfloat16
+    with pytest.raises(ValueError, match=r"shared\.weight of node 'a' and shared\.weight of node 'b' are one tensor"):
+        load_node(model, "b", "cpu", NodePrecision(torch.float32), cast)
+
+
+def test_loads_outside_the_engine_share_the_models_record_and_a_refused_load_records_nothing():
+    # with no record passed, a model's loads are checked against its earlier ones, as one worker's are
+    shared = torch.nn.Linear(4, 4).to(torch.bfloat16)
+
+    class _Sharing(_Model):
+        def get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None)):
+            node = _Node()
+            node.shared = shared
+            return node
+
+    model = _Sharing({})
+    # passes the shared-tensor check, then apply_loaded_precision refuses to widen what loaded bf16
+    with pytest.raises(ValueError, match="widening"):
+        load_node(model, "a", "cpu", NodePrecision(torch.bfloat16, fp32_modules=("shared",)))
+    # the refused load recorded nothing, so its retry under another policy is no conflict with it
+    load_node(model, "a", "cpu", NodePrecision(torch.bfloat16))
+    assert shared.weight.dtype is torch.bfloat16
+    with pytest.raises(ValueError, match=r"shared\.weight of node 'a' and shared\.weight of node 'b' are one tensor"):
+        load_node(model, "b", "cpu", NodePrecision(torch.float32))
+    assert shared.weight.dtype is torch.bfloat16
+
+
+def test_a_record_keeps_no_node_alive_and_a_freed_objects_entry_names_nothing():
+    # it holds weak references: a node the caller drops is freed, and an entry whose object is gone names
+    # nothing, though a new object may take its id
+    built = {}
+
+    class _Buffered(_Model):
+        def get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None)):
+            node = built.pop(node_name, None) or _Node()
+            node.register_buffer("scale", torch.ones(4))  # keyed by the node itself
+            return node
+
+    model = _Buffered({})
+    dropped = weakref.ref(load_node(model, "a", "cpu", NodePrecision(torch.bfloat16)))
+    gc.collect()
+    assert dropped() is None
+
+    gone = weakref.ref(_Node())
+    gc.collect()
+    assert gone() is None
+    built["b"] = b = _Node()
+    # an entry whose object is gone, under the key node "b" takes, as where "b" was given that object's id
+    reused = {(id(b), "scale"): ("a", "scale", torch.bfloat16, gone)}
+    assert load_node(model, "b", "cpu", NodePrecision(torch.float32), reused).scale.dtype is torch.float32
 
 
 def test_quantized_tensors_survive_the_cast():
