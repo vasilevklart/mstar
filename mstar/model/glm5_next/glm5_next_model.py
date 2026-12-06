@@ -196,26 +196,27 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                 MediaIntake(VIDEO, VISION, pad, self._video_intake, runs=self._video_runs),
             )
         # The most tokens one image, and one whole video, is resized to, never past the processors' own budgets
-        # (`_budget`). Unset, half the context window (1024 of 2048), so an attachment at it leaves the other half
-        # to the rest of the prompt and the reply. One the prompt can't hold would turn every large attachment
-        # into a 400, so it is refused here; one under that still has to leave room for the text and the
-        # attachment's own tokens, which the deployment knows and this check doesn't.
+        # (`_budget`). Unset (None), each prompt sizes its attachments together (`_media_share`), so the prompt
+        # leaves half the context window to the reply however many it holds. A budget one prompt can't hold would
+        # turn every large attachment into a 400, so it is refused here; one under that still has to leave room for
+        # the text, the attachment's own tokens and any other attachment, which the deployment knows and this
+        # check doesn't.
         window, limit = self.config.context_limit, self.config.prompt_limit
-        self._media_budgets: dict[str, int] = {}
+        self._media_budgets: dict[str, int | None] = {}
         for modality, key in (("image", "max_image_tokens"), (VIDEO, "max_video_tokens")):
             budget = kwargs.get(key)
-            if budget is None:
-                self._media_budgets[modality] = min(window // 2, limit)
-                continue
-            if isinstance(budget, bool) or not isinstance(budget, int) or budget < 16:
-                raise ValueError(f"{key} must be an integer of at least 16 (the processors' floor), got {budget!r}")
-            if budget > limit:
-                raise ValueError(
-                    f"{key} is {budget}, past the {limit} tokens a prompt holds in GLM-5.3-Flash's {window}-token "
-                    f"window, so every attachment resized to it would get a 400; leave it unset for "
-                    f"{min(window // 2, limit)}, or set one that leaves room for the prompt's text and each "
-                    "attachment's own tokens (its two sentinels, and a video's frame stamps)"
-                )
+            if budget is not None:
+                if isinstance(budget, bool) or not isinstance(budget, int) or budget < 16:
+                    raise ValueError(
+                        f"{key} must be an integer of at least 16 (the processors' floor), got {budget!r}")
+                if budget > limit:
+                    raise ValueError(
+                        f"{key} is {budget}, past the {limit} tokens a prompt holds in GLM-5.3-Flash's {window}-token "
+                        f"window, so every attachment resized to it would get a 400; leave it unset to size each "
+                        "prompt's attachments together to half the window, or set one that leaves room for the "
+                        "prompt's text and each attachment's own tokens (its two sentinels, and a video's frame "
+                        "stamps)"
+                    )
             self._media_budgets[modality] = budget
         self._image_processor = None
         self._video_processor = None
@@ -450,10 +451,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             if not self.media:
                 # the data worker refuses attachments first (`max_input_files`)
                 raise ValueError(f"{NAME} is served text only here (vision: false); send text")
-            prompt_in = media_intake(
-                NAME, self.media, lambda parts, raw: self._media_prompt_ids(parts, raw, kwargs),
-                prompt, input_modalities, tensors, kwargs.get("prompt_parts"), kwargs.get("input_metadata"),
-            )
+            prompt_in = self._media_prompt(prompt, input_modalities, tensors, kwargs)
             input_ids = prompt_in.pads.ids
         elif self._tokenizer_mode == "byte":
             # Reduced serve maps UTF-8 bytes directly to token ids, avoiding HF IO.
@@ -532,6 +530,43 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             {"text_inputs": [prompt_in.pads.ids.to(torch.long)], **spent, **prompt_in.inputs},
             {MEDIA_LAYOUT: layout, "state_layout": self._state_layout(tuple(spans)), PROMPT_LEN: n},
         )
+
+    def _media_prompt(
+        self, prompt: str | None, input_modalities: list[str], tensors: NameToTensorList | None, kwargs: dict,
+    ) -> MediaPrompt:
+        """The scaffold's intake (`media_intake`), with the prompt's attachments sized together: it renders the
+        prompt before it resizes any attachment, so the render here sets their share (`_media_share`), which
+        each intake is called with."""
+        share = None
+
+        def render(parts: list[PromptPart], raw: dict[str, list[torch.Tensor]]) -> torch.Tensor:
+            nonlocal share
+            ids = self._media_prompt_ids(parts, raw, kwargs)
+            share = self._media_share(ids, sum(len(attachments) for attachments in raw.values()))
+            return ids
+
+        def sized(prepare):
+            return lambda attachment, metadata: prepare(attachment, metadata, share)
+
+        return media_intake(
+            NAME, tuple(dataclasses.replace(m, prepare=sized(m.prepare)) for m in self.media), render, prompt,
+            input_modalities, tensors, kwargs.get("prompt_parts"), kwargs.get("input_metadata"),
+        )
+
+    @property
+    def _media_half(self) -> int:
+        """Half the context window (1024 of 2048): what a prompt with attachments may fill where no budget is set,
+        leaving the other half to the reply."""
+        return min(self.config.context_limit // 2, self.config.prompt_limit)
+
+    def _media_share(self, ids: torch.Tensor, attachments: int) -> int:
+        """The most tokens each of a prompt's ``attachments`` takes where its modality sets no budget: an even
+        share of what the rest of the prompt leaves of `_media_half`, so the prompt leaves the other half to the
+        reply however many it holds. The rest is in ``ids``, rendered with one pad a run: the text, the template's
+        tokens, each attachment's two sentinels and a video's frame stamps. `_budget` raises a share under the
+        least an attachment resizes to."""
+        pads = int((ids == self.vision_config.image_token_id).sum())
+        return (self._media_half - (ids.numel() - pads)) // max(attachments, 1)
 
     def _media_prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], kwargs: dict,
@@ -616,26 +651,32 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         video = sample_video(filepath, self.video_processor, name=NAME)
         return TensorAndMetadata(data=video.frames, metadata=video.metadata)
 
-    def _image_intake(self, image: torch.Tensor, metadata: dict) -> PreparedMedia:
+    def _image_intake(self, image: torch.Tensor, metadata: dict, share: int | None = None) -> PreparedMedia:
         """Resized, padded and patchified by the checkpoint's processor, left as bytes: the vision node rescales
-        and normalizes them on the device."""
+        and normalizes them on the device. ``share`` is the prompt's (`_media_share`)."""
         out = self.image_processor(
             images=[as_uint8_chw(image, truncate=True).permute(1, 2, 0).numpy()], return_tensors="pt",
             do_rescale=False, do_normalize=False,
             # inferred, a 1, 3 or 4 px tall image would be read as channels first
             input_data_format="channels_last",
-            **self._budget("image"),
+            **self._budget("image", share),
         )
         grid = out["image_grid_thw"][0]
         merge = self.vision_config.spatial_merge_size
         return PreparedMedia({"pixel_values": out["pixel_values"]}, [int(grid.prod()) // merge ** 2], [grid])
 
-    def _budget(self, modality: str) -> dict[str, int]:
-        """The processor kwarg that caps an attachment's tokens: the budget `__init__` set, within the processor's
-        own, which the checkpoint's config may set. The video processor names its whole-video budget as the image
-        processor does."""
+    def _budget(self, modality: str, share: int | None, runs: int = 1) -> dict[str, int]:
+        """The processor kwarg that caps an attachment's tokens: its modality's budget, set in `__init__`, or
+        unset, the prompt's ``share`` (`_media_share`; None, outside a prompt, is all of `_media_half`). Never
+        under the least the attachment resizes to (the processors' floor, and a token for each of a video's
+        ``runs``, its frame groups), nor past the processor's own budget, which the checkpoint's config may set.
+        The video processor names its whole-video budget as the image processor does."""
         processor = self.image_processor if modality == "image" else self.video_processor
-        return {"max_image_tokens": min(self._media_budgets[modality], processor.max_image_tokens)}
+        budget = self._media_budgets[modality]
+        if budget is None:
+            budget = self._media_half if share is None else share
+        least = max(processor.min_image_tokens, runs)
+        return {"max_image_tokens": min(max(budget, least), processor.max_image_tokens)}
 
     def _video_runs(self, video: torch.Tensor, metadata: dict) -> int:
         """A video's runs of pads: one per frame group of ``temporal_patch_size`` sampled frames."""
@@ -647,20 +688,21 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         t = self.vision_config.temporal_patch_size
         return (frames + t - 1) // t
 
-    def _video_intake(self, frames: torch.Tensor, metadata: dict) -> PreparedMedia:
-        """Each frame group is placed like a one-frame image."""
+    def _video_intake(self, frames: torch.Tensor, metadata: dict, share: int | None = None) -> PreparedMedia:
+        """Each frame group is placed like a one-frame image. ``share`` is the prompt's (`_media_share`)."""
         from transformers.video_utils import VideoMetadata
 
+        runs = self._video_runs(frames, metadata)
         out = self.video_processor(
             videos=[frames.cpu()], video_metadata=[VideoMetadata(**metadata)],
             # sampled already, by `load_video`
             do_sample_frames=False,
             # bytes, normalized on the device as images are
             do_rescale=False, do_normalize=False, return_tensors="pt",
-            **self._budget(VIDEO),
+            **self._budget(VIDEO, share, runs),
         )
         t, h, w = (int(n) for n in out["video_grid_thw"][0])
-        if t != self._video_runs(frames, metadata):
+        if t != runs:
             raise ValueError(f"the video grid has {t} frame groups for {len(metadata['frames_indices'])} frames")
         merge = self.vision_config.spatial_merge_size
         group = torch.tensor([1, h, w])

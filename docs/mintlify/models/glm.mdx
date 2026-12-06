@@ -141,7 +141,7 @@ Deployment knobs under `model_kwargs`:
 | `dsa_long_context` | `glm52` | `false` | Serve past `index_topk` (2048) up to `model_kwargs.max_seq_len`. `glm5_next` refuses it. |
 | `prefill_graphs` | `glm5_next` | `false`, or `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
 | `vision` | `glm5_next` | `false`, or `true` in `glm5_next_tp2_vision.yaml` | Build the vision encoder and accept images and video. The deployment must place a `vision_encoder` node. |
-| `max_image_tokens`, `max_video_tokens` | `glm5_next` | half the 2048-token window, 1024 each | The most tokens one image, and one whole video, is resized to, never past the processors' 8000 and 240000. At least 16. A budget past the prompt's room in the window is refused at startup. |
+| `max_image_tokens`, `max_video_tokens` | `glm5_next` | per prompt: an even share of what the rest of the prompt leaves of half the 2048-token window | The most tokens one image, and one whole video, is resized to, never past the processors' 8000 and 240000. At least 16. Unset, a prompt's attachments are sized together, so the prompt leaves half the window to the reply. A budget past the prompt's room in the window is refused at startup. |
 | `num_hidden_layers` | `glm5_next` | all 45 | Serve only the first N text layers, without MTP, to test the serving path on fewer GPUs. Its replies are not the model's. |
 | `checkpoint_path` | both | | A local checkpoint directory. |
 

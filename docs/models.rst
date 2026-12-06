@@ -616,10 +616,12 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   as the TP8 configs do. Images are resized and padded as the checkpoint's processor does
   them, within a token budget. Videos are sampled at 2 frames a second, and each pair of
   frames is one group of tokens, stamped with its time. The 2048-token window holds the
-  whole prompt, attachments included, so one image, and one whole video, is resized to
-  at most half of it (1024 tokens; the checkpoint's own budgets are 8000 and 240000).
-  ``max_image_tokens`` and ``max_video_tokens`` set other budgets, and one past the
-  prompt's room is refused at startup. A prompt past the window is a 400. A video under half a second, from which the
+  whole prompt, attachments included, so a prompt's images and videos are resized
+  together to leave half of it to the reply: each takes an even share of what the text,
+  the sentinels and the frame stamps leave of 1024 tokens, and never less than 16 tokens
+  or one per frame group (the checkpoint's own budgets are 8000 and 240000).
+  ``max_image_tokens`` and ``max_video_tokens`` set a fixed budget for each attachment
+  instead, and one past the prompt's room is refused at startup. A prompt past the window is a 400. A video under half a second, from which the
   processor samples no frame, is a 400 too. On a slice of a host's GPUs where NCCL's NVLS
   setup fails (CUDA error 401 at startup, as on a 2-GPU slice of a B300 host), set
   ``NCCL_NVLS_ENABLE=0``.
