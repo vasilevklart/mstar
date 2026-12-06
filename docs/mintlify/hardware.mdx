@@ -45,6 +45,8 @@ AMD support is being built on main and isn't in the 0.3.0 release, so install fr
 
 NVIDIA MPS doesn't exist on AMD, so a config that sets `mps: true`, such as the default `minicpm_o` config, stops at startup there. Remove `mps: true` or give each worker its own GPU.
 
+[Models on AMD](/models#amd-models) lists the models that serve from main on one MI300X.
+
 ## Intel XPU {#intel-xpu}
 
 The [XPU container](/installation#docker) has the `bagel_xpu` dependencies. Use one of the shipped XPU configs, which select `xpu_paged` attention:

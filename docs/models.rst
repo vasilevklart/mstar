@@ -264,6 +264,74 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - Z-Image-Turbo: 8-step distilled single-stream flow DiT (6B) with a Qwen3-4B caption
        encoder and the FLUX.1 VAE; text-to-image, no CFG. Apache-2.0. Same DiT scaffold as klein.
 
+.. _amd-models:
+
+Models on AMD
+-------------
+
+These ran from main at ``0273c6f7fa`` (December 6, 2026) on one MI300X, installed as
+:ref:`rocm-flashinfer` shows, each with its default config unless the row names another.
+"Up in" is the time from ``mstar serve`` to the server answering, with the weights already
+downloaded, and AITER's modules and MIOpen's database holding what earlier runs had built. A
+first start with empty caches takes longer. Other model keys haven't been run on an AMD GPU
+from current main.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 26 50
+
+   * - Model key
+     - On main
+     - What ran
+   * - ``bagel``
+     - Serves, up in 4 min
+     - Answers about text and images, and images from text
+   * - ``chatterbox``
+     - Serves, up in 72 s
+     - Speech from text, one and eight requests at once
+   * - ``cosyvoice3``
+     - Serves, up in 6 min
+     - Speech from text in a reference speaker's voice
+   * - ``flux2_klein``
+     - Serves, up in 18 min
+     - Images from text, one and eight at once
+   * - ``qwen3_tts``
+     - Serves, up in 13 min
+     - Speech from text
+   * - ``whisper_large_v3_turbo``
+     - Serves, up in 15 min
+     - Transcription of WAV, M4A and WebM uploads
+   * - ``z_image_turbo``
+     - Serves, up in 9 min
+     - Images from text, one and eight at once
+   * - ``wan22``
+     - Serves, up in 42 s
+     - Video from text, 832 x 480 and 33 frames. The first request compiles and took 3.4 min
+   * - ``cosmos3``
+     - Serves, up in 64 s
+     - Video from text, 832 x 480 and 33 frames, in 20 s
+   * - ``qwen3_omni``
+     - Serves on ``configs/qwen3omni_colocated.yaml``, up in 23 min
+     - Answers about text, images and speech, and spoken replies
+   * - ``kokoro``
+     - Not up after 25 min
+     - Its first start was still searching MIOpen's solvers for its convolutions
+   * - ``qwen3_5_0.8b``
+     - Doesn't start
+     - Main has no ROCm kernel for its linear-attention (gated DeltaNet) layers, which
+       `#686 <https://github.com/mstar-project/mstar/pull/686>`_ adds
+   * - ``phi4mm``
+     - Doesn't start
+     - Its LoRA kernels read ``shared_memory_per_block_optin``, which ROCm PyTorch's device
+       properties don't have
+   * - ``minicpm_o``
+     - Doesn't start, even without ``mps: true``
+     - AMD's Triton fails to compile an attention kernel that its speech decoder (Token2Wav) uses
+   * - ``orpheus``
+     - Doesn't start from an ungated copy
+     - It reads its tokenizer from canopylabs' gated pretrained repo, so it needs a Hugging Face
+       token with access
+
 Notes
 -----
 

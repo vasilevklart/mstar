@@ -157,6 +157,28 @@ Every model takes native `/generate` requests. The OpenAI column lists the OpenA
 
 Use the native client for Command A+, MiniCPM-o, π0.5, Waypoint, LingBot-World, V-JEPA 2 and V-JEPA 2-AC. The pi0.5 DROID layout also speaks the [openpi policy protocol](/reference/websocket#openpi-websocket). Nemotron VoiceChat supports [OpenAI Realtime](/clients#realtime-conversation).
 
+## Models on AMD {#amd-models}
+
+These ran from main at `0273c6f7fa` (December 6, 2026) on one MI300X, installed as [Install on AMD ROCm](/installation#rocm-flashinfer) shows, each with its default config unless the row names another. "Up in" is the time from `mstar serve` to the server answering, with the weights already downloaded, and AITER's modules and MIOpen's database holding what earlier runs had built, as [Reuse compiled kernels](/cold-start#compile-cache) shows. A first start with empty caches takes longer. Other model keys haven't been run on an AMD GPU from current main.
+
+| Model key | On main | What ran |
+| --- | --- | --- |
+| [`bagel`](/models/bagel#run-bagel) | Serves, up in 4 min | Answers about text and images, and images from text |
+| [`chatterbox`](/models/chatterbox#run-chatterbox) | Serves, up in 72 s | Speech from text, one and eight requests at once |
+| [`cosyvoice3`](/models/cosyvoice3#run-cosyvoice3) | Serves, up in 6 min | Speech from text in a reference speaker's voice |
+| [`flux2_klein`](/models/flux-z-image#run-flux2-klein) | Serves, up in 18 min | Images from text, one and eight at once |
+| [`qwen3_tts`](/models/qwen3-tts#run-qwen3-tts) | Serves, up in 13 min | Speech from text |
+| [`whisper_large_v3_turbo`](/models/whisper-qwen-asr#run-whisper-large-v3-turbo) | Serves, up in 15 min | Transcription of WAV, M4A and WebM uploads |
+| [`z_image_turbo`](/models/flux-z-image#run-z-image-turbo) | Serves, up in 9 min | Images from text, one and eight at once |
+| [`wan22`](/models/wan22#run-wan22) | Serves, up in 42 s | Video from text, 832 x 480 and 33 frames. The first request compiles and took 3.4 min |
+| [`cosmos3`](/models/cosmos3#run-cosmos3) | Serves, up in 64 s | Video from text, 832 x 480 and 33 frames, in 20 s |
+| [`qwen3_omni`](/models/qwen3-omni#run-qwen3-omni) | Serves on `configs/qwen3omni_colocated.yaml`, up in 23 min | Answers about text, images and speech, and spoken replies |
+| [`kokoro`](/models/kokoro#run-kokoro) | Not up after 25 min | Its first start was still searching MIOpen's solvers for its convolutions |
+| [`qwen3_5_0.8b`](/models/qwen#run-qwen3-5-0-8b) | Doesn't start | Main has no ROCm kernel for its linear-attention (gated DeltaNet) layers, which [#686](https://github.com/mstar-project/mstar/pull/686) adds |
+| [`phi4mm`](/models/phi4mm#run-phi4mm) | Doesn't start | Its LoRA kernels read `shared_memory_per_block_optin`, which ROCm PyTorch's device properties don't have |
+| [`minicpm_o`](/models/minicpm-o#run-minicpm-o) | Doesn't start, even without `mps: true` | AMD's Triton fails to compile an attention kernel that its speech decoder (Token2Wav) uses |
+| [`orpheus`](/models/orpheus#run-orpheus) | Doesn't start from an ungated copy | It reads its tokenizer from canopylabs' gated pretrained repo, so it needs a Hugging Face token with access |
+
 ## Size a deployment {#gpu-memory}
 
 | Model | Shipped layout |
