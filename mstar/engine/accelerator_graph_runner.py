@@ -522,44 +522,80 @@ def _checks_sizing(comm_group: JointGroups) -> bool:
     return _on_any_rank(comm_group, os.environ.get("MSTAR_CHECK_CAPTURE_SIZING", "0") == "1")
 
 
-def _dynamo_frames() -> int:
+def _dynamo_frames() -> int | None:
     """How many frames Dynamo has been asked to compile in this process, 0
     before it is imported: a forward that changes it missed every compiled
-    entry its frames had. ``torch._dynamo.utils.curr_frame`` (torch 2.12)
-    counts ``fullgraph=True`` compiles too, which ``counters["frames"]`` skips,
-    and ``torch._dynamo.reset()`` zeroes it."""
+    entry its frames had. ``torch._dynamo.utils.curr_frame`` (torch 2.10 to
+    2.12) counts ``fullgraph=True`` compiles too, which ``counters["frames"]``
+    skips, and ``torch._dynamo.reset()`` zeroes it. None where this torch has
+    no ``curr_frame``, which `_warm_up` takes as a compile."""
     utils = sys.modules.get("torch._dynamo.utils")
-    return 0 if utils is None else utils.curr_frame
+    return 0 if utils is None else getattr(utils, "curr_frame", None)
 
 
-#: how far above its bucket's size a later warm forward may peak under
-#: ``MSTAR_CHECK_CAPTURE_SIZING``. PyTorch's CUDA caching allocator
-#: (c10/cuda/CUDACachingAllocator.cpp, ``should_split``) splits a cached
-#: large block for a request only when more than ``kSmallSize`` (1 MiB) would
-#: be left, and otherwise hands over the whole block, which ``allocated_bytes``
-#: counts. So equal forwards are counted up to 1 MiB apart for each request
-#: that lands on such a block, by what is cached when it runs: Qwen3.5-9B's
-#: vision blocks of 2048 tokens peaked at 68 MiB and at 69, on main too.
-_UNSPLIT_SLACK = 2 * 2**20
+def _sizing_forwards(num_warmup: int, num_slots: int, slot: int, checking: bool) -> tuple[int, int]:
+    """How many eager forwards sizing runs on ``slot`` of a bucket of
+    ``num_slots`` slots, and how many more run where the group checks sizing
+    (``checking``): one a slot, and slot 0's skipped ones checked, where there
+    are two slots or more; ``num_warmup`` on a lone slot, which skips none."""
+    if num_slots == 1:
+        return num_warmup, 0
+    one = min(num_warmup, 1)
+    return one, (num_warmup - one if checking and slot == 0 else 0)
+
+
+class _Peak(NamedTuple):
+    """How far memory peaked above what was live over one eager forward, as
+    the caching allocator counts it and as the forward requested it.
+
+    The two differ by rounding: the allocator splits a cached block for a
+    request only where more than 1 MiB would be left (``should_split`` in
+    c10/cuda/CUDACachingAllocator.cpp), and otherwise hands over the whole
+    block, which ``allocated_bytes`` counts. So equal forwards can be counted
+    up to 1 MiB apart for each request that lands on such a block, by what is
+    cached when each runs: Qwen3.5-9B's vision blocks of 2048 tokens peaked at
+    68 MiB and at 69. ``requested_bytes`` counts each request unrounded."""
+
+    allocated: int
+    requested: int
+
+
+def _peak_of(run: Callable[[], Any], device: torch.device, requested: bool) -> tuple[Any, _Peak]:
+    """Run ``run`` and return what it returned and how far memory on
+    ``device`` peaked above what was live before it. Requested memory is read
+    only where ``requested`` (0 otherwise), from the allocator's full stats,
+    which a CPU device has none of: tests there stub the allocated readings."""
+
+    def requested_bytes(stat: str) -> int:
+        return torch.accelerator.memory_stats(device)[f"requested_bytes.all.{stat}"] if requested else 0
+
+    live, live_requested = torch.accelerator.memory_allocated(device), requested_bytes("current")
+    torch.accelerator.reset_peak_memory_stats(device)
+    out = run()
+    return out, _Peak(torch.accelerator.max_memory_allocated(device) - live, requested_bytes("peak") - live_requested)
+
+
+class _SizingCheckError(RuntimeError):
+    """A forward ``MSTAR_CHECK_CAPTURE_SIZING`` ran requested more memory than
+    the one that sized its bucket."""
 
 
 def _warm_up(
-    forward: Callable[[], int], forwards: int, what: str, first: int | None = None, checked: int = 0,
+    forward: Callable[[], _Peak], forwards: int, what: str, *, warm: bool = False, checked: int = 0,
     any_rank: Callable[[bool], bool] = bool,
 ) -> int:
-    """Run ``forward``, one eager warm-up that returns its peak above what was
-    live, ``forwards`` times, and return the peak that sizes the bucket: the
-    highest of its warm forwards, those after the bucket's first. ``first`` is
-    the peak of that first forward where another slot ran it; without it, the
-    first of these is the bucket's first.
+    """Run ``forward``, one eager warm-up, ``forwards`` times, and return the
+    allocated peak that sizes the bucket: the highest of its warm forwards.
+    Where ``warm``, another slot ran the bucket's first forward, so all of
+    these are warm; otherwise the first of these is the bucket's first, and
+    the ones after it size the bucket, or it alone where it is the only one.
 
     A first forward may compile and autotune, and peak above a later one or
     below it: on Qwen3-8B, the mixed step of 128 rows and 4096 tokens peaked
     at 320 MiB compiling and 384 MiB after; on Qwen3.5-9B with nothing cached,
     the decode steps of 2 and 4 rows peaked near 2 GB autotuning and at 10 MiB
     after. Every bucket has compiled before graphs take memory, so only its
-    warm peak needs room then. A bucket whose only forward is its first is
-    sized at that one.
+    warm peak needs room then.
 
     A slot after the first may still compile, where Dynamo guards on its own
     dummy rows (Pi05's actions are keyed by request id): if it did on any rank
@@ -567,29 +603,38 @@ def _warm_up(
     rank runs one forward more, which sizes the bucket.
 
     ``checked`` forwards more, as many as sizing skips, run where the group
-    checks sizing (`_checks_sizing`), and fail the boot where one peaks more
-    than `_UNSPLIT_SLACK` above the size, on every rank together.
+    checks sizing (`_checks_sizing`), and fail the boot, on every rank
+    together, where one requested more at its peak than the forward that sized
+    the bucket. Requested, not allocated, memory is compared, so that the
+    allocator's rounding (`_Peak`) neither fails a sound boot nor hides growth.
     """
     frames = _dynamo_frames()
     peaks = [forward() for _ in range(forwards)]
-    if first is not None and forwards and any_rank(_dynamo_frames() != frames):
-        peaks = [forward()]
-    warm = peaks if first is not None else peaks[1:]
-    peak = max(warm) if warm else max([0 if first is None else first, *peaks])
+    if warm and forwards:
+        now = _dynamo_frames()
+        if any_rank(now is None or now != frames):
+            peaks = [forward()]
+    sized = max((peaks if warm else peaks[1:]) or peaks, key=lambda peak: peak.allocated, default=_Peak(0, 0))
     if checked:
-        later = max(forward() for _ in range(checked))
-        over = later > peak + _UNSPLIT_SLACK
+        later = [forward() for _ in range(checked)]
+        requested = max(peak.requested for peak in later)
+        over = requested > sized.requested
         if any_rank(over):
             where = (
-                f"{(later - peak) / 2**20:.2f} MiB above the {peak / 2**20:.2f} MiB it sized the bucket at"
-                if over else "too far above what it sized the bucket at on another rank"
+                f"{(requested - sized.requested) / 2**20:.2f} MiB more than the {sized.requested / 2**20:.2f} MiB"
+                if over else "more than"
             )
-            raise RuntimeError(f"{what}: a warm-up forward sizing skips peaked {where} (MSTAR_CHECK_CAPTURE_SIZING)")
+            raise _SizingCheckError(
+                f"{what}: a warm-up forward sizing skips requested {where} the forward that sized the bucket "
+                f"requested at its peak{'' if over else ', on another rank'} (MSTAR_CHECK_CAPTURE_SIZING)"
+            )
         logger.info(
-            "%s: the warm-up forwards sizing skips peaked at %.2f MiB, against the %.2f MiB it sized the bucket at "
-            "(MSTAR_CHECK_CAPTURE_SIZING)", what, later / 2**20, peak / 2**20,
+            "%s: the warm-up forwards sizing skips peaked at %.2f MiB, against the %.2f MiB it sized the bucket at, "
+            "and requested %.2f MiB at their peak, against %.2f MiB (MSTAR_CHECK_CAPTURE_SIZING)", what,
+            max(peak.allocated for peak in later) / 2**20, sized.allocated / 2**20, requested / 2**20,
+            sized.requested / 2**20,
         )
-    return peak
+    return sized.allocated
 
 
 def _size_in_walk(
@@ -813,7 +858,7 @@ class WarmedSpec(NamedTuple):
     static_input_keys: tuple[str, ...]
     dummy_rids: list[int]
     dummy_metadata: dict[int, CurrentForwardPassInfo]
-    # bytes the last warm-up forward allocated at its peak, above what was live
+    # bytes the warm-up forward that sized the bucket allocated at its peak, above what was live
     peak: int
     # bytes of what it returned
     returned: int
@@ -1099,27 +1144,22 @@ class AcceleratorGraphRunner:
         the bucket: the first forward may compile and autotune, and a later
         slot's compiles nothing the first's did not, so slot 0's is a warm one
         (see `_warm_up`). With one slot, slot 0 runs ``NUM_WARMUP`` forwards
-        and the ones after its first size the bucket. Every slot used to run
-        ``NUM_WARMUP``, and slot 0's last sized the bucket: 40 s of
-        GLM-5.3-Flash's 100 s boot at TP4, for 110 buckets of two slots.
+        and the ones after its first size the bucket.
         """
         # walk -> the buckets of it captured so far
         captured: dict[tuple, list[CaptureCost]] = {}
-        # bucket -> the peak of its first forward, on the slot sized first
-        first: dict[BucketKey, int] = {}
-        one = min(self.NUM_WARMUP, 1)
+        # the buckets whose first forward has run, on the slot sized first
+        started: set[BucketKey] = set()
         checking = _checks_sizing(self._comm_group)
         for spec in self._sizing_order():
             # the warm-up may hold collectives; every rank sizes these specs in
             # the same order, as it does the captures
             self._comm_group.instance.barrier()
             free = torch.cuda.mem_get_info(self._device)[0]
+            forwards, checked = _sizing_forwards(self.NUM_WARMUP, self._num_slots, spec.slot, checking)
             try:
-                with self._warmed(
-                    spec, self.NUM_WARMUP if self._num_slots == 1 else one, first=first.get(spec.bucket),
-                    checked=self.NUM_WARMUP - one if checking and spec.slot == 0 and self._num_slots > 1 else 0,
-                ) as warmed:
-                    first.setdefault(spec.bucket, warmed.peak)
+                with self._warmed(spec, forwards, warm=spec.bucket in started, checked=checked) as warmed:
+                    started.add(spec.bucket)
                     if spec.slot == 0:
                         # a lean twin runs other kernels, so it is sized as a walk of its own
                         walk = (spec.bucket.graph_walk, spec.bucket.cg_key_info, spec.bucket.lean)
@@ -1135,6 +1175,8 @@ class AcceleratorGraphRunner:
                         )
                         if lent:
                             self._lent.add(spec.bucket)
+            except _SizingCheckError:
+                raise
             except Exception as e:
                 # Fail the boot. A skipped step would leave its peak out of the plan's floor.
                 # A step that cannot run here cannot run once graphs hold memory either.
@@ -1390,10 +1432,10 @@ class AcceleratorGraphRunner:
 
     @contextmanager
     def _warmed(
-        self, spec: CGSlotSpec, forwards: int, first: int | None = None, checked: int = 0,
+        self, spec: CGSlotSpec, forwards: int, *, warm: bool = False, checked: int = 0,
     ) -> Iterator[WarmedSpec]:
         """Prepare ``spec`` and run its forward eagerly ``forwards`` times, as
-        its first capture needs; ``first`` and ``checked`` as in `_warm_up`."""
+        its first capture needs; ``warm`` and ``checked`` as in `_warm_up`."""
         walk = spec.bucket.graph_walk
         config = spec.config
         dummy_rids = self._dummy_rows.ensure(
@@ -1490,13 +1532,12 @@ class AcceleratorGraphRunner:
 
             returned = 0
 
-            def warm_up() -> int:
+            def warm_up() -> _Peak:
                 nonlocal returned
-                live =torch.accelerator.memory_allocated(self._device)
-                torch.accelerator.reset_peak_memory_stats(self._device)
                 with autocast_scope(self._autocast_dtype, self._device.type):
-                    returned = _tensor_bytes(run_forward())
-                peak = torch.accelerator.max_memory_allocated(self._device) - live
+                    out, peak = _peak_of(run_forward, self._device, requested=checked > 0)
+                returned = _tensor_bytes(out)
+                del out
                 # back to a clean stream state so the re-plan below (and the
                 # capture after it) sees the same shapes the first prepare did
                 self._dummy_rows.reset(dummy_rids)
@@ -1507,9 +1548,9 @@ class AcceleratorGraphRunner:
             self._graph_backend.synchronize()
             # a capture runs no forward here: sizing warmed it up
             peak = _warm_up(
-                warm_up, forwards, f"{self._submodule_name} {spec}", first, checked,
-                lambda flag: _on_any_rank(self._comm_group, flag),
-            ) if forwards else (first or 0)
+                warm_up, forwards, f"{self._submodule_name} {spec}", warm=warm, checked=checked,
+                any_rank=lambda flag: _on_any_rank(self._comm_group, flag),
+            ) if forwards else 0
             self._graph_backend.synchronize()
 
             yield WarmedSpec(
@@ -2257,20 +2298,17 @@ class PiecewiseAcceleratorGraphRunner:
         )
         # the region is one walk
         captured: list[CaptureCost] = []
-        one = min(self.NUM_WARMUP, 1)
         checking = _checks_sizing(self._comm_group)
         for shape in shapes:
-            first: int | None = None
-            # slot 0 last, as in `AcceleratorGraphRunner._sizing_order`
+            # slot 0 last, as in `AcceleratorGraphRunner._sizing_order`: the last slot runs the shape's first forward
             for slot in reversed(range(self._num_slots)):
                 self._comm_group.instance.barrier()
                 free = torch.cuda.mem_get_info(self._device)[0]
+                forwards, checked = _sizing_forwards(self.NUM_WARMUP, self._num_slots, slot, checking)
                 try:
                     with self._warmed(
-                        shape, slot, self.NUM_WARMUP if self._num_slots == 1 else one, first=first,
-                        checked=self.NUM_WARMUP - one if checking and slot == 0 and self._num_slots > 1 else 0,
+                        shape, slot, forwards, warm=slot < self._num_slots - 1, checked=checked,
                     ) as warmed:
-                        first = warmed.peak if first is None else first
                         self._output_likes[self._bucket(shape)] = {
                             name: (value.shape, value.dtype, value.device)
                             for name, value in warmed.warm_outputs.items()
@@ -2288,6 +2326,8 @@ class PiecewiseAcceleratorGraphRunner:
                             )
                             if lent:
                                 self._lent.add(self._bucket(shape))
+                except _SizingCheckError:
+                    raise
                 except Exception as e:
                     # as in `AcceleratorGraphRunner.size_captures`
                     raise RuntimeError(
@@ -2456,7 +2496,7 @@ class PiecewiseAcceleratorGraphRunner:
 
     @contextmanager
     def _warmed(
-        self, shape: PiecewiseCaptureShape, slot: int, forwards: int, first: int | None = None, checked: int = 0,
+        self, shape: PiecewiseCaptureShape, slot: int, forwards: int, *, warm: bool = False, checked: int = 0,
     ) -> Iterator[WarmedRegion]:
         """Plan ``shape`` and run the region eagerly ``forwards`` times; see
         ``AcceleratorGraphRunner._warmed``."""
@@ -2491,14 +2531,11 @@ class PiecewiseAcceleratorGraphRunner:
 
         warm_outputs = None
 
-        def warm_up() -> int:
+        def warm_up() -> _Peak:
             # as in `AcceleratorGraphRunner._warmed`
             nonlocal warm_outputs
-            live =torch.accelerator.memory_allocated(self._device)
-            torch.accelerator.reset_peak_memory_stats(self._device)
             with autocast_scope(self._autocast_dtype, self._device.type):
-                warm_outputs = run_fn()
-            peak = torch.accelerator.max_memory_allocated(self._device) - live
+                warm_outputs, peak = _peak_of(run_fn, self._device, requested=checked > 0)
             # back to a clean stream state so the re-plan below (and the
             # capture after it) sees the shapes the first plan did
             self._dummy_rows.reset(dummy_rids)
@@ -2509,9 +2546,9 @@ class PiecewiseAcceleratorGraphRunner:
             self._plan(step, shape)
             self._graph_backend.synchronize()
             peak = _warm_up(
-                warm_up, forwards, f"{self._label} bs={shape.bs} total_tokens={shape.total_tokens}", first, checked,
-                lambda flag: _on_any_rank(self._comm_group, flag),
-            ) if forwards else (first or 0)
+                warm_up, forwards, f"{self._label} bs={shape.bs} total_tokens={shape.total_tokens}", warm=warm,
+                checked=checked, any_rank=lambda flag: _on_any_rank(self._comm_group, flag),
+            ) if forwards else 0
             self._graph_backend.synchronize()
 
             yield WarmedRegion(

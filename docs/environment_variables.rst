@@ -842,12 +842,14 @@ Worker scheduling
      - ``0``
      - ``1``: capture sizing, which runs one eager forward on each slot of a graph
        bucket with two or more slots, slot 0 last, runs slot 0's skipped forward too,
-       and fails startup if it peaks over 2 MiB above what the bucket was sized at.
-       The 2 MiB is a tolerance for allocator rounding, which counts equal forwards up
-       to 1 MiB apart, so a bucket that passes can still be sized a little below a
-       peak. A one-slot bucket runs both forwards and has nothing to check. Set it on
-       any rank and every rank of the group checks. Each checked bucket logs a line.
-       Use it to check a new model's boot; it adds the skipped forwards' time back.
+       and fails startup if that forward requests more memory at its peak than the
+       forward that sized the bucket. It compares requested memory, not allocated: the
+       allocator rounds a request up to a whole cached block, which counts equal
+       forwards up to 1 MiB apart for each such request, so a bucket that passes can
+       still be allocated that much above its size. A one-slot bucket runs both
+       forwards and has nothing to check. Set it on any rank and every rank of the
+       group checks. Each checked bucket logs a line. Use it to check a new model's
+       boot; it adds slot 0's skipped forward back to each bucket's sizing.
 
 Compilation
 -----------
