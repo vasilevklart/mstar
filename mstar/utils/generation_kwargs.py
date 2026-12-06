@@ -61,6 +61,14 @@ _BOOL_KNOBS = (*BOOL_KNOBS, "do_sample", "return_token_ids", "enable_thinking")
 
 # other names for max_output_tokens, in precedence order after it
 MAX_OUTPUT_TOKENS_ALIASES = ("max_new_tokens", "max_completion_tokens", "max_tokens")
+_LENGTH_NAMES = ("max_output_tokens", *MAX_OUTPUT_TOKENS_ALIASES)
+
+
+def sets_knob(model_kwargs: dict, key: str) -> bool:
+    """Whether ``model_kwargs`` sets the knob ``key`` sets, as :func:`normalize_generation_kwargs` reads them: a null
+    sets nothing, and ``max_output_tokens`` and its aliases set the one knob."""
+    names = _LENGTH_NAMES if key in _LENGTH_NAMES else (key,)
+    return any(model_kwargs.get(name) is not None for name in names)
 
 
 # an integer literal, optionally with a zero fraction: "5", "-3", "5.0"; no exponent

@@ -219,10 +219,16 @@ def test_a_chat_class_listed_as_not_ported_passes_the_route_and_chat_checks(monk
     _check_routes(cls)
 
 
-@pytest.mark.parametrize("fields", [{}, {"max_completion_tokens": 0}], ids=["fields", "zero-max"])
+@pytest.mark.parametrize("fields", [
+    {},
+    {"max_completion_tokens": 0},
+    {"enable_thinking": None, "max_output_tokens": None},
+    {"max_new_tokens": 5, "chat_template_kwargs": {**CHAT["chat_template_kwargs"], "max_output_tokens": 100}},
+], ids=["fields", "zero-max", "flat-nulls", "flat-alias"])
 @pytest.mark.parametrize("cls", CHAT_CLASSES)
 def test_a_chat_reaches_the_backend_as_the_python_adapter_builds_it(cls, fields, tmp_path):
-    """``max_completion_tokens: 0`` is kept, not replaced by ``max_tokens``, as in Python."""
+    """``max_completion_tokens: 0`` is kept, not replaced by ``max_tokens``, as in Python. A flat null sets no knob, and
+    a flat ``max_new_tokens`` sets ``max_output_tokens``, over the standard field and the template's alike."""
     model = _model_of(cls)
     stub = _StubAPIServer()
     body = {**CHAT, **fields}

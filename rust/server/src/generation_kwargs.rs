@@ -82,6 +82,17 @@ const BOOL_KNOBS: &[&str] =
 /// Other names for `max_output_tokens`, in precedence order after it.
 const MAX_OUTPUT_TOKENS_ALIASES: &[&str] = &["max_new_tokens", "max_completion_tokens", "max_tokens"];
 
+/// `sets_knob`: whether `mk` sets the knob `key` sets, as `normalize` reads them: a null sets
+/// nothing, and `max_output_tokens` and its aliases set the one knob.
+pub fn sets_knob(mk: &Map<String, Value>, key: &str) -> bool {
+    let sets = |name: &str| mk.get(name).is_some_and(|v| !v.is_null());
+    if key == "max_output_tokens" || MAX_OUTPUT_TOKENS_ALIASES.contains(&key) {
+        sets("max_output_tokens") || MAX_OUTPUT_TOKENS_ALIASES.iter().any(|alias| sets(alias))
+    } else {
+        sets(key)
+    }
+}
+
 /// The knob `key` names: itself, or a `<stage>_<knob>` suffix of one.
 fn knob<'a, T>(key: &str, rules: &'a [Rule<T>]) -> Option<&'a Rule<T>> {
     rules.iter().find(|(name, _, _)| key == *name || key.ends_with(&format!("_{name}")))

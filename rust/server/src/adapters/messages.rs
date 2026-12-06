@@ -180,9 +180,10 @@ pub(super) fn text_chat(
 
 /// A chat whose `chat_template_kwargs` keys are read as flat ones, as
 /// `_flatten_template_kwargs` reads them (Qwen3.5, Cosmos3-Edge): how vLLM-style
-/// clients send template variables. A flat key wins, except one the refusal
-/// dropped as off. Read before the attachments are saved, since a malformed
-/// value refuses the request.
+/// clients send template variables. A flat key wins where it sets the knob
+/// (`sets_knob`: a null sets nothing, and `max_new_tokens` sets
+/// `max_output_tokens`), except one the refusal dropped as off. Read before the
+/// attachments are saved, since a malformed value refuses the request.
 pub(super) fn template_kwargs_chat(req: &ChatCompletionRequest, upload_dir: &Path, allow_remote: bool) -> Result<SubmitArgs, String> {
     let mut req = req.clone();
     let template_kwargs = match req.extra.remove("chat_template_kwargs") {
@@ -191,9 +192,12 @@ pub(super) fn template_kwargs_chat(req: &ChatCompletionRequest, upload_dir: &Pat
         _ => Map::new(),
     };
     let mut args = text_chat(&req, upload_dir, allow_remote)?;
-    for (key, value) in template_kwargs {
-        set_default(&mut args.model_kwargs, &key, value);
-    }
+    // judged against the flat keys alone, so two template names of one knob keep their order of precedence
+    let unset: Vec<(String, Value)> = template_kwargs
+        .into_iter()
+        .filter(|(key, value)| !value.is_null() && !crate::generation_kwargs::sets_knob(&args.model_kwargs, key))
+        .collect();
+    args.model_kwargs.extend(unset);
     Ok(args)
 }
 

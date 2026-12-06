@@ -252,6 +252,27 @@ fn a_thinking_chat_reads_the_template_kwargs_flat() {
     }
 }
 
+#[test]
+fn a_template_key_or_a_standard_field_fills_only_a_knob_no_flat_key_sets() {
+    // as `test_a_template_key_fills_only_a_knob_no_flat_key_sets` and its standard-field twin build them in Python
+    for (name, adapter) in [("Qwen3_5", &Qwen3_5 as &dyn OpenAIAdapter), ("Cosmos3Edge", &Cosmos3Edge)] {
+        let mk = |fields: &str| {
+            Value::Object(adapter.chat_to_request(&chat_with(fields), Path::new("/unused"), false).unwrap().model_kwargs)
+        };
+        use serde_json::json;
+        for (fields, want) in [
+            (r#""enable_thinking":null,"chat_template_kwargs":{"enable_thinking":false}"#, json!({"enable_thinking": false})),
+            (r#""max_new_tokens":5,"chat_template_kwargs":{"max_output_tokens":100}"#, json!({"max_new_tokens": 5})),
+            (r#""chat_template_kwargs":{"max_new_tokens":5},"max_tokens":50"#, json!({"max_output_tokens": 50})),
+            (r#""chat_template_kwargs":{"enable_thinking":null}"#, json!({})),
+            (r#""max_new_tokens":5,"max_tokens":50"#, json!({"max_new_tokens": 5})),
+            (r#""max_output_tokens":null,"max_tokens":50"#, json!({"max_output_tokens": 50})),
+        ] {
+            assert_eq!(mk(fields), want, "{fields} on {name}");
+        }
+    }
+}
+
 fn chat_with(fields: &str) -> ChatCompletionRequest {
     let body = format!(r#"{{"messages":[{{"role":"user","content":"Hi."}}],{fields}}}"#);
     serde_json::from_str(&body).unwrap()

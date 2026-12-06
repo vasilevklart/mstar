@@ -15,6 +15,7 @@ from mstar.api_server.openai.protocol import (  # noqa: E402
     SpeechRequest,
     VideoGenerationRequest,
 )
+from mstar.utils.generation_kwargs import normalize_generation_kwargs  # noqa: E402
 
 
 def test_bagel_chat_maps_max_tokens(tmp_path):
@@ -177,6 +178,34 @@ def test_a_thinking_chat_reads_the_template_kwargs_flat(adapter, fields, want, t
     req = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], **fields)
     mk = adapter().chat_to_request(req, tmp_path).model_kwargs
     assert mk == want
+
+
+def _read(adapter, fields, tmp_path) -> dict:
+    """What the model reads of a chat's kwargs, once ``submit_request`` has normalized them."""
+    req = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], **fields)
+    return normalize_generation_kwargs(adapter().chat_to_request(req, tmp_path).model_kwargs)
+
+
+@pytest.mark.parametrize("adapter", [adapters.Qwen3_5Adapter, adapters.Cosmos3EdgeAdapter], ids=lambda a: a.__name__)
+@pytest.mark.parametrize(("fields", "want"), [
+    ({"enable_thinking": None, "chat_template_kwargs": {"enable_thinking": False}}, {"enable_thinking": False}),
+    ({"max_new_tokens": 5, "chat_template_kwargs": {"max_output_tokens": 100}}, {"max_output_tokens": 5}),
+    ({"chat_template_kwargs": {"max_new_tokens": 5}, "max_tokens": 50}, {"max_output_tokens": 50}),
+    ({"chat_template_kwargs": {"enable_thinking": None}}, {}),
+], ids=["flat-null", "flat-alias", "template-alias", "template-null"])
+def test_a_template_key_fills_only_a_knob_no_flat_key_sets(adapter, fields, want, tmp_path):
+    """A flat null sets nothing, and ``max_new_tokens`` sets the same knob as ``max_output_tokens``."""
+    assert _read(adapter, fields, tmp_path) == want
+
+
+@pytest.mark.parametrize("adapter", [adapters.Qwen3_5Adapter, adapters.Cosmos3EdgeAdapter, adapters.TextChatAdapter],
+                         ids=lambda a: a.__name__)
+@pytest.mark.parametrize(("fields", "want"), [
+    ({"max_new_tokens": 5, "max_tokens": 50}, {"max_output_tokens": 5}),
+    ({"max_output_tokens": None, "max_tokens": 50}, {"max_output_tokens": 50}),
+], ids=["alias", "null"])
+def test_a_standard_field_fills_only_a_knob_extra_body_leaves_unset(adapter, fields, want, tmp_path):
+    assert _read(adapter, fields, tmp_path) == want
 
 
 def test_text_chat_maps_text_and_sampling(tmp_path):

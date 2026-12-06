@@ -122,6 +122,15 @@ fn set_default(mk: &mut Map<String, Value>, key: &str, value: Value) {
     }
 }
 
+/// `_fill`: `value` onto `key`, unless `mk` already sets that knob (`gk::sets_knob`), so an
+/// explicit `extra_body` value wins over the standard field: a null is no value, and
+/// `max_new_tokens` sets `max_output_tokens`.
+fn fill(mk: &mut Map<String, Value>, key: &str, value: Value) {
+    if !crate::generation_kwargs::sets_knob(mk, key) {
+        mk.insert(key.to_string(), value);
+    }
+}
+
 /// The OpenAI-standard sampling fields → a model's `model_kwargs` keys.
 struct Sampling<'a> {
     temperature: Option<Value>,
@@ -136,17 +145,17 @@ struct Sampling<'a> {
 
 fn apply_sampling(mk: &mut Map<String, Value>, s: Sampling) {
     if let Some(t) = s.temperature {
-        set_default(mk, s.temperature_key, t);
+        fill(mk, s.temperature_key, t);
     }
     if let Some(p) = s.top_p {
-        set_default(mk, s.top_p_key, p);
+        fill(mk, s.top_p_key, p);
     }
     if let Some(seed) = s.seed {
-        set_default(mk, "seed", Value::from(seed));
+        fill(mk, "seed", Value::from(seed));
     }
     if let Some(key) = s.max_tokens_key {
         if let Some(mt) = s.max_tokens {
-            set_default(mk, key, Value::from(mt));
+            fill(mk, key, Value::from(mt));
         }
     }
 }

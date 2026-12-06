@@ -39,7 +39,7 @@ from mstar.model.multimodal import PromptPart
 from mstar.model.qwen3_asr.constants import ASR_TEXT_TAG
 from mstar.model.registry import qwen_3_5_dense_sizes as QWEN_3_5_DENSE_SIZES
 from mstar.model.whisper.config import WORDS_MARKER
-from mstar.utils.generation_kwargs import normalize_generation_kwargs
+from mstar.utils.generation_kwargs import normalize_generation_kwargs, sets_knob
 
 logger = logging.getLogger(__name__)
 
@@ -221,7 +221,9 @@ def _refuse_unserved_chat(req, mk: dict) -> None:
 
 
 def _flatten_template_kwargs(mk: dict) -> None:
-    """Each ``chat_template_kwargs`` key onto a flat one, which wins. vLLM-style
+    """Each ``chat_template_kwargs`` key onto a flat one, which wins where it
+    sets the knob (`sets_knob`): a flat null sets nothing, and a flat
+    ``max_new_tokens`` sets ``max_output_tokens``. vLLM-style
     clients send template variables this way (``enable_thinking``, Muse
     Glimmer's ``reasoning_strength``); the model reads them flat, and logs a
     key it does not read as ignored. A flat key the chat refusal dropped as off
@@ -230,8 +232,14 @@ def _flatten_template_kwargs(mk: dict) -> None:
     template_kwargs = mk.pop("chat_template_kwargs", None) or {}
     if not isinstance(template_kwargs, dict):
         raise ValueError("chat_template_kwargs must be an object")
-    for key, value in template_kwargs.items():
-        mk.setdefault(key, value)
+    # judged against the flat keys alone, so two template names of one knob keep their order of precedence
+    mk.update({key: value for key, value in template_kwargs.items() if value is not None and not sets_knob(mk, key)})
+
+
+def _fill(mk: dict, key: str, value) -> None:
+    """``value`` onto ``key``, unless ``mk`` already sets that knob (`sets_knob`)."""
+    if not sets_knob(mk, key):
+        mk[key] = value
 
 
 def _apply_sampling(
@@ -246,8 +254,9 @@ def _apply_sampling(
 
     Behavior is common across models, but the target key names differ (e.g.
     Qwen3-Omni's speech route targets its Talker with ``talker_temperature``;
-    a plain key sets a model's primary stage), so callers pass them in. ``setdefault`` lets an
-    explicit ``extra_body`` value win over the standard field.
+    a plain key sets a model's primary stage), so callers pass them in. An
+    explicit ``extra_body`` value wins over the standard field (`_fill`); a null
+    is no value, and ``max_new_tokens`` sets ``max_output_tokens``.
 
     Handled (the OpenAI-standard scalars): ``temperature``, ``top_p``, ``seed``,
     and ``max_tokens`` / ``max_completion_tokens``. Non-standard knobs
@@ -258,20 +267,20 @@ def _apply_sampling(
     """
     temperature = getattr(req, "temperature", None)
     if temperature is not None:
-        mk.setdefault(temperature_key, temperature)
+        _fill(mk, temperature_key, temperature)
     top_p = getattr(req, "top_p", None)
     if top_p is not None:
-        mk.setdefault(top_p_key, top_p)
+        _fill(mk, top_p_key, top_p)
     seed = getattr(req, "seed", None)
     if seed is not None:
-        mk.setdefault("seed", seed)
+        _fill(mk, "seed", seed)
     if max_tokens_key:
         # is-not-None, not ``or``: an explicit 0 must reach validation (a 400), not fall through
         max_tokens = getattr(req, "max_completion_tokens", None)
         if max_tokens is None:
             max_tokens = getattr(req, "max_tokens", None)
         if max_tokens is not None:
-            mk.setdefault(max_tokens_key, max_tokens)
+            _fill(mk, max_tokens_key, max_tokens)
     return mk
 
 
