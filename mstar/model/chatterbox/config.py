@@ -474,7 +474,10 @@ class ChatterboxConfig:
     # and per bucket a stream's first chunk reaches without it
     # (``vocoder_uncached_max_frames``): 7 buckets at 64, so 9 regions (8 on
     # Multilingual and Turbo, 7 unstreamed, which has no cache), and about
-    # twice as many buckets at half the step. The capture plan fits them in
+    # twice as many buckets at half the step, each warmed up and captured at
+    # startup. Calls step by a token's 2 frames, so 2 is the finest step (one
+    # region per length a call can take, 240 on English); a finer one is
+    # refused, its extra regions never replaying. The capture plan fits them in
     # memory beside the node's other graphs; a call no captured region holds,
     # such as a longer unstreamed utterance, runs eagerly at its own length.
     s3gen_vocoder_frame_bucket: int = 64

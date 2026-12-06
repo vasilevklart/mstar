@@ -1620,6 +1620,28 @@ def test_vocoder_buckets_are_multiples_of_a_power_of_two():
             )
 
 
+@pytest.mark.parametrize("variant", ["chatterbox", "chatterbox_turbo"])
+def test_a_vocoder_step_finer_than_a_tokens_frames_is_refused(variant):
+    """Vocoder calls are whole tokens' frames (plus the fixed held-back ones),
+    so they step by ``token_mel_ratio``: a finer step's extra regions could
+    never replay, yet each would be warmed up and captured at startup. The
+    deployment fails at construction, the regions' own rule refusing it; a
+    step of one token's frames, one region per length a call can take, is
+    the finest allowed."""
+    ratio = ChatterboxModel(model_path_hf="ResembleAI/chatterbox", variant=variant).config.s3gen.token_mel_ratio
+    with pytest.raises(ValueError, match="finer than a speech token's .* startup"):
+        ChatterboxModel(model_path_hf="ResembleAI/chatterbox", variant=variant, s3gen_vocoder_frame_bucket=ratio // 2)
+    model = ChatterboxModel(model_path_hf="ResembleAI/chatterbox", variant=variant, s3gen_vocoder_frame_bucket=ratio)
+    model.config.s3gen_vocoder_frame_bucket = ratio // 2  # past the constructor too: the rule itself refuses
+    with pytest.raises(ValueError, match="finer than a speech token's"):
+        vocoder_buckets(model.config)
+    # off, there is nothing to refuse
+    ChatterboxModel(
+        model_path_hf="ResembleAI/chatterbox", variant=variant, s3gen_vocoder_frame_bucket=ratio // 2,
+        s3gen_graph_stages="solve,encoder",
+    )
+
+
 @pytest.mark.parametrize("stream_chunk_tokens,growth,bucket,regions", [
     (50, 2.0, 64, 7 + 2), (50, 2.0, 4, 103 + 17), (50, 2.0, 2, 206 + 34), (50, 1.0, 4, 28 + 17), (0, 2.0, 4, 100),
 ])

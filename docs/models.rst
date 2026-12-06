@@ -1855,7 +1855,9 @@ Chatterbox notes
   stream's first chunk can reach without it (every bucket unstreamed, where
   no call carries one): 9 at the default step, 8 on Multilingual and Turbo,
   whose first chunk is shorter, and 7 unstreamed; about twice as many at
-  half the step. The engine's capture plan sizes and captures them with the
+  half the step, each warmed up and captured at startup. Calls step by a
+  token's 2 frames, so the finest step is 2, one region per length a call
+  can take; a finer one is refused. The engine's capture plan sizes and captures them with the
   node's other graphs; a call replays the smallest captured region that
   holds it, or runs eagerly at its own length when none does (past the
   longest bucket, or every bucket that would hold it left out for memory).

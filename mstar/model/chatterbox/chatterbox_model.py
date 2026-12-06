@@ -257,6 +257,9 @@ class ChatterboxModel(Model):
                 # graphs are per shape: without a bucket every chunk length
                 # would be a capture of its own
                 self.config.s3gen_frame_bucket = 64
+        # a bucket step the vocoder's regions refuse fails the deployment here,
+        # before a worker loads anything
+        self._vocoder_buckets()
         self.voices_dir = Path(voices_dir) if voices_dir else None
         self.local_dir = resolve_snapshot(model_path_hf, cache_dir)
         self.tokenizer = self._build_text_tokenizer()
@@ -1084,10 +1087,24 @@ def vocoder_buckets(cfg: ChatterboxConfig) -> list[tuple[int, bool]]:
     every multiple of ``s3gen_vocoder_frame_bucket`` up to the longest call
     (``vocoder_max_frames``) with it, where streamed chunks carry it, and
     without it those up to the longest call without
-    (``vocoder_uncached_max_frames``); an unstreamed utterance never carries it."""
+    (``vocoder_uncached_max_frames``); an unstreamed utterance never carries it.
+
+    A call is whole speech tokens, ``token_mel_ratio`` frames each, plus the
+    fixed held-back frames past a stream's first chunk, so its lengths step by
+    ``token_mel_ratio``. A finer step adds regions no call can land in, each
+    still warmed up and captured at startup; it is refused, which bounds the
+    regions at one per length a call can take."""
     from mstar.model.chatterbox.components.s3gen_graphs import vocoder_bucket
 
     step = cfg.s3gen_vocoder_frame_bucket
+    ratio = cfg.s3gen.token_mel_ratio
+    if step < ratio:
+        raise ValueError(
+            f"s3gen_vocoder_frame_bucket={step} is finer than a speech token's {ratio} mel frames: vocoder calls "
+            f"step by {ratio} frames, so only one bucket in {ratio // step} can hold one, yet each is a region "
+            f"warmed up and captured at startup (on ROCm, MIOpen also searches each new conv shape); use {ratio} "
+            "or more"
+        )
     buckets = range(step, vocoder_bucket(vocoder_max_frames(cfg), step) + 1, step)
     uncached = vocoder_bucket(vocoder_uncached_max_frames(cfg), step)
     cached = cfg.stream_chunk_tokens > 0 and cfg.stream_mel_cache_frames > 0
