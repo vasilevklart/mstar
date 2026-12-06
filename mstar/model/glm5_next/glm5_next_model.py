@@ -3,7 +3,7 @@
 import dataclasses
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -547,7 +547,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         def render(parts: list[PromptPart], raw: dict[str, list[torch.Tensor]]) -> torch.Tensor:
             nonlocal share
             ids = self._media_prompt_ids(parts, raw, kwargs)
-            share = self._media_share(ids, {modality: len(attachments) for modality, attachments in raw.items()})
+            share = self._media_share(ids, raw, kwargs.get("input_metadata") or {})
             return ids
 
         def sized(prepare):
@@ -564,18 +564,63 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         leaving the other half to the reply."""
         return min(self.config.context_limit // 2, self.config.prompt_limit)
 
-    def _media_share(self, ids: torch.Tensor, attachments: Mapping[str, int]) -> int:
-        """The most tokens each of a prompt's attachments (``attachments``, a count per modality) takes where its
-        modality sets no budget: an even share of what the rest of the prompt leaves of `_media_half`, so the
-        prompt leaves the other half to the reply however many it holds. The rest is ``ids``, rendered with one
-        pad a run (the text, the template's tokens, each attachment's two sentinels and a video's frame stamps),
-        and each attachment of a modality that sets a budget, counted at it. `_budget` raises a share under the
-        least an attachment resizes to."""
+    def _media_share(
+        self, ids: torch.Tensor, raw: Mapping[str, list[torch.Tensor]], metadata: Mapping[str, list[dict]],
+    ) -> int:
+        """The most tokens each of a prompt's attachments (``raw``, with their loader ``metadata``) takes where its
+        modality sets no budget, water-filled into what the rest of the prompt leaves of `_media_half`, so the
+        prompt leaves the other half to the reply however many it holds. Each takes its fair share, or what it
+        needs at full resolution where that is less, and what the small ones leave goes to the rest: the share is
+        the highest at which their tokens (`_media_tokens`, never under `_budget`'s floor) fit. The rest is
+        ``ids``, rendered with one pad a run (the text, the template's tokens, each attachment's two sentinels and
+        a video's frame stamps), and each attachment of a modality that sets a budget, at what it takes under it.
+        Where even the floors don't fit, the share is 0 and each attachment gets its floor."""
         pads = int((ids == self.vision_config.image_token_id).sum())
-        budgets = {modality: self._media_budgets[modality] for modality in attachments}
-        rest = ids.numel() - pads + sum(n * (budgets[m] or 0) for m, n in attachments.items())
-        shared = sum(n for m, n in attachments.items() if budgets[m] is None)
-        return (self._media_half - rest) // max(shared, 1)
+        left = self._media_half - (ids.numel() - pads)
+        shared = []
+        for modality, attachments in raw.items():
+            given = metadata.get(f"{modality}_inputs") or ()
+            for i, attachment in enumerate(attachments):
+                tokens = self._media_tokens(modality, attachment, given[i] if i < len(given) else {})
+                if self._media_budgets[modality] is None:
+                    shared.append(tokens)
+                else:
+                    left -= tokens(None)
+        # none takes more than all of `_media_half`
+        low, high = 0, self._media_half
+        while low < high:
+            share = (low + high + 1) // 2
+            if sum(tokens(share) for tokens in shared) <= left:
+                low = share
+            else:
+                high = share - 1
+        return low
+
+    def _media_tokens(self, modality: str, attachment: torch.Tensor, metadata: dict) -> Callable[[int | None], int]:
+        """The tokens ``attachment`` resizes to under a share (`_budget`), from its size alone, as its processor
+        sizes it: the image processor's own count, and for a video, which has none, the video processor's
+        ``smart_resize`` called as its ``resize`` calls it, times the frame groups its patchifier pads to."""
+        merge = self.vision_config.spatial_merge_size
+        if modality == "image":
+            processor = self.image_processor
+            height, width = as_uint8_chw(attachment).shape[1:]
+            return lambda share: processor.get_number_of_image_patches(
+                height, width, self._budget(modality, share)) // merge ** 2
+        from transformers.models.glm5_next.video_processing_glm5_next import smart_resize
+
+        processor, runs = self.video_processor, self._video_runs(attachment, metadata)
+        frames, height, width = attachment.shape[0], *attachment.shape[-2:]
+
+        def tokens(share: int | None) -> int:
+            h, w = smart_resize(
+                num_frames=frames, height=height, width=width,
+                factor=processor.patch_size * processor.merge_size * processor.patch_expand_factor,
+                temporal_factor=processor.temporal_patch_size, min_pixels=processor.min_image_tokens,
+                max_pixels=self._budget(modality, share, runs)["max_image_tokens"],
+            )
+            return runs * (h // processor.patch_size) * (w // processor.patch_size) // merge ** 2
+
+        return tokens
 
     def _media_prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], kwargs: dict,

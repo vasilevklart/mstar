@@ -259,10 +259,14 @@ class _Tokenizer:
 
 
 def _model(**kwargs) -> Glm5NextModel:
+    from transformers.models.glm5_next.video_processing_glm5_next import Glm5NextVideoProcessor
+
     kwargs.setdefault("config_variant", "reduced")
     model = Glm5NextModel("x", vision=True, kda_conv_dtype=torch.float32, **kwargs)
     model._tokenizer = _Tokenizer()
+    # the processors' defaults, which the shares are sized by too (`_media_tokens`)
     model._image_processor = _image_processor()
+    model._video_processor = Glm5NextVideoProcessor()
     return model
 
 
@@ -472,6 +476,8 @@ def test_an_unset_budget_is_sized_per_prompt_and_one_past_the_prompt_is_refused(
 
 def _full_model(**kwargs) -> Glm5NextModel:
     """The shipped model's 2048-token window, with the stand-in tokenizer writing its vision tokens' ids."""
+    from transformers.models.glm5_next.video_processing_glm5_next import Glm5NextVideoProcessor
+
     model = Glm5NextModel("x", vision=True, **kwargs)
     v = model.vision_config
     model._tokenizer = _Tokenizer({
@@ -480,6 +486,7 @@ def _full_model(**kwargs) -> Glm5NextModel:
         "<|end_of_video|>": v.video_end_token_id,
     })
     model._image_processor = _image_processor()
+    model._video_processor = Glm5NextVideoProcessor()
     return model
 
 
@@ -502,13 +509,44 @@ def test_a_prompts_attachments_share_half_the_window():
         assert min(tokens) >= 900 // len(images), tokens
 
 
+def test_small_attachments_leave_what_they_dont_need_to_a_large_one():
+    """Shares are water-filled: five icons need only the processor's 16-token floor, so a 1080p photo beside them
+    takes the rest of half the window, not a sixth of it (about 150 tokens, leaving some 780 unused)."""
+    model = _full_model()
+    images = [*(_image(28 + 8 * i, 28 + 8 * i, 20 + i) for i in range(5)), _image(1080, 1920, 8)]
+    text = "Which icon matches the photo?"
+    parts = [PromptPart(modality="image", index=i, role="user") for i in range(len(images))]
+    parts.append(PromptPart(modality=TEXT, text=text, role="user"))
+    out = model.process_prompt(
+        text, ["image"] * len(images) + [TEXT], ["text"], {"image_inputs": images}, prompt_parts=parts,
+    )
+    *icons, photo = out.metadata[MEDIA_LAYOUT]["tokens"]
+    assert icons == [16] * 5 and photo >= 850 and out.metadata[PROMPT_LEN] <= 1024, (icons, photo)
+
+
+def test_media_tokens_count_what_the_intakes_resize_to():
+    """`_media_share` sizes attachments from their size alone (`_media_tokens`), as the processors resize them: for
+    images of odd shapes and videos of an odd frame count, at shares from none to all of half the window."""
+    model = _full_model()
+    for h, w in ((28, 28), (1, 900), (560, 840), (1080, 1920), (30, 2000)):
+        image = _image(h, w, 1)
+        tokens = model._media_tokens("image", image, {})
+        for share in (0, 50, 333, None):
+            assert tokens(share) == sum(model._image_intake(image, {}, share).tokens), (h, w, share)
+    torch.manual_seed(12)
+    for frames, h, w in ((4, 448, 448), (5, 224, 336), (9, 540, 960)):
+        meta = {"total_num_frames": frames, "fps": 2.0, "width": w, "height": h, "duration": frames / 2,
+                "video_backend": "torchcodec", "frames_indices": list(range(frames))}
+        video = torch.randint(0, 256, (frames, 3, h, w), dtype=torch.uint8)
+        tokens = model._media_tokens(VIDEO, video, meta)
+        for share in (0, 50, 333, None):
+            assert tokens(share) == sum(model._video_intake(video, meta, share).tokens), (frames, h, w, share)
+
+
 def test_a_set_budget_counts_against_the_others_share():
     """A photo under a set `max_image_tokens` takes up to it, so a video beside it with no budget shares only what
     the photo leaves of half the window, and the prompt still leaves the other half to the reply."""
-    from transformers.models.glm5_next.video_processing_glm5_next import Glm5NextVideoProcessor
-
     model = _full_model(max_image_tokens=600)
-    model._video_processor = Glm5NextVideoProcessor()
     meta = {"total_num_frames": 4, "fps": 2.0, "width": 448, "height": 448, "duration": 2.0,
             "video_backend": "torchcodec", "frames_indices": [0, 1, 2, 3]}
     torch.manual_seed(11)
@@ -527,10 +565,7 @@ def test_a_long_video_takes_a_token_for_each_frame_group_past_its_share():
     """A video whose frame stamps alone take more than half the window has no share left, and still gets the least
     the processor resizes it to, a token for each frame group, where a 16-token budget would make the processor
     raise. The prompt then still fits the window."""
-    from transformers.models.glm5_next.video_processing_glm5_next import Glm5NextVideoProcessor
-
     model = _full_model()
-    model._video_processor = Glm5NextVideoProcessor()
     frames = 160  # 80 groups, each stamped with its time
     meta = {"total_num_frames": frames, "fps": 2.0, "width": 56, "height": 56, "duration": frames / 2,
             "video_backend": "torchcodec", "frames_indices": list(range(frames))}
@@ -550,7 +585,6 @@ def test_a_video_too_short_for_a_frame_is_refused(tmp_path, monkeypatch):
     """The checkpoint's sampler takes 2 frames a second, so none from a video under half a second: a 400 at load,
     before a decode or the processor's division by the frame count."""
     import transformers.video_utils
-    from transformers.models.glm5_next.video_processing_glm5_next import Glm5NextVideoProcessor
     from transformers.video_utils import VideoMetadata
 
     from mstar.model.qwen3_5 import video as video_mod
@@ -565,7 +599,6 @@ def test_a_video_too_short_for_a_frame_is_refused(tmp_path, monkeypatch):
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"\0")
     model = _model()
-    model._video_processor = Glm5NextVideoProcessor()
     with pytest.raises(ValueError, match="too short"):
         model.load_video(str(clip), "cpu")
     # and the intake, should metadata without frames reach it
