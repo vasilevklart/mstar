@@ -259,16 +259,18 @@ def _swiglu(gate, up, limit):
 
 def _oracle(p, x, topk_w, topk_ids, limit):
     """fp32 routed + shared output, and each output's sum of |terms| of the down contraction
-    (what act rounding scales with)."""
-    w13, w2 = _dequant(p["w13"], p["s13"]), _dequant(p["w2"], p["s2"])
+    (what act rounding scales with). Only the routed experts are dequantized, one at a time:
+    all 288 of GLM-5.3's at TP4 would take 7 GB of fp32."""
     xs = x.float()
     out, mag = torch.zeros_like(xs), torch.zeros_like(xs)
     for e in topk_ids.unique().tolist():
         rows, slots = (topk_ids == e).nonzero(as_tuple=True)
-        act = _swiglu(*(xs[rows] @ w13[e].T).chunk(2, dim=-1), limit)
+        w13 = _dequant(p["w13"][e:e + 1], p["s13"][e:e + 1])[0]
+        w2 = _dequant(p["w2"][e:e + 1], p["s2"][e:e + 1])[0]
+        act = _swiglu(*(xs[rows] @ w13.T).chunk(2, dim=-1), limit)
         tw = topk_w[rows, slots, None]
-        out.index_add_(0, rows, (act @ w2[e].T) * tw)
-        mag.index_add_(0, rows, (act.abs() @ w2[e].abs().T) * tw.abs())
+        out.index_add_(0, rows, (act @ w2.T) * tw)
+        mag.index_add_(0, rows, (act.abs() @ w2.abs().T) * tw.abs())
     act = _swiglu(*(xs @ p["sw13"].float().T).chunk(2, dim=-1), limit)
     down = p["sw2"].float()
     return out + act @ down.T, mag + act.abs() @ down.abs().T
@@ -310,7 +312,7 @@ def test_matches_oracle_at_hidden_6144(layer, table, limit, tokens, monkeypatch,
 def test_glm53_h200_rows_match_oracle(glm53_layer, tokens, monkeypatch, fp32_matmul):
     """The shipped H200 table's rows for GLM-5.3-Flash's experts at TP4 (every per-pair row,
     counts inside the last one, and the grouped path past it), held to the fp32 oracle. The rows
-    are forced, so this runs on any CUDA GPU."""
+    are forced, so this runs on any GPU the fp8 kernels do, not only an H200."""
     tuning = decode._from_entry(_h200_entry({"H": 4096, "E": 288, "I": 512, "K": 8}))
     assert tuning.pair_max_tokens == 16
     monkeypatch.setattr(decode, "_tuning", lambda device, shape=None: tuning)
