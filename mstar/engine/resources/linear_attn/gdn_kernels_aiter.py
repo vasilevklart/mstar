@@ -50,21 +50,17 @@ logger = logging.getLogger(__name__)
 
 # The largest prefill bucket the sequential kernel captures unless the
 # deployment sets ``max_captured_prefill_tokens``. Its cost grows with the
-# bucket's longest row (~1.8 us per token per layer on MI300X) while an eager
-# step is host-bound and nearly flat in length; on Qwen3.5 a captured
-# 1024-token bucket beat eager prefill on 0.8B but not on 9B. Where steps are
-# host-bound, as on a MoE, an explicit ``max_captured_prefill_tokens`` can pay
-# off on it too: the sequential kernel captured to 2048 on Qwen3.5-35B-A3B gave
-# +5.6% c16 and +4.6% c64 tok/s (one boot each, before the chunked capture
-# served that model). A set bound also caps the chunked kernel's buckets. That
-# kernel has no such slope, so by default it takes every bucket a step of a
-# mixed step's walks replays (Qwen3.5's mixed and prefill_text, up to the
-# 2048-token step budget): past 512 tokens those would run eagerly and
-# host-bound, and every decoding row in a mixed step waits on them. Longer
-# buckets, which no text step fills or a media prompt prefilled whole does,
-# stay eager: on Qwen3.5-35B-A3B its three 4096-token vision buckets added
-# 36-103 s to a cold start and served text no faster. With no mixed step
-# known, the chunked kernel keeps 512 too.
+# bucket's longest row while an eager step is host-bound and nearly flat in
+# length, so on a dense model a longer captured bucket can lose to eager
+# prefill; where steps are host-bound, as on a MoE, a larger set bound can pay.
+# A set bound also caps the chunked kernel's buckets. That kernel has no such
+# slope, so by default it takes every bucket a step of a mixed step's walks
+# replays (Qwen3.5's mixed and prefill_text, up to the step budget): past 512
+# tokens those would run eagerly and host-bound, and every decoding row in a
+# mixed step waits on them. Longer buckets, which no text step fills or a media
+# prompt prefilled whole does, stay eager: capturing them lengthens a cold
+# start and serves text no faster. With no mixed step known, the chunked kernel
+# keeps 512 too.
 DEFAULT_MAX_CAPTURED_PREFILL_TOKENS = 512
 
 # Chunk length of AITER's chunked kernels; their HIP and FlyDSL stages are

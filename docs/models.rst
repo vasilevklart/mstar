@@ -781,17 +781,13 @@ auto``): FlyDSL decode and a chunked prefill, captured on a chunk schedule fixed
 bucket for every text-prefill and mixed bucket up to the step budget (2048 tokens by
 default, so the model's 2176-8192 rungs, which no text step fills, stay eager) and for a
 vision bucket no longer than that. While chunking is on, the 4096-token vision buckets
-run eagerly: on
-Qwen3.5-35B-A3B capturing its three added 36-103 s to a cold start and served text no
-faster. Where the chunked stages don't serve a
-bucket (other head dims, fp16 activations, an AITER release other than 0.1.25, which its
-schedule was checked against, or more rows than ``gdn_state`` has slots), it captures a
-sequential kernel instead, up to 512 tokens; larger ones run eagerly.
-``linear_attn.max_captured_prefill_tokens`` sets one bound for both kernels, so setting
-it also caps the chunked kernel's buckets. Where the sequential kernel serves and steps
-are host-bound, as on a MoE, a bound past 512 can pay: on Qwen3.5-35B-A3B the sequential
-kernel captured to 2048 gave +5.6% c16 and +4.6% c64 tok/s (one boot each, measured before
-the chunked capture, which serves that model now). Prefix
+run eagerly: capturing them lengthens a cold start and serves text no faster. Where the
+chunked stages don't serve a bucket (other head dims, fp16 activations, an AITER release
+other than 0.1.25, which its schedule was checked against, or more rows than
+``gdn_state`` has slots), it captures a sequential kernel instead, up to 512 tokens;
+larger ones run eagerly. ``linear_attn.max_captured_prefill_tokens`` sets one bound for
+both kernels, so setting it also caps the chunked kernel's buckets. Where the sequential
+kernel serves and steps are host-bound, as on a MoE, a bound past 512 can pay. Prefix
 caching is off for these layers on AMD GPUs: AITER's kernels keep no state checkpoints,
 so the recurrent pool keeps no snapshot slots and the node's caches stay shut. Their steps
 don't split over SP ranks either: AITER's prefill updates the state pool in place only
