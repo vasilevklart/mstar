@@ -56,7 +56,8 @@ def test_rms_norm_per_head_views():
 
 
 def test_rms_norm_dtypes():
-    """fp16 runs as is; fp32 input on a GPU is normalized in bf16 and returned in fp32."""
+    """fp16 runs as is; fp32 input runs the portable path in fp32, as on NVIDIA GPUs
+    (test/modular/test_fp32_norm_rope.py)."""
     torch.manual_seed(0)
     x = torch.randn(9, 2048, device=DEV, dtype=torch.float16)
     w = torch.randn(2048, device=DEV, dtype=torch.float16)
@@ -64,8 +65,7 @@ def test_rms_norm_dtypes():
     x32 = torch.randn(9, 2048, device=DEV)
     out = torch.ops.mstar.rms_norm(x32, w.float(), EPS, None)
     assert out.dtype == torch.float32
-    xb = x32.bfloat16()
-    torch.testing.assert_close(out, _ref_norm(xb, w.bfloat16()).bfloat16().float(), rtol=2 ** -7, atol=1e-3)
+    torch.testing.assert_close(out, _ref_norm(x32, w.float()))
 
 
 @pytest.mark.parametrize("gemma", [False, True])
