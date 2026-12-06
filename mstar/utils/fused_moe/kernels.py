@@ -289,6 +289,10 @@ _HIP_WARPS, _HIP_STAGES = 4, 2
 _OPTION_KERNELS: dict[tuple, Any] = {}
 
 
+# Inductor drops launch-time HIP options from any Triton kernel it traces, not this one alone, but
+# fused_moe_kernel is the only kernel whose rows carry them today, so the helper, the option names
+# and the kpack gate live with it. Once a second op's rows carry HIP options (moe_decode's, say),
+# they move to mstar/platforms/compile.py as one helper that takes the kernel, and both launch it.
 @torch.compiler.assume_constant_result
 def _with_launch_options(options: tuple) -> Any:
     """:func:`fused_moe_kernel` under a one-config ``triton.autotune`` that carries ``options``, a

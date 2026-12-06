@@ -30,8 +30,10 @@ from mstar.utils.fused_moe.kernels import MOE_GEMM, get_default_config, invoke_f
 # Decode batch sizes, then prefill chunk sizes; a row takes the counts up to its bucket.
 DEFAULT_BUCKETS = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096)
 DECODE_MAX = 128
-# Triton's HIP compiler options, swept for the best tiles on AMD GPUs
-AMD_OPTIONS = {"waves_per_eu": (0, 1, 2, 4), "matrix_instr_nonkdim": (16, 32), "kpack": (1, 2)}
+# The values swept for the best tiles on AMD GPUs of each HIP compiler option a row carries, in
+# kernels.HIP_OPTIONS' order (waves_per_eu, matrix_instr_nonkdim, kpack); one more option there
+# fails here until it has its values
+AMD_OPTIONS = dict(zip(kernels.HIP_OPTIONS, ((0, 1, 2, 4), (16, 32), (1, 2)), strict=True))
 AMD_SWEPT_TILES = 3  # per GEMM and BLOCK_SIZE_M
 
 
