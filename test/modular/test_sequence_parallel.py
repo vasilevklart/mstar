@@ -25,7 +25,7 @@ from mstar.distributed import communication
 from mstar.distributed.communication import CommGroup, JointGroups, gather_sequence, sp_seq_split
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec
 from mstar.engine.resources.attn.ragged.base import RaggedAttnManager
-from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec
+from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec, RaggedAttnBackend
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.context_parallel import gather_merge, merge, stripe_owners
 from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig
@@ -625,7 +625,8 @@ def test_a_shard_that_never_splits_plans_every_step_copied():
             device=torch.device("cpu"), joint_comm_group=joint, compute_dtype=torch.bfloat16,
             dependencies={"shard": spec}, replicated_over_sp=True,
         ))
-        assert ragged._kwargs["num_qo_heads"] == (1 if splits else 2)
+        # the config every ragged manager keeps, sharded to the heads it plans (AITER's has no _kwargs)
+        assert ragged._config.num_qo_heads == (1 if splits else 2)
 
 
 def test_a_resident_step_on_a_node_with_a_shard_is_not_refused_a_repeat():
@@ -1104,7 +1105,9 @@ def _wan_step(rank, world, grid):
     specs = resolve_spec_dependencies(node_resources(model))
     for spec in specs.values():
         if isinstance(getattr(spec, "config", None), RaggedAttentionConfig):
+            # the CPU reference above on every platform: AUTO on ROCm is AITER's GPU kernel, even for a CPU device
             spec.config.dtype, spec.config.workspace_mb = torch.float32, 1
+            spec.config.backend = RaggedAttnBackend.FLASHINFER
     group = _group(rank, world)
     info = EngineResourceInfo(
         device=torch.device("cpu"), compute_dtype=torch.float32,
