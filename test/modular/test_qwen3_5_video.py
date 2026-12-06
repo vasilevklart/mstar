@@ -24,6 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from packaging.version import Version
 from torch import nn
 
 from mstar.model.components.sampled_token_decoder import MEDIA_EMBEDS, MEDIA_MASK
@@ -173,15 +174,18 @@ def processor(ckpt):
 @pytest.fixture(scope="module")
 def rope_model():
     """``get_rope_index`` is a method; only the vision config's merge size
-    is read, so a tiny random model stands in for any checkpoint. An older
-    ``get_rope_index`` (5.2's) takes no ``mm_token_type_ids``, so the MRoPE
-    comparison skips there."""
+    is read, so a tiny random model stands in for any checkpoint. The MRoPE
+    comparison skips where ``get_rope_index`` can't read this layout: 5.2's
+    takes no ``mm_token_type_ids``, and 5.3's reads one grid row per frame
+    group but is given one per video (5.4 splits them, transformers PR 44474)."""
     if not hasattr(transformers, "Qwen3_5Model"):
         pytest.skip(f"transformers {transformers.__version__} has no Qwen3_5Model")
     from transformers import Qwen3_5Config, Qwen3_5Model
 
     if "mm_token_type_ids" not in inspect.signature(Qwen3_5Model.get_rope_index).parameters:
         pytest.skip(f"transformers {transformers.__version__}'s get_rope_index takes no mm_token_type_ids")
+    if Version(transformers.__version__).release[:2] == (5, 3):
+        pytest.skip(f"transformers {transformers.__version__}'s get_rope_index reads a grid row per frame group")
 
     config = Qwen3_5Config(**tiny_config(
         {t: i for i, t in enumerate(SPECIAL_TOKENS)}, len(SPECIAL_TOKENS) + 256,
@@ -411,8 +415,8 @@ IMAGE_MARK, VIDEO_MARK = -1.0, -2.0
 def test_vision_walk_matches_get_rope_index(model, processor, request, layout):
     """The schedule and the LLM's media row, against transformers: the
     spliced row's token order and its 3D positions, plus where decode
-    resumes. The positions need a ``get_rope_index`` that takes
-    ``mm_token_type_ids``; the token order is checked on any version."""
+    resumes. The positions need a ``get_rope_index`` that reads this layout
+    (``rope_model``); the token order is checked on any version."""
     from mstar.model.multimodal import splice_media
     from mstar.model.qwen3_5.config import KV_CACHE
     from mstar.model.qwen3_5.submodules import LLMSubmodule
