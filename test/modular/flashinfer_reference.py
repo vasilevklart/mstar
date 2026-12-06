@@ -123,21 +123,23 @@ def reference_flashinfer() -> types.ModuleType:
     fi.BatchPrefillWithPagedKVCacheWrapper = Paged
     fi.BatchDecodeWithPagedKVCacheWrapper = Decode
     fi.BatchPrefillWithRaggedKVCacheWrapper = Ragged
-    # the module only AMD's build has, which ROCm checks for before it runs FlashInfer
-    # (aiter.flashinfer_rocm_unavailable_reason)
-    fi.rocm = types.ModuleType("flashinfer.rocm")
     return fi
 
 
-def install_reference_flashinfer(setitem=None) -> types.ModuleType:
-    """``reference_flashinfer()`` in ``sys.modules`` as ``flashinfer``, and its ``rocm`` as
-    ``flashinfer.rocm``, so it stands in for the FlashInfer each platform runs. ``setitem`` is
-    ``monkeypatch.setitem`` in the test's own process, which puts both back after the test. A rank
-    the test spawned leaves it out."""
+def install_reference_flashinfer(monkeypatch=None) -> types.ModuleType:
+    """``reference_flashinfer()`` in ``sys.modules`` as ``flashinfer``, and this process on the CPU
+    platform, as CPU Core runs these tests. The reference is FlashInfer on the CPU, so a test that
+    attends through it resolves its backends as there on any host: on a GPU host's platform ``AUTO``
+    could pick a kernel the reference doesn't stand in for (on ROCm, AITER's, or AMD's FlashInfer
+    build). ``monkeypatch`` is the test's own, which puts both back after the test; a rank the test
+    spawned leaves it out."""
+    from mstar import platforms
+
     fi = reference_flashinfer()
-    if setitem is None:
-        def setitem(mapping, key, value):
-            mapping[key] = value
-    setitem(sys.modules, "flashinfer", fi)
-    setitem(sys.modules, "flashinfer.rocm", fi.rocm)
+    if monkeypatch is None:
+        sys.modules["flashinfer"] = fi
+        platforms.resolve_platform = platforms.CpuPlatform
+    else:
+        monkeypatch.setitem(sys.modules, "flashinfer", fi)
+        monkeypatch.setattr(platforms, "resolve_platform", platforms.CpuPlatform)
     return fi

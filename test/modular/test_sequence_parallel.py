@@ -19,7 +19,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from flashinfer_reference import install_reference_flashinfer, reference_attention
+from flashinfer_reference import reference_attention, reference_flashinfer
 
 from mstar.distributed import communication
 from mstar.distributed.communication import CommGroup, JointGroups, gather_sequence, sp_seq_split
@@ -1078,6 +1078,8 @@ def _wan_step(rank, world, grid):
     """Wan2.2's guided noise prediction (both CFG rows) over the model's own resources (its
     sequence shard and Ulysses self-attention, FlashInfer as CPU math), split over the ranks,
     against the same DiT on one rank attending through SDPA."""
+    import sys
+
     from mstar.engine.resources import RaggedAttentionConfig, StepRunner
     from mstar.engine.resources.base import build_resource
     from mstar.engine.state.adapters import node_handles, node_resources
@@ -1087,7 +1089,7 @@ def _wan_step(rank, world, grid):
     from mstar.model.wan22.submodules import Wan22DitSubmodule, WanStepKey
     from mstar.model.wan22.wan22_model import Wan22Model
 
-    install_reference_flashinfer()
+    sys.modules["flashinfer"] = reference_flashinfer()
     # head dims FlashInfer has kernels for, so the CPU kernel attends them unpadded
     config = Wan22Config(
         num_attention_heads=4, attention_head_dim=64, num_layers=2, ffn_dim=32,

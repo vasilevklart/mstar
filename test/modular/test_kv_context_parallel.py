@@ -35,6 +35,7 @@ from mstar.engine.accelerator_graph_config import BatchedAcceleratorGraphConfig
 from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
 from mstar.engine.engine import Engine
 from mstar.engine.precision import NodePrecision
+from mstar.engine.resources.attn import aiter as rocm_attn
 from mstar.engine.resources.attn import base as attn_base
 from mstar.engine.resources.attn import flashinfer as fi_mod
 from mstar.engine.resources.attn.base import AttentionManager
@@ -46,6 +47,8 @@ from mstar.engine.resources.attn.config import (
     BlockCausalAttentionSpec,
 )
 from mstar.engine.resources.attn.ragged import wrappers as ragged_mod
+from mstar.engine.resources.attn.ragged.base import resolve_ragged_attn_backend
+from mstar.engine.resources.attn.ragged.config import RaggedAttnBackend
 from mstar.engine.resources.attn.wrappers import PagedKernel
 from mstar.engine.resources.base import EngineResourceInfo, Resource, build_resource
 from mstar.engine.resources.context_parallel import (
@@ -770,15 +773,17 @@ def _split_step(joint: JointGroups, device: torch.device, dtype: torch.dtype, sp
         assert last.flatten().tolist() == (np.cumsum([new for _, new in PREFILL_ROWS]) - 1).tolist()
 
 
-def test_the_reference_flashinfer_passes_for_amds_build_on_rocm(monkeypatch):
-    # AUTO on ROCm runs FlashInfer for what AITER can't serve only once AMD's build imports,
-    # and a rank these tests spawn has only the reference to import
+def test_a_test_over_the_reference_resolves_auto_as_on_the_cpu_on_a_rocm_host(monkeypatch):
+    """On ROCm, AUTO is AITER's kernels, or AMD's FlashInfer build for what AITER can't serve, and
+    the reference stands in for neither: a test over it runs on the CPU platform, as CPU Core runs
+    it, so AUTO is FlashInfer on any host."""
     monkeypatch.setattr(platforms, "resolve_platform", RocmPlatform)
-    install_reference_flashinfer(monkeypatch.setitem)
-    backend = attn_base.resolve_attn_backend(
-        AttnBackend.AUTO, torch.device("cpu"), PAGE_SIZE, flashinfer_for="a sliding window",
-    )
-    assert backend is AttnBackend.FLASHINFER
+    # without AMD's build, whatever this host has; the cached probe stays untouched
+    monkeypatch.setattr(rocm_attn, "flashinfer_rocm_unavailable_reason", lambda: "ImportError: no flashinfer.rocm")
+    install_reference_flashinfer(monkeypatch)
+    paged = attn_base.resolve_attn_backend(AttnBackend.AUTO, CPU, PAGE_SIZE, flashinfer_for="a sliding window")
+    assert paged is AttnBackend.FLASHINFER
+    assert resolve_ragged_attn_backend(RaggedAttnBackend.AUTO, CPU) is RaggedAttnBackend.FLASHINFER
 
 
 def _on_sp_ranks(rank, world, store, body, *args):
@@ -897,7 +902,7 @@ def test_a_ring_plans_each_partners_first_query_apart_where_it_sees_no_key_here(
     a one-query row over a sink slot, so no causal row holds more queries than keys (which
     FlashInfer refuses), and a partner holding none of a row plans none of it."""
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    install_reference_flashinfer(monkeypatch.setitem)
+    install_reference_flashinfer(monkeypatch)
     plans = []
     paged = sys.modules["flashinfer"].BatchPrefillWithPagedKVCacheWrapper.plan
 
@@ -969,7 +974,7 @@ class _OneSlotPrefill(PagedKernel):
 
 def test_placed_attention_refuses_a_kernel_outside_its_contract(monkeypatch):
     """A backend's kernels are checked when they are built, not when a step first runs them."""
-    install_reference_flashinfer(monkeypatch.setitem)
+    install_reference_flashinfer(monkeypatch)
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
     joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
     attn, _ = _cp_attention(joint, CPU, torch.float32)
@@ -1621,7 +1626,7 @@ def test_cosmos3s_reasoner_shares_the_dits_sequence_shard_and_plans_it(monkeypat
     from mstar.model.cosmos3.submodules import REASONER_LABEL, SAMPLER, Cosmos3ReasonerSubmodule
     from mstar.model.submodule_base import ARNodeInputs
 
-    install_reference_flashinfer(monkeypatch.setitem)
+    install_reference_flashinfer(monkeypatch)
     model, sub = _cosmos3(reasoner=True)
     trivial = CommGroup.trivial()
     res, setup = _cosmos3_resources(model, JointGroups(tp_group=trivial, sp_group=trivial, instance=trivial))
@@ -1685,7 +1690,7 @@ def test_a_captured_buckets_padding_merges_to_0_and_reaches_no_real_row(monkeypa
     reads keys past each row's end (FA3), so the part plans the real rows alone and zeroes every key
     past them, the padding rows' included."""
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    install_reference_flashinfer(monkeypatch.setitem)
+    install_reference_flashinfer(monkeypatch)
     # the captured context wrapper stages its plan through a CUDA event; this needs only the own part
     context = _IdleContext()
     monkeypatch.setattr(ragged_mod, "zero_unplanned_rows", _zero_unplanned_rows_on_cpu)
@@ -1709,7 +1714,7 @@ def test_a_captured_step_exchanges_with_no_stored_context(monkeypatch):
     """A graph replays the collectives of its capture whatever a later step stores, so a captured
     step of no stored context, as a capture step usually is, can't skip them."""
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    install_reference_flashinfer(monkeypatch.setitem)
+    install_reference_flashinfer(monkeypatch)
     # the captured context wrapper stages its plan through a CUDA event; this needs only its partial
 
     class Context(_IdleContext):
@@ -1768,7 +1773,7 @@ def test_a_dropped_preplan_leaves_its_own_token_wrappers_nothing_to_skip(monkeyp
     staging went on the plan stream, which the step planned instead never waits on, so that step
     plans its own tokens again."""
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    fi = install_reference_flashinfer(monkeypatch.setitem)
+    fi = install_reference_flashinfer(monkeypatch)
     plans = []
     ragged_plan = fi.BatchPrefillWithRaggedKVCacheWrapper.plan
 
@@ -1880,7 +1885,7 @@ def test_a_placed_pools_own_tokens_attend_at_the_contexts_sm_scale(over_sp, monk
     """The two parts merge by log-sum-exp, so a declared ``sm_scale`` must reach both: TP's whole
     rows on the ragged prefill, SP's zigzag share on one-slot pages."""
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    install_reference_flashinfer(monkeypatch.setitem)
+    install_reference_flashinfer(monkeypatch)
     if over_sp:
         joint = JointGroups(tp_group=CommGroup.trivial(), sp_group=_group(0, P), instance=_group(0, P))
     else:
@@ -1896,7 +1901,7 @@ def test_tp_placed_decode_runs_on_tensor_cores_whatever_decode_tensor_cores_says
     """A rank attends every partner's query heads over one KV head, a GQA group FlashInfer's
     CUDA-core decode has no kernel for unless it is one of a few sizes."""
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    install_reference_flashinfer(monkeypatch.setitem)
+    install_reference_flashinfer(monkeypatch)
     joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
     attn, _ = _cp_attention(joint, CPU, torch.float32, decode_tensor_cores=False)
     _plan(attn, _Case.build(DECODE_ROWS, CPU, torch.float32))
