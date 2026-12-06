@@ -62,6 +62,8 @@ from mstar.engine.resources.sequence_shard import SeqShardSpec, sequence_paralle
 from mstar.engine.resources.spec import CombinedSplit, resolve_spec_dependencies
 from mstar.engine.resources.step import SlotLease
 from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform, XpuPlatform
+from mstar.utils import aiter as aiter_utils
+from mstar.utils.aiter import UnknownAiterReleaseError
 
 CPU = torch.device("cpu")
 POOL, BACKEND = "gdn_state", "linear_attn"
@@ -86,20 +88,22 @@ def on_platform(monkeypatch):
     return use
 
 
-# the release wheel the captured chunked prefill was checked on: its distribution's version, and the one its
-# aiter/_version.py records (setuptools-scm's spelling of the same local part)
-AITER_WHEEL_VERSION = "0.1.25+rocm7.2.manylinux.2.28"
+# the release the captured chunked prefill was checked on, as its wheel's aiter/_version.py records it
 AITER_WHEEL_RECORDS = "0.1.25+rocm7.2.manylinux_2_28"
 
 
 @pytest.fixture
 def aiter_installed(monkeypatch):
-    """The AITER strategy probes for its packages at build; pretend both exist, AITER as the release wheel the
-    captured chunked prefill was checked on, whose own check lets FlyDSL's prepare serve."""
-    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: True)
-    monkeypatch.setattr(gdn_kernels_aiter, "_aiter_version", lambda: AITER_WHEEL_VERSION)
-    monkeypatch.setattr(gdn_kernels_aiter, "_imported_aiter_version", lambda: AITER_WHEEL_RECORDS)
+    """The AITER strategy probes for its packages at build; pretend both exist, AITER as the release the captured
+    chunked prefill was checked on, whose own check lets FlyDSL's prepare serve and whose prepare module holds the
+    v size that check stops at."""
+    monkeypatch.setattr(aiter_utils, "_installed", lambda name: True)
+    monkeypatch.setattr(aiter_utils, "_installed_dist", lambda: None)
+    monkeypatch.setattr(aiter_utils, "_recorded_version", lambda: AITER_WHEEL_RECORDS)
     monkeypatch.setattr(gdn_kernels_aiter, "_flydsl_prepares", lambda device: True)
+    prepare = ModuleType("aiter.ops.flydsl.linear_attention_prefill_kernels")
+    prepare._MAX_FLAT_ELEMS = 2**31  # 0.1.25's
+    monkeypatch.setitem(sys.modules, prepare.__name__, prepare)
 
 
 def pool_spec(
@@ -276,7 +280,7 @@ def test_aiter_refuses_a_state_dtype_its_kernels_do_not_keep(on_platform, aiter_
 
 def test_aiter_without_aiter_fails_at_build(on_platform, monkeypatch):
     on_platform(_Mi300x())
-    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: name != "aiter")
+    monkeypatch.setattr(aiter_utils, "_installed", lambda name: name != "aiter")
     with pytest.raises(ImportError, match="needs AMD's aiter package"):
         build(device=torch.device("cuda"))
 
@@ -286,8 +290,8 @@ def test_aiter_without_flydsl_fails_at_build(on_platform, monkeypatch):
     in any AITER build (and a default amd-aiter build requires it), so without
     it the backend says so at load rather than on its first kernel."""
     on_platform(_Mi300x())
-    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: name != "flydsl")
-    with pytest.raises(ImportError, match="needs FlyDSL"):
+    monkeypatch.setattr(aiter_utils, "_installed", lambda name: name != "flydsl")
+    with pytest.raises(ImportError, match="the 'aiter' linear attention backend .* needs FlyDSL"):
         build(device=torch.device("cuda"))
 
 
@@ -749,80 +753,42 @@ def test_where_aiters_own_check_declines_flydsls_prepare_a_captured_bucket_takes
     assert "AITER's own check declines FlyDSL's prepare here" in caplog.text, caplog.text
 
 
-@pytest.mark.parametrize("version", ["0.1.26", "0.1.25.post1+rocm7.2", "0.1.24+rocm7.2", None])
+@pytest.mark.parametrize("version", ["0.1.26", "0.1.25.post1+rocm7.2", "0.1.25.dev3+g1a2b3c4", "0.1.24+rocm7.2"])
 def test_another_aiter_release_captures_the_sequential_kernel(
     on_platform, aiter_installed, monkeypatch, caplog, version,
 ):
     """The bucket schedule relies on how AITER 0.1.25's stages read its private
-    schedule types, so another release, or an AITER no distribution names,
+    schedule types, so another release, a pre-release of 0.1.25 among them,
     keeps the sequential kernel for every captured bucket, and the build says
     why. The wheel's local version part (``+rocm7.2...``) is the same release."""
     on_platform(_Mi300x())
-    monkeypatch.setattr(gdn_kernels_aiter, "_aiter_version", lambda: version)
-    monkeypatch.setattr(gdn_kernels_aiter, "_imported_aiter_version", lambda: version)
+    monkeypatch.setattr(aiter_utils, "_recorded_version", lambda: version)
     with caplog.at_level("INFO", logger=gdn_kernels_aiter.__name__):
         manager = build(device=torch.device("cuda"))
     assert not manager._kernels.chunked_capture
     captured = manager._get_wrapper("main", False, lease=lease("prefill_text", 1, 64))
     assert type(captured._kernel) is AiterSequentialPrefill
-    assert (
-        "checked against AITER 0.1.25's stages, and the AITER here is "
-        f"{version or 'of no known release'}"
-    ) in caplog.text, caplog.text
+    assert f"checked against AITER 0.1.25's stages, and the AITER here is {version}" in caplog.text, caplog.text
 
 
-def test_an_aiter_ahead_of_the_installed_wheel_is_found_whatever_release_it_records(monkeypatch, tmp_path):
-    """The wheel's own copy is the one its RECORD lists; an aiter imported from anywhere else is a tree ahead on the
-    path. An editable install lists none of the package's files, so it can't be told from its own tree."""
-    import importlib.metadata
-    import importlib.util
-
-    wheel, tree = tmp_path / "site-packages", tmp_path / "src"
-    for root in (wheel, tree):
-        (root / "aiter").mkdir(parents=True)
-        (root / "aiter" / "__init__.py").touch()
-
-    class Wheel:
-        files = [importlib.metadata.PackagePath(f"aiter/{name}") for name in ("__init__.py", "_version.py")]
-
-        def locate_file(self, path):
-            return wheel / path
-
-    imported = SimpleNamespace(origin=str(wheel / "aiter" / "__init__.py"))
-    monkeypatch.setattr(importlib.metadata, "distribution", lambda name: Wheel())
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: imported)
-    assert gdn_kernels_aiter._shadowing_aiter() is None
-    imported.origin = str(tree / "aiter" / "__init__.py")
-    assert gdn_kernels_aiter._shadowing_aiter() == str((tree / "aiter" / "__init__.py").resolve())
-    Wheel.files = [importlib.metadata.PackagePath("__editable__.amd_aiter-0.1.25.pth")]
-    assert gdn_kernels_aiter._shadowing_aiter() is None
-
-
-SHADOWING_TREE = "/src/aiter/aiter/__init__.py"
-
-
-@pytest.mark.parametrize(("shadow", "imported", "says"), [
-    (None, "0.1.26.dev3+g1a2b3c4",
-     f"the aiter Python imports records 0.1.26.dev3+g1a2b3c4, not the installed amd-aiter's {AITER_WHEEL_VERSION}"),
-    (None, None, f"the aiter Python imports records no release, not the installed amd-aiter's {AITER_WHEEL_VERSION}"),
-    (SHADOWING_TREE, AITER_WHEEL_RECORDS,
-     f"the aiter Python imports ({SHADOWING_TREE}) is not the installed amd-aiter's"),
-], ids=["another", "unrecorded", "stale"])
-def test_an_aiter_that_shadows_the_installed_one_captures_the_sequential_kernel(
-    on_platform, aiter_installed, monkeypatch, caplog, shadow, imported, says,
-):
-    """The installed amd-aiter is 0.1.25, but Python imports another aiter, a source tree ahead on the path: its
-    kernels are the ones that run. Its aiter/_version.py may record another release or none, or 0.1.25 still, from
-    when the tree was last built. Either way the build keeps the sequential kernel and says why."""
+def test_an_aiter_of_unknown_release_captures_the_sequential_kernel(on_platform, aiter_installed, monkeypatch, caplog):
+    """Where the release of the aiter Python imports can't be trusted (a source tree ahead of the installed wheel,
+    or a record that disagrees with it or is missing; `imported_aiter_release` tells them apart), the build keeps
+    the sequential kernel and logs why."""
     on_platform(_Mi300x())
-    monkeypatch.setattr(gdn_kernels_aiter, "_shadowing_aiter", lambda: shadow)
-    monkeypatch.setattr(gdn_kernels_aiter, "_imported_aiter_version", lambda: imported)
+
+    def unknown():
+        raise UnknownAiterReleaseError("the aiter Python imports (/src/aiter) is not the installed amd-aiter's copy")
+
+    monkeypatch.setattr(gdn_kernels_aiter, "imported_aiter_release", unknown)
     with caplog.at_level("INFO", logger=gdn_kernels_aiter.__name__):
         manager = build(device=torch.device("cuda"))
     assert not manager._kernels.chunked_capture
     captured = manager._get_wrapper("main", False, lease=lease("prefill_text", 1, 64))
     assert type(captured._kernel) is AiterSequentialPrefill
-    assert says in caplog.text, caplog.text
+    assert "not the chunked one (the aiter Python imports (/src/aiter) is not the installed" in caplog.text, (
+        caplog.text
+    )
 
 
 def test_a_bound_of_zero_leaves_decode_captured(on_platform, aiter_installed):

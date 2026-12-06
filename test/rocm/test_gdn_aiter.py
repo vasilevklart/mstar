@@ -52,6 +52,7 @@ from mstar.engine.resources.recurrent.pool import SINK_SLOT
 from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext
 from mstar.platforms import current_platform
+from mstar.utils.aiter import imported_aiter_release
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and current_platform.is_rocm()),
@@ -383,16 +384,12 @@ def test_aiter_is_the_release_the_chunked_capture_was_checked_on():
     takes the sequential kernel and the chunked cases here skip. This pins the
     ROCm stack to that release: moving AITER fails here, so the schedule is
     checked against the new stages (and the release bumped) rather than the
-    chunked capture going quietly. Both the installed distribution and the
-    package Python imports must be that release, and the latter the former's
-    own copy."""
-    assert gdn_kernels_aiter._shadowing_aiter() is None
-    versions = (gdn_kernels_aiter._aiter_version(), gdn_kernels_aiter._imported_aiter_version())
-    assert all(
-        version is not None and version.split("+")[0] == gdn_kernels_aiter._CHUNKED_CAPTURE_AITER
-        for version in versions
-    ), (
-        f"AITER {versions} (installed, imported): the captured chunked GDN prefill is checked against "
+    chunked capture going quietly. The package Python imports must be that
+    release, and the installed distribution's own copy (`imported_aiter_release`
+    raises, saying why, where it isn't)."""
+    release = imported_aiter_release()
+    assert release.public == gdn_kernels_aiter._CHUNKED_CAPTURE_AITER, (
+        f"AITER {release}: the captured chunked GDN prefill is checked against "
         f"{gdn_kernels_aiter._CHUNKED_CAPTURE_AITER}"
     )
 
@@ -659,7 +656,6 @@ def test_the_chunked_token_limit_is_where_aiters_own_check_stops(geometry):
 
     if not gdn_kernels_aiter._flydsl_prepares(DEV):
         pytest.skip("AITER's own check declines FlyDSL's prepare on this GPU")
-    assert prepare_kernels._MAX_FLAT_ELEMS == gdn_kernels_aiter._PREPARE_MAX_V_ELEMS
     _, manager = build(geometry)
     limit = manager._kernels.chunked_tokens_limit()
     hk, hv = geometry.num_k_heads, geometry.num_v_heads

@@ -16,17 +16,16 @@ ranks first.
 from __future__ import annotations
 
 import contextlib
-import importlib.metadata
 import inspect
 import logging
 import os
-import re
 from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 
 from mstar.platforms.dispatch import PlatformDispatch
+from mstar.utils.aiter import UnknownAiterReleaseError, imported_aiter_release
 
 if TYPE_CHECKING:
     from mstar.distributed.communication import CommGroup
@@ -242,26 +241,6 @@ def _agree(group, values: list[int]) -> list[int]:
     return group.agree(values, op=dist.ReduceOp.MAX)
 
 
-def _aiter_version() -> str | None:
-    try:
-        return importlib.metadata.version("amd-aiter")
-    except importlib.metadata.PackageNotFoundError:
-        pass
-    try:
-        from aiter._version import __version__
-    except ImportError:
-        return None
-    return __version__
-
-
-def _release(version: str) -> tuple[int, ...] | None:
-    """``0.1.19.post1+rocm7.2`` -> ``(0, 1, 19, 1)``, ``0.1.25`` -> ``(0, 1, 25, 0)``."""
-    m = re.match(r"(\d+)\.(\d+)\.(\d+)(?:\.post(\d+))?", version)
-    if m is None:
-        return None
-    return tuple(int(g or 0) for g in m.groups())
-
-
 def _round_up(n: int, multiple: int) -> int:
     return -(-n // multiple) * multiple
 
@@ -345,8 +324,8 @@ class AiterARFusion(ARFusion):
     MAX_PACKS_PER_ROW = 1024
     # Before this the one-stage kernel returned without waiting for peers to
     # finish reading, so a fast rank could overwrite its input pool with the
-    # next call's data. No API changed with the fix, so we check the version.
-    MIN_VERSION = (0, 1, 19, 1)
+    # next call's data. No API changed with the fix, so we check the release.
+    MIN_VERSION = "0.1.19.post1"
 
     def __init__(self, ca, group, hidden: int, dtype: torch.dtype,
                  max_tokens: int, register_in_capture: bool):
@@ -461,17 +440,19 @@ class AiterARFusion(ARFusion):
 
     @classmethod
     def _unsupported(cls, custom_allreduce, pool_cls) -> str | None:
-        version = _aiter_version()
-        release = _release(version) if version else None
-        if release is None:
-            return f"unknown AITER version {version!r}"
-        if release < cls.MIN_VERSION:
-            return f"AITER {version} predates the one-stage kernel's exit barrier"
+        from packaging.version import Version
+
+        try:
+            release = imported_aiter_release()
+        except UnknownAiterReleaseError as e:
+            return str(e)
+        if release < Version(cls.MIN_VERSION):
+            return f"AITER {release} predates the one-stage kernel's exit barrier"
         params = inspect.signature(custom_allreduce.fused_ar_rms).parameters
         if "gemma_norm" not in params or "use_1stage" not in params:
-            return f"AITER {version} fused_ar_rms takes no gemma_norm/use_1stage"
+            return f"AITER {release} fused_ar_rms takes no gemma_norm/use_1stage"
         if not isinstance(getattr(pool_cls, "_pool_seq", None), int):
-            return f"AITER {version} does not key its IPC pools by _pool_seq"
+            return f"AITER {release} does not key its IPC pools by _pool_seq"
         return None
 
     @staticmethod

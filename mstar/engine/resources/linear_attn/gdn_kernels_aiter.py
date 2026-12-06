@@ -24,16 +24,11 @@ AITER is imported on first use, never at module import.
 
 from __future__ import annotations
 
-import importlib.metadata
-import importlib.util
 import logging
-from pathlib import Path
 
 import numpy as np
 import torch
 
-# the installed AITER release: amd-aiter's version, or a source build's own
-from mstar.distributed.ar_fusion import _aiter_version
 from mstar.engine.resources.linear_attn.config import LinearAttnConfig
 from mstar.engine.resources.linear_attn.gdn_kernels import (
     GDNDecodeKernel,
@@ -47,6 +42,7 @@ from mstar.engine.resources.recurrent.config import DeltaNetGeometry
 from mstar.engine.resources.recurrent.pool import SINK_SLOT
 from mstar.platforms import current_platform
 from mstar.platforms.compile import compiled
+from mstar.utils.aiter import UnknownAiterReleaseError, imported_aiter_release, require_aiter, require_flydsl
 
 logger = logging.getLogger(__name__)
 
@@ -72,10 +68,6 @@ _CHUNK = 64
 # Architectures FlyDSL's decode kernel is built for.
 _FLYDSL_ARCHS = ("gfx942", "gfx950")
 
-# The fewest elements of v AITER's own check declines FlyDSL's prepare for
-# (0.1.25's ``_MAX_FLAT_ELEMS``); see `AiterGDNKernels.chunked_tokens_limit`.
-_PREPARE_MAX_V_ELEMS = 2**31
-
 # The AITER release whose chunked stages the captured chunked prefill was
 # checked against (`AiterCapturedChunkedPrefill`). Its bucket schedule relies on
 # how they read AITER's private schedule types: programs past a row's chunks
@@ -84,43 +76,8 @@ _PREPARE_MAX_V_ELEMS = 2**31
 # another field, or launches by another bound, would read out of bounds inside
 # a replayed graph and give wrong text without an error, so any other release
 # captures the sequential kernel until the chunked one is checked against it.
+# A public release, as `imported_aiter_release`'s ``public`` spells it.
 _CHUNKED_CAPTURE_AITER = "0.1.25"
-
-
-def _installed(name: str) -> bool:
-    """Whether a package can be imported, without importing it."""
-    return importlib.util.find_spec(name) is not None
-
-
-def _shadowing_aiter() -> str | None:
-    """Where the aiter Python imports lives, where that is not the installed
-    amd-aiter's own copy: a source tree ahead on the path, whatever release its
-    ``aiter/_version.py`` (written when the tree was last built) records. None
-    where it is that copy, where no amd-aiter is installed, or where the
-    distribution lists no files of the package (an editable install, which
-    points at its tree)."""
-    try:
-        dist = importlib.metadata.distribution("amd-aiter")
-    except importlib.metadata.PackageNotFoundError:
-        return None
-    init = next((f for f in dist.files or () if f.as_posix() == "aiter/__init__.py"), None)
-    spec = importlib.util.find_spec("aiter")
-    if init is None or spec is None or spec.origin is None:
-        return None
-    imported = Path(spec.origin).resolve()
-    return None if imported == Path(dist.locate_file(init)).resolve() else str(imported)
-
-
-def _imported_aiter_version() -> str | None:
-    """The version the aiter package Python imports records (setuptools-scm's
-    ``aiter/_version.py``), None where it records none. `_aiter_version` reads
-    the installed distribution's first, which a source tree ahead on the path
-    shadows: the kernels that run are that tree's."""
-    try:
-        from aiter._version import __version__
-    except ImportError:
-        return None
-    return __version__
 
 
 def _flydsl_prepares(device: torch.device) -> bool:
@@ -223,25 +180,16 @@ class AiterGDNKernels(GDNKernels):
         compute_dtype: torch.dtype | None = None,
         pool_rows: int | None = None,
     ) -> AiterGDNKernels:
-        if not _installed("aiter"):
-            raise ImportError(
-                "the 'aiter' linear attention backend needs AMD's aiter "
-                "package, which is not installed"
-            )
-        if not _installed("flydsl"):
-            # The eager prefill asks AITER for FlyDSL's prepare, and AITER
-            # imports flydsl to find out whether it serves, in any build mode.
-            # A default (not Triton-only) amd-aiter build also lists flydsl as
-            # a dependency, and in 0.1.25 imports it as aiter loads
-            # (aiter/__init__.py's topk_select). Say so here, not at the first
-            # kernel.
-            raise ImportError(
-                "the 'aiter' linear attention backend needs FlyDSL (the flydsl "
-                "package): its prefill asks AITER for FlyDSL's prepare, which "
-                "imports flydsl in any AITER build, and a default amd-aiter "
-                "build requires it. Install the flydsl release your amd-aiter "
-                "pins (0.3.4.1 for 0.1.25)"
-            )
+        require_aiter("the 'aiter' linear attention backend")
+        # The eager prefill asks AITER for FlyDSL's prepare, and AITER imports
+        # flydsl to find out whether it serves, in any build mode. A default
+        # (not Triton-only) amd-aiter build also lists flydsl as a dependency,
+        # and in 0.1.25 imports it as aiter loads (aiter/__init__.py's
+        # topk_select). Say so here, not at the first kernel.
+        require_flydsl(
+            "the 'aiter' linear attention backend (its prefill asks AITER for "
+            "FlyDSL's prepare, which imports flydsl in any AITER build)"
+        )
         if not has_sink:
             # The chunked kernel addresses the pool with every row's slot
             # unguarded, so a padding row needs a real one to land on.
@@ -299,8 +247,8 @@ class AiterGDNKernels(GDNKernels):
         AITER release, and a GPU where AITER's own check declines FlyDSL's
         prepare: its Triton prepare pair also reads v as contiguous rows, where
         the model hands the kernel a column view of its fused projection. The
-        release is the imported package's, which must agree with the installed
-        distribution's.
+        release is the imported package's, checked to be the installed
+        distribution's own copy (`imported_aiter_release`).
         """
         if compute_dtype is not torch.bfloat16:
             return (
@@ -312,22 +260,14 @@ class AiterGDNKernels(GDNKernels):
             return f"its prepare and hidden-state stages take K=V=128, got K={k} V={v}"
         if device.type != "cuda" or current_platform.arch(device) not in _FLYDSL_ARCHS:
             return "its prepare stage is built for gfx942 and gfx950 only"
-        if (shadow := _shadowing_aiter()) is not None:
-            return (
-                f"the aiter Python imports ({shadow}) is not the installed amd-aiter's, so the kernels that run "
-                "may be another release's"
-            )
-        installed, imported = _aiter_version(), _imported_aiter_version()
-        release = imported.split("+")[0] if imported is not None else None
-        if installed is not None and release != installed.split("+")[0]:
-            return (
-                f"the aiter Python imports records {imported or 'no release'}, not the installed amd-aiter's "
-                f"{installed}, so the kernels that run may be another release's"
-            )
-        if release != _CHUNKED_CAPTURE_AITER:
+        try:
+            release = imported_aiter_release()
+        except UnknownAiterReleaseError as e:
+            return str(e)
+        if release.public != _CHUNKED_CAPTURE_AITER:
             return (
                 f"its bucket schedule is checked against AITER {_CHUNKED_CAPTURE_AITER}'s stages, and the "
-                f"AITER here is {imported or 'of no known release'}"
+                f"AITER here is {release}"
             )
         if not _flydsl_prepares(device):
             return (
@@ -426,13 +366,14 @@ class AiterGDNKernels(GDNKernels):
         own check (``gdn_prepare_flydsl_supported``) declines a v of 2**31
         elements or more, whose counts its launch keeps in 32 bits, and runs
         its Triton prepare instead, which the captured chunked kernel refuses
-    # AITER's output stage (Triton, whichever prepare and hidden-state stages
-    # run) reads q and k as packed rows, a row stride of heads x K, and its
-    # Triton prepare and hidden-state stages read k that way
         (`AiterCapturedChunkedPrefill.run`). The heads are a rank's (the
         geometry is the sharded pool's): 524288 tokens at 32 value heads of 128
-        on a rank. A bucket that long takes the sequential kernel."""
-        return -(-_PREPARE_MAX_V_ELEMS // (self.geometry.num_v_heads * self.geometry.head_v_dim))
+        on a rank. A bucket that long takes the sequential kernel. The limit
+        is AITER's own constant, private but pinned by the checked release
+        (``_CHUNKED_CAPTURE_AITER``), which `chunked_capture` requires."""
+        from aiter.ops.flydsl.linear_attention_prefill_kernels import _MAX_FLAT_ELEMS
+
+        return -(-_MAX_FLAT_ELEMS // (self.geometry.num_v_heads * self.geometry.head_v_dim))
 
     def decode(self, bs: int | None) -> GDNDecodeKernel:
         if self.flydsl_decode:
@@ -485,6 +426,9 @@ class AiterChunkedPrefill(GDNPrefillKernel):
     # the caller normalises q and k (compiled, in GDNManager.run) where the
     # model asks for it, so AITER's own L2 norm stays off
     qk_l2norm_in_kernel = False
+    # AITER's output stage (Triton, whichever prepare and hidden-state stages
+    # run) reads q and k as packed rows, a row stride of heads x K, and its
+    # Triton prepare and hidden-state stages read k that way
     takes_strided_inputs = False
 
     def __init__(self, kernels: AiterGDNKernels):

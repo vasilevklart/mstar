@@ -29,6 +29,7 @@ from mstar.distributed.ar_fusion import (
 )
 from mstar.distributed.communication import ArFusionWorkspace, CommGroup
 from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform, XpuPlatform
+from mstar.utils import aiter as aiter_utils
 
 BF16 = torch.bfloat16
 
@@ -231,7 +232,8 @@ class _FakePool:
 
 @pytest.fixture
 def fake_aiter(monkeypatch):
-    """Installs the fake as ``aiter``. The test sets the version it reports."""
+    """Installs the fake as ``aiter``, with no amd-aiter distribution. The test sets the release its
+    aiter/_version.py records, which the gate reads (`imported_aiter_release`)."""
     _FakeCA.built = []
     _FakePool._pool_seq = 0
     mod = types.ModuleType("aiter.dist.device_communicators.custom_all_reduce")
@@ -241,7 +243,8 @@ def fake_aiter(monkeypatch):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
     state = types.SimpleNamespace(version="0.1.25+rocm7.2.manylinux.2.28")
-    monkeypatch.setattr(ar_fusion, "_aiter_version", lambda: state.version)
+    monkeypatch.setattr(aiter_utils, "_installed_dist", lambda: None)
+    monkeypatch.setattr(aiter_utils, "_recorded_version", lambda: state.version)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     return state
 
@@ -326,6 +329,23 @@ def test_aiter_releases_without_the_one_stage_exit_barrier_are_refused(
     assert (fusion is not None) == builds
     assert bool(_FakeCA.built) == builds, "a refusal builds nothing"
     assert peers.seen[0][0] == int(not builds), "and is agreed before any build"
+
+
+def test_an_aiter_tree_ahead_of_the_installed_wheel_is_refused_whatever_its_metadata_says(
+    fake_aiter, monkeypatch, caplog,
+):
+    """The gate reads the release of the aiter Python imports, checked to be the installed amd-aiter's own copy. A
+    source tree ahead on the path runs its own kernels, so neither the wheel's metadata nor the tree's own
+    aiter/_version.py (rewritten only when the tree is built) says whether they have the exit barrier."""
+    monkeypatch.setattr(aiter_utils, "_installed_dist", lambda: types.SimpleNamespace(version=fake_aiter.version))
+    monkeypatch.setattr(aiter_utils, "_shadowing_tree", lambda dist: "/src/aiter/aiter/__init__.py")
+    with caplog.at_level(logging.WARNING, logger=ar_fusion.__name__):
+        fusion, peers = _create(monkeypatch)
+    assert fusion is None and not _FakeCA.built
+    assert peers.seen[0][0] == 1, "agreed before any build"
+    assert "the aiter Python imports (/src/aiter/aiter/__init__.py) is not the installed amd-aiter's copy" in (
+        caplog.text
+    )
 
 
 def test_aiter_without_gemma_norm_is_refused(fake_aiter, monkeypatch):
