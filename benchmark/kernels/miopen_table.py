@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Make the MIOpen find table (``mstar/kernels/tables/miopen``) for this GPU and torch's MIOpen
-build, from a cold start of each model given, on one idle GPU of the kind the table is for.
+"""Make the MIOpen find table for this GPU and torch's MIOpen build, from a cold start of each
+model given, on one idle GPU of the kind the table is for.
 
-    python -m benchmark.kernels.miopen_table kokoro --out ~/miopen-tables
+    python -m benchmark.kernels.miopen_table kokoro --out ~/kernel-tables
 
 Each model starts once with ``mstar serve`` on an empty MIOpen user db, with seeding off
-(``MSTAR_MIOPEN_SEED=0``) so no shipped table goes into it, and stops once ``/health`` answers;
-they start one after another into the same db, so it ends up with MIOpen's find results for
-every conv problem their starts met (their capture sizing and warm-up). The table is that db,
-its records sorted by problem and gzipped, written as ``<db name>.ufdb.txt.gz`` to ``--out``
-(default: the package's tables, to commit), over the records an existing table there holds
-unless ``--fresh``. A table seeds only on a MIOpen build listed in
-``mstar.kernels.miopen_db.LOCKED_IN_DB_DIR``; for a new build, check where it locks its db and
-list it there.
+(``MSTAR_MIOPEN_SEED=0``) so no table goes into it, and stops once ``/health`` answers; they
+start one after another into the same db, so it ends up with MIOpen's find results for every
+conv problem their starts met (their capture sizing and warm-up). The table is that db, its
+records sorted by problem and gzipped, over the records an existing table there holds unless
+``--fresh``. ``--out DIR`` writes ``DIR/miopen/<db name>.ufdb.txt.gz`` for a server to read with
+``MSTAR_KERNEL_TABLES=DIR``; ``--write`` writes into the package's tables, to commit. A table
+seeds only on a MIOpen build listed in ``mstar.kernels.miopen_db.LOCKED_IN_DB_DIR``; for a new
+build, check where it locks its db and list it there.
 """
 from __future__ import annotations
 
@@ -31,7 +31,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from mstar.kernels.miopen_db import LOCKED_IN_DB_DIR, SEED_VAR, TABLE_DIR, TABLE_SUFFIX, db_name
+from mstar.kernels.miopen_db import LOCKED_IN_DB_DIR, SEED_VAR, db_name, table_path
+from mstar.kernels.table import TABLE_DIR
 
 
 def read_records(data: bytes) -> dict[bytes, bytes]:
@@ -102,7 +103,9 @@ def stop(server: subprocess.Popen) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("models", nargs="+", help="what `mstar serve` takes: a model key or a deployment YAML")
-    parser.add_argument("--out", type=Path, default=TABLE_DIR, help="directory to write the table to")
+    where = parser.add_mutually_exclusive_group(required=True)
+    where.add_argument("--out", type=Path, help="write DIR/miopen/<db name>.ufdb.txt.gz (for MSTAR_KERNEL_TABLES)")
+    where.add_argument("--write", action="store_true", help=f"write into {TABLE_DIR}")
     parser.add_argument("--fresh", action="store_true", help="drop the records an existing table holds")
     parser.add_argument("--db", type=Path, help="an empty directory for the user db, kept (default: a temp dir)")
     parser.add_argument("--serve-args", default="", help="more `mstar serve` arguments, as one string")
@@ -129,9 +132,9 @@ def main() -> None:
             sys.exit(f"the starts wrote no {found.name} (in {db}: {sorted(p.name for p in db.iterdir())})")
         records = read_records(found.read_bytes())
 
-    table = args.out / f"{name}{TABLE_SUFFIX}"
+    table = table_path(TABLE_DIR if args.write else args.out, name)
     kept = {} if args.fresh or not table.is_file() else read_records(gzip.decompress(table.read_bytes()))
-    args.out.mkdir(parents=True, exist_ok=True)
+    table.parent.mkdir(parents=True, exist_ok=True)
     table.write_bytes(table_bytes({**kept, **records}))
     print(f"{table}: {len(records)} records from the starts, {len(kept.keys() - records.keys())} kept from before")
     version = name.partition(".")[2]

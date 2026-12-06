@@ -859,13 +859,14 @@ Compilation
        searched before the package's ``mstar/kernels/tables`` (read by
        :func:`mstar.kernels.table.table_dirs`). ``python -m benchmark.kernels.sweep
        ... --out DIR`` writes one, so a sweep can be served and measured before it
-       is committed. Set it the same way on every node, so every rank of a lockstep
-       instance picks the same configs.
+       is committed; ``python -m benchmark.kernels.miopen_table ... --out DIR``
+       writes a MIOpen find table there (``DIR/miopen``). Set it the same way on
+       every node, so every rank of a lockstep instance picks the same configs.
    * - ``MSTAR_MIOPEN_SEED``
      - ``1``
-     - ROCm: ``0`` stops M* from adding its shipped MIOpen convolution picks
-       (``mstar/kernels/tables/miopen``) to MIOpen's database and from pointing an
-       unset ``MIOPEN_USER_DB_PATH`` at its own directory (read by
+     - ROCm: ``0`` stops M* from adding the convolution picks of its MIOpen find
+       tables (``miopen/`` in each table directory) to MIOpen's database and from
+       pointing an unset ``MIOPEN_USER_DB_PATH`` at its own directory (read by
        :func:`mstar.kernels.miopen_db.seeding_on`).
    * - ``MSTAR_COMPILE_LEVEL``
      - ``1``

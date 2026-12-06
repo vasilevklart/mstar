@@ -781,7 +781,7 @@ class Engine:
         A resource's dtype is its spec's, else the common dtype of every placed
         node it serves, on this worker or another."""
         self._device = device
-        # ROCm: MIOpen's user db and shipped find results, for a caller that built the nodes itself
+        # ROCm: MIOpen's user db and its find tables, for a caller that built the nodes itself
         # (EngineManager.build did it before it built them, which makes this a no-op)
         warn_untabled_convs(prepare_user_db(device), submodules.values())
         if self._device_capability is None or self._device_capability.device != device:

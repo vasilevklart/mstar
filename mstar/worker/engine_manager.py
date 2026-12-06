@@ -475,7 +475,7 @@ class EngineManager:
         # every placed node's policy, this worker's or not (see deployment_precisions)
         policies = deployment_precisions(model, model_config, node_names)
 
-        # ROCm: MIOpen's user db and its shipped find results before any node is built, as a node's
+        # ROCm: MIOpen's user db and its find tables before any node is built, as a node's
         # constructor may run convs (LTX's vae_compile) and MIOpen reads MIOPEN_USER_DB_PATH at its
         # first (docs/mintlify/cold-start.mdx, compile-cache); off ROCm it does nothing
         untabled = prepare_user_db(device)

@@ -1,8 +1,8 @@
 """MIOpen's shipped find tables (``mstar.kernels.miopen_db``) against the real MIOpen on an AMD
 GPU: the installed torch's MIOpen build has one and locks its db where M* takes the lock, and a
-conv problem a table holds runs on its record, in a fresh process seeded into an empty user db,
-without MIOpen's find timing it again; as does one MIOpen found in its default dir before M* had
-its own, which the first start there takes over.
+conv problem a table holds runs on its record, in a fresh process whose start seeds an empty
+user db, without MIOpen's find timing it again; as does one MIOpen found in its default dir
+before M* had its own, which the first start there takes over into ``$XDG_CACHE_HOME/mstar/miopen``.
 """
 import gzip
 import math
@@ -17,13 +17,15 @@ import pytest
 from mstar.kernels.miopen_db import (
     LOCKED_IN_DB_DIR,
     SEED_VAR,
-    TABLE_DIR,
+    TABLE_SUBDIR,
     TABLE_SUFFIX,
     _on_local_fs,
     db_name,
     lock_path,
     miopen_db_version,
+    table_path,
 )
+from mstar.kernels.table import TABLE_DIR, TABLES_ENV
 from mstar.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(not current_platform.is_rocm(), reason="needs an AMD GPU")
@@ -50,11 +52,10 @@ torch.cuda.synchronize()
 _RUN = f"""
 import logging
 import torch
-from mstar.kernels.miopen_db import seed_user_db
+from mstar.kernels.miopen_db import prepare_user_db
 
-logging.basicConfig(level=logging.INFO)   # why it seeded nothing, if it didn't
-merged = seed_user_db(0)
-assert merged is not None and merged.added == merged.total, merged
+logging.basicConfig(level=logging.INFO)   # what it seeded, or why it didn't
+assert prepare_user_db(torch.device("cuda", 0)) is None   # a table applies: not an untabled first start
 {_CONV}
 {_ODD}
 torch.cuda.synchronize()
@@ -80,8 +81,8 @@ def _run(script: str, db: Path | None, **extra: str) -> str:
     in its env; its MIOpen log."""
     env = {**os.environ, "MIOPEN_LOG_LEVEL": "5", "PYTHONPATH": os.pathsep.join(
         filter(None, [str(REPO), os.environ.get("PYTHONPATH")])), **extra}
-    env.pop(SEED_VAR, None)
-    env.pop("MIOPEN_USER_DB_PATH", None)
+    for var in (SEED_VAR, TABLES_ENV, "MIOPEN_USER_DB_PATH"):   # the shipped table alone, in the dir named here
+        env.pop(var, None)
     if db is not None:
         env["MIOPEN_USER_DB_PATH"] = str(db)
     done = subprocess.run([sys.executable, "-c", script], env=env, cwd=REPO, capture_output=True, text=True,
@@ -93,8 +94,9 @@ def _run(script: str, db: Path | None, **extra: str) -> str:
 def test_the_installed_miopen_build_has_a_shipped_table():
     version = miopen_db_version()
     assert version is not None, "no MIOpen build string in the loaded libMIOpen"
-    assert any(TABLE_DIR.glob(f"*.{version}{TABLE_SUFFIX}")), (
-        f"no shipped MIOpen find table for {version}; `python -m benchmark.kernels.miopen_table kokoro` makes one"
+    assert any((TABLE_DIR / TABLE_SUBDIR).glob(f"*.{version}{TABLE_SUFFIX}")), (
+        f"no shipped MIOpen find table for {version}; "
+        "`python -m benchmark.kernels.miopen_table kokoro --write` makes one"
     )
     assert version in LOCKED_IN_DB_DIR, f"where MIOpen {version} locks its db is not known"
 
@@ -102,7 +104,7 @@ def test_the_installed_miopen_build_has_a_shipped_table():
 def _seeding_applies(tmp_path: Path) -> str:
     """This GPU's db name, if a shipped table and the seeding apply in ``tmp_path``; else skip."""
     name = db_name(0)
-    if not (TABLE_DIR / f"{name}{TABLE_SUFFIX}").is_file():
+    if not table_path(TABLE_DIR, name).is_file():
         pytest.skip(f"no shipped MIOpen find table for {name}")
     if not _on_local_fs(tmp_path):
         pytest.skip(f"{tmp_path} is not on a local filesystem, where M* seeds no db (--basetemp names another)")
@@ -111,7 +113,7 @@ def _seeding_applies(tmp_path: Path) -> str:
 
 def test_a_seeded_conv_runs_on_its_record(tmp_path):
     name = _seeding_applies(tmp_path)
-    shipped = _records(gzip.decompress((TABLE_DIR / f"{name}{TABLE_SUFFIX}").read_bytes()))
+    shipped = _records(gzip.decompress(table_path(TABLE_DIR, name).read_bytes()))
     assert SEEDED in shipped
 
     # the control, on an empty db: MIOpen's find times the conv and records it under SEEDED
@@ -149,9 +151,7 @@ def test_a_conv_miopen_found_in_its_default_dir_runs_on_that_record_in_m_star_s(
     over by the first start there, so a conv no table holds runs on that record, untimed."""
     name = _seeding_applies(tmp_path)
     home, cache = tmp_path / "home", tmp_path / "cache"
-    for d in (home, cache):
-        d.mkdir(mode=0o755)
-        d.chmod(0o755)   # whatever the umask: only this user may write them, or M* takes the temp dir
+    home.mkdir()
     env = {"HOME": str(home), "XDG_CACHE_HOME": str(cache)}
 
     # before: no MIOPEN_USER_DB_PATH, so MIOpen times the odd conv and records it in its default dir

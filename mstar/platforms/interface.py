@@ -173,14 +173,26 @@ class RocmPlatform(Platform):
         # none until one is measured to help on AMD GPUs
         return {}
 
-    def process_env_defaults(self) -> dict[str, str | Callable[[str | None], str]]:
-        # MIOpen's user db in a directory M* owns, which the engine seeds (docs/mintlify/cold-start.mdx)
-        from mstar.kernels.miopen_db import user_db_env
-
-        return user_db_env()
+    def process_env_defaults(self) -> dict[str, str]:
+        # none until one is measured to help on AMD GPUs
+        return {}
 
     def pci_address(self, device_index: int) -> str | None:
         return _torch_pci_address(device_index)
+
+
+def loaded_rocm_library(prefix: str) -> Path | None:
+    """The library this process has mapped whose file name starts with ``prefix``
+    (``libMIOpen.so``), as torch's ROCm wheel loads its own; None if there is none."""
+    try:
+        with open("/proc/self/maps") as maps:
+            for line in maps:
+                path = Path(line.split(maxsplit=5)[-1].strip())
+                if path.name.startswith(prefix):
+                    return path
+    except OSError:
+        pass
+    return None
 
 
 class XpuPlatform(Platform):

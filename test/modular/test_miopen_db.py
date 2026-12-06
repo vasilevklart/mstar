@@ -1,16 +1,16 @@
-"""MIOpen's shipped tuning tables (``mstar.kernels.miopen_db``): how a device and a MIOpen build
-name their databases and where MIOpen keeps them, seeding MIOpen's user databases without
-replacing what they hold, and the starts that get no table. CPU only: the device and the loaded
-MIOpen are faked."""
+"""MIOpen's find tables (``mstar.kernels.miopen_db``): how a device and a MIOpen build name their
+databases and where MIOpen keeps them, seeding MIOpen's user databases without replacing what
+they hold, and the starts that get no table. CPU only: the device and the loaded MIOpen are
+faked."""
 import contextlib
 import errno
 import gzip
+import inspect
 import logging
 import os
 import re
 import socket
 import stat
-import struct
 import subprocess
 import sys
 import time
@@ -22,14 +22,15 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from mstar.kernels import miopen_db  # noqa: E402
+from mstar.kernels import table as kernel_table  # noqa: E402
 from mstar.kernels.miopen_db import (  # noqa: E402
     LOCKED_IN_DB_DIR,
     SEED_VAR,
-    TABLE_DIR,
     db_basename,
     merge_missing,
     miopen_db_version,
     seed_user_db,
+    table_path,
 )
 
 VERSION = "HIP.3_5_1_dabb6df2b9"
@@ -61,55 +62,41 @@ def homes(tmp_path, monkeypatch):
     MIOPEN_USER_DB_PATH unset, and a MIOpen build M* seeds loaded."""
     monkeypatch.setattr(miopen_db, "_on_local_fs", lambda path: True)  # tmp_path may be on NFS
     monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: VERSION)
-    # the dirs above M*'s are checked up to tmp_path (the host's above it vary), and no group
-    # counts as this user's private one (the host's groups vary too)
-    above = miopen_db._unsafe_above
-    monkeypatch.setattr(miopen_db, "_unsafe_above", lambda path: above(path, top=tmp_path))
-    monkeypatch.setattr(miopen_db, "_private_group", lambda gid: False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
-    for made in ("cache", "tmp"):
-        (tmp_path / made).mkdir()
-        (tmp_path / made).chmod(0o755)   # whatever the umask: only this user can write them
     monkeypatch.delenv(SEED_VAR, raising=False)
     _unset(monkeypatch, "MIOPEN_USER_DB_PATH")
-    return SimpleNamespace(owned=tmp_path / "cache" / "mstar" / "miopen", miopen_default=tmp_path / "home" / ".config",
-                           temp=tmp_path / "tmp" / f"mstar-miopen-{os.getuid()}")
+    return SimpleNamespace(owned=tmp_path / "cache" / "mstar" / "miopen", miopen_default=tmp_path / "home" / ".config")
 
 
-def test_m_star_owns_the_user_db_unless_one_is_named(homes, tmp_path, monkeypatch):
+def _in_m_star_s_dir(monkeypatch):
+    """``MIOPEN_USER_DB_PATH`` as :func:`miopen_db.prepare_user_db` sets it when it was unset."""
+    monkeypatch.setenv("MIOPEN_USER_DB_PATH", str(miopen_db.owned_user_db_dir()))
+
+
+def _rocm_start(monkeypatch):
+    """A fresh process on a ROCm build, for :func:`miopen_db.prepare_user_db`."""
+    monkeypatch.setattr(miopen_db, "_prepared", set())
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+
+
+def test_m_star_s_db_dir_is_beside_the_inductor_cache(homes, tmp_path, monkeypatch, caplog):
     assert miopen_db.owned_user_db_dir() == homes.owned and homes.owned.is_dir()
     # the user's own: merge_missing opens the db file itself to every user, as MIOpen's shared dbs are
     assert stat.S_IMODE(homes.owned.stat().st_mode) == 0o700
-    (default,) = miopen_db.user_db_env().values()
-    assert default(None) == default("") == str(homes.owned)
     monkeypatch.setenv("MIOPEN_USER_DB_PATH", "~/db")
-    assert miopen_db.user_db_env() == {}
     assert miopen_db.user_db_dir() == tmp_path / "home" / "db"
     # no usable HOME: MIOpen's ~ is the temp directory
     monkeypatch.setenv("HOME", "/")
     assert miopen_db.user_db_dir() == tmp_path / "tmp" / "db"
-    # a cache off a local filesystem: the user's own dir in the temp directory, as MIOpen keeps
-    # its db off NFS
+    # a cache off a local filesystem: MIOpen keeps its default dir, as it keeps its db off NFS
     monkeypatch.setattr(miopen_db, "_on_local_fs", lambda path: False)
-    assert miopen_db.owned_user_db_dir() == tmp_path / "tmp" / f"mstar-miopen-{os.getuid()}"
-    assert not homes.miopen_default.exists()
-
-
-@pytest.mark.parametrize("mode", [0o775, 0o757])
-def test_a_db_dir_whose_parent_others_can_write_goes_to_the_temp_dir(homes, caplog, mode):
-    """Another user who can write $XDG_CACHE_HOME/mstar can swap M*'s dir there for their own
-    once it is checked."""
-    mstar = homes.owned.parent
-    mstar.mkdir()
-    mstar.chmod(mode)
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert miopen_db.owned_user_db_dir() == homes.temp
-    assert not homes.owned.exists()
+        assert miopen_db.owned_user_db_dir() is None
     (record,) = caplog.records
-    assert record.levelname == "INFO"
-    assert f"goes in {homes.temp}, not {homes.owned} ({mstar} is writable by other users)" in record.getMessage()
+    assert record.levelname == "INFO" and "off a local filesystem" in record.getMessage()
+    assert not homes.miopen_default.exists()
 
 
 def _owned_by_another(monkeypatch, path):
@@ -127,305 +114,34 @@ def _owned_by_another(monkeypatch, path):
     monkeypatch.setattr(os, "lstat", theirs)
 
 
-def test_m_star_s_cache_dir_may_be_this_user_s_symlink_to_a_safe_dir(homes, tmp_path, monkeypatch, caplog):
-    """``~/.cache/mstar -> /data/...`` puts the caches on a bigger disk: M*'s db dir goes where it
-    points, named by its real path, if that dir, those above it, and those above the link pass
-    the checks. Another user's symlink there could be swapped, so it is not followed."""
-    real = tmp_path / "data" / "mstar"
-    real.mkdir(parents=True)
-    for d in (real, real.parent):
-        d.chmod(0o755)
-    link = homes.owned.parent
-    link.symlink_to(real)
-    assert miopen_db.owned_user_db_dir() == real / "miopen"
-    assert stat.S_IMODE((real / "miopen").stat().st_mode) == 0o700
-    unsafe = {real: f"{real} is writable", real.parent: f"{real.parent} is writable",
-              tmp_path / "cache": f"{tmp_path / 'cache'} is writable"}
-    for d, why in unsafe.items():   # the dir it names, one above that, and the dir the link is in
-        d.chmod(0o777)
-        caplog.clear()
-        with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-            assert miopen_db.owned_user_db_dir() == homes.temp, d
-        assert why in caplog.text
-        d.chmod(0o755)
-    _owned_by_another(monkeypatch, link)
-    caplog.clear()
-    with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert miopen_db.owned_user_db_dir() == homes.temp
-    assert f"({link} is a symlink)" in caplog.text
-
-
-@pytest.mark.parametrize("sticky", [False, True])
-def test_a_db_dir_below_a_dir_others_can_write_goes_to_the_temp_dir(homes, tmp_path, monkeypatch, caplog, sticky):
-    """Moving a directory aside takes write access to the one it is in, so every directory above
-    M*'s counts, unless it is sticky (as /tmp is), where only an entry's owner may move it."""
-    shared = tmp_path / "shared"
-    shared.mkdir()
-    shared.chmod(0o1777 if sticky else 0o777)
-    (shared / "cache").mkdir()
-    (shared / "cache").chmod(0o755)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(shared / "cache"))
-    with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        owned = miopen_db.owned_user_db_dir()
-    if sticky:
-        assert owned == shared / "cache" / "mstar" / "miopen" and not caplog.records
-    else:
-        assert owned == homes.temp
-        assert f"({shared} is writable by other users)" in caplog.text
-
-
-def test_m_star_s_db_dir_is_named_by_its_real_path(homes, tmp_path, monkeypatch):
-    """Its symlinks resolved, so whoever may change one can't move it after it is checked."""
-    for name in ("realcache", "realtmp"):
-        (tmp_path / name).mkdir()
-        (tmp_path / name).chmod(0o755)
-        (tmp_path / f"link-{name}").symlink_to(tmp_path / name)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "link-realcache"))
-    assert miopen_db.owned_user_db_dir() == tmp_path / "realcache" / "mstar" / "miopen"
-    monkeypatch.setenv("TMPDIR", str(tmp_path / "link-realtmp"))
-    monkeypatch.setattr(miopen_db, "_on_local_fs", lambda path: False)
-    assert miopen_db.owned_user_db_dir() == tmp_path / "realtmp" / f"mstar-miopen-{os.getuid()}"
-
-
-def test_a_cache_dir_that_can_t_be_made_or_written_sends_the_db_to_the_temp_dir(homes, tmp_path, monkeypatch, caplog):
+def test_a_cache_dir_that_can_t_be_made_or_written_leaves_miopen_its_default(homes, tmp_path, monkeypatch, caplog):
     """A container whose HOME is /, say, or a read-only home."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(_db(tmp_path / "a-file", b"") / "cache"))
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert miopen_db.owned_user_db_dir() == homes.temp
+        assert miopen_db.owned_user_db_dir() is None
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     access = os.access
     monkeypatch.setattr(os, "access", lambda path, mode: Path(path) != homes.owned and access(path, mode))
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert miopen_db.owned_user_db_dir() == homes.temp
-    assert [r.levelname for r in caplog.records] == ["INFO", "INFO"]
-    assert f"not {homes.owned} (not writable)" in caplog.records[1].getMessage()
-
-
-@pytest.mark.parametrize("open_dir", ["tmp", "above tmp"])
-def test_no_db_dir_where_neither_the_cache_nor_the_temp_dir_is_safe(homes, tmp_path, monkeypatch, caplog, open_dir):
-    homes.owned.parent.mkdir()
-    homes.owned.parent.chmod(0o777)
-    if open_dir == "tmp":
-        unsafe = tmp_path / "tmp"
-        temp = homes.temp
-    else:
-        unsafe = tmp_path / "open"
-        (unsafe / "tmp").mkdir(parents=True)
-        (unsafe / "tmp").chmod(0o755)
-        monkeypatch.setenv("TMPDIR", str(unsafe / "tmp"))
-        temp = unsafe / "tmp" / homes.temp.name
-    unsafe.chmod(0o777)   # not sticky: anyone can rename what is in it
-    with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
         assert miopen_db.owned_user_db_dir() is None
-        assert miopen_db.user_db_env() == {}
-    # once, and no line saying the db goes in the temp dir: why neither dir is used
-    (record,) = caplog.records
-    assert record.levelname == "WARNING" and record.getMessage() == (
-        f"MIOpen: not using {temp} for its user db: {unsafe} is writable by other users; "
-        f"nor {homes.owned}: {homes.owned.parent} is writable by other users"
-    )
-    assert not temp.exists()
-
-
-def test_a_temp_dir_this_user_can_t_write_is_not_used(homes, monkeypatch, caplog):
-    """A read-only filesystem, say: MIOpen could record nothing there."""
-    monkeypatch.setattr(miopen_db, "_on_local_fs", lambda path: False)   # so the cache dir isn't used
-    access = os.access
-    monkeypatch.setattr(os, "access", lambda path, mode: Path(path) != homes.temp and access(path, mode))
-    with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert miopen_db.owned_user_db_dir() is None
-        assert miopen_db.user_db_env() == {}
-    (record,) = caplog.records
-    assert record.levelname == "WARNING" and record.getMessage() == (
-        f"MIOpen: not using {homes.temp} for its user db: not writable; nor {homes.owned}: off a local filesystem"
-    )
-
-
-def test_m_star_s_dir_must_be_this_user_s_and_root_may_own_those_above_and_the_temp_dir(homes, tmp_path, monkeypatch):
-    seen = {}
-    unsafe = miopen_db._unsafe_dir
-
-    def checked(path, owners):
-        seen[path] = owners
-        return unsafe(path, owners)
-
-    monkeypatch.setattr(miopen_db, "_unsafe_dir", checked)
-    assert miopen_db.owned_user_db_dir() == homes.owned
-    monkeypatch.setattr(miopen_db, "_on_local_fs", lambda path: False)
-    assert miopen_db.owned_user_db_dir() == homes.temp
-    uid = os.getuid()
-    assert seen == {
-        homes.owned.parent: (uid,), tmp_path / "cache": (uid, 0), tmp_path: (uid, 0), tmp_path / "tmp": (uid, 0),
-    }
-
-
-def test_m_star_makes_its_cache_dir_writable_by_this_user_alone(homes):
-    """With a umask of 002 and a group shared with other users, M*'s dir stays in the cache."""
-    umask = os.umask(0o002)
-    try:
-        assert miopen_db.owned_user_db_dir() == homes.owned
-    finally:
-        os.umask(umask)
-    assert stat.S_IMODE(homes.owned.parent.stat().st_mode) == 0o755
-
-
-@pytest.mark.parametrize("private_group", [True, False])
-def test_a_group_writable_cache_dir_is_used_only_if_the_group_is_this_user_s(homes, monkeypatch, private_group):
-    """M*'s engine makes $XDG_CACHE_HOME/mstar (for Inductor) before the db dir is asked for, with
-    the umask: 002 where each user has a private group (Debian, Ubuntu, RHEL), which lets no
-    other user in."""
-    monkeypatch.setattr(miopen_db, "_private_group", lambda gid: private_group)
-    umask = os.umask(0o002)
-    try:
-        (homes.owned.parent / "torchinductor").mkdir(parents=True)
-    finally:
-        os.umask(umask)
-    assert stat.S_IMODE(homes.owned.parent.stat().st_mode) == 0o775
-    assert miopen_db.owned_user_db_dir() == (homes.owned if private_group else homes.temp)
-
-
-def test_a_dir_is_safe_only_if_no_other_user_can_write_it(tmp_path, monkeypatch):
-    monkeypatch.setattr(miopen_db, "_private_group", lambda gid: False)
-    uid = os.getuid()
-    d = tmp_path / "d"
-    d.mkdir()
-    d.chmod(0o755)
-    assert miopen_db._unsafe_dir(d, (uid,)) is None
-    for mode in (0o775, 0o757, 0o777):
-        d.chmod(mode)
-        assert miopen_db._unsafe_dir(d, (uid,)) == f"{d} is writable by other users"
-    d.chmod(0o1777)   # sticky: only an entry's owner may rename it
-    assert miopen_db._unsafe_dir(d, (uid,)) is None
-    d.chmod(0o775)
-    monkeypatch.setattr(miopen_db, "_private_group", lambda gid: gid == d.stat().st_gid)
-    assert miopen_db._unsafe_dir(d, (uid,)) is None   # its group is this user's alone
-    d.chmod(0o757)
-    assert miopen_db._unsafe_dir(d, (uid,)) == f"{d} is writable by other users"
-    d.chmod(0o755)
-    link = tmp_path / "link"
-    link.symlink_to(d)
-    assert miopen_db._unsafe_dir(link, (uid,)) == f"{link} is a symlink"
-    assert miopen_db._unsafe_dir(_db(tmp_path / "f", b""), (uid,)) == f"{tmp_path / 'f'} is not a directory"
-    assert "No such file" in miopen_db._unsafe_dir(tmp_path / "missing", (uid,))
-    assert miopen_db._unsafe_dir(d, (uid + 1,)) == f"user {uid} owns {d}"
-    assert miopen_db._unsafe_dir(d, (uid + 1, uid)) is None
-
-
-def _acl(*entries):
-    """A ``system.posix_acl_access`` value: version 2, then (tag, permissions, id) entries."""
-    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
-
-
-_NO_ID = 0xFFFFFFFF
-
-
-def test_a_dir_whose_acl_lets_another_user_write_is_not_safe(tmp_path, monkeypatch):
-    """A named user or group of the dir's ACL may write it where the ACL's mask, the mode's group
-    bits, lets them; its owning group being this user's alone doesn't keep them out."""
-    monkeypatch.setattr(miopen_db, "_private_group", lambda gid: True)
-    uid = os.getuid()
-    d = tmp_path / "d"
-    d.mkdir()
-    acl = None
-    getxattr = os.getxattr
-
-    def acl_of(path, attribute, *, follow_symlinks=True):
-        if Path(path) == d and attribute == "system.posix_acl_access" and acl is not None:
-            return acl
-        return getxattr(path, attribute, follow_symlinks=follow_symlinks)
-
-    monkeypatch.setattr(os, "getxattr", acl_of)
-    owner, group, mask, other = (0x01, 0o7, _NO_ID), (0x04, 0o5, _NO_ID), (0x10, 0o7, _NO_ID), (0x20, 0o5, _NO_ID)
-    d.chmod(0o775)   # the group bits: the mask, rwx
-    for named, safe in [
-        ((0x02, 0o7, uid + 1), False),   # another user may write
-        ((0x08, 0o7, 4242), False),      # a named group may write
-        ((0x02, 0o5, uid + 1), True),    # another user may only read
-        ((0x02, 0o7, uid), True),        # this user, named
-    ]:
-        acl = _acl(owner, named, group, mask, other)
-        assert (miopen_db._unsafe_dir(d, (uid,)) is None) == safe, named
-    acl = _acl(owner, (0x02, 0o7, uid + 1), group, (0x10, 0o5, _NO_ID), other)
-    d.chmod(0o755)   # a mask without write: no named entry may write
-    assert miopen_db._unsafe_dir(d, (uid,)) is None
-    d.chmod(0o775)
-    acl = b"\x02\x00\x00\x00\x01"   # cut short: counts as one that lets others write
-    assert miopen_db._unsafe_dir(d, (uid,)) == f"{d} is writable by other users"
-    acl = None
-    assert miopen_db._unsafe_dir(d, (uid,)) is None
-
-
-def test_the_dirs_above_are_checked_nearest_first_up_to_the_root(tmp_path, monkeypatch):
-    monkeypatch.setattr(miopen_db, "_private_group", lambda gid: False)
-    deep = tmp_path / "a" / "b" / "c"
-    deep.mkdir(parents=True)
-    for d in (deep, deep.parent, deep.parent.parent):
-        d.chmod(0o777)
-    assert miopen_db._unsafe_above(deep, top=tmp_path) == f"{tmp_path / 'a' / 'b'} is writable by other users"
-    for d in (deep.parent, deep.parent.parent):
-        d.chmod(0o755)
-    assert miopen_db._unsafe_above(deep, top=tmp_path) is None
-    # past tmp_path: the host's dirs, which must belong to this user or root
-    seen = []
-    unsafe = miopen_db._unsafe_dir
-
-    def checked(path, owners):
-        seen.append((path, owners))
-        return unsafe(path, owners)
-
-    monkeypatch.setattr(miopen_db, "_unsafe_dir", checked)
-    miopen_db._unsafe_above(deep)
-    assert [path for path, _ in seen[:3]] == [deep.parent, deep.parent.parent, tmp_path]
-    assert seen[-1][0] == Path("/") or miopen_db._unsafe_dir(seen[-1][0], (os.getuid(), 0)) is not None
-    assert {owners for _, owners in seen} == {(os.getuid(), 0)}
-
-
-def test_a_user_private_group_is_the_user_s_alone(monkeypatch):
-    user = SimpleNamespace(pw_name="kv", pw_uid=1000, pw_gid=1000)
-    accounts = [SimpleNamespace(pw_name="root", pw_uid=0, pw_gid=0), user,
-                SimpleNamespace(pw_name="kv-alias", pw_uid=1000, pw_gid=1000),   # the same uid
-                SimpleNamespace(pw_name="bob", pw_uid=1001, pw_gid=1001)]
-    groups = {1000: SimpleNamespace(gr_name="kv", gr_mem=[]), 1001: SimpleNamespace(gr_name="team", gr_mem=["kv"]),
-              1002: SimpleNamespace(gr_name="kv", gr_mem=[])}
-    monkeypatch.setattr(miopen_db.pwd, "getpwuid", lambda uid: user)
-    monkeypatch.setattr(miopen_db.pwd, "getpwall", lambda: accounts)
-    monkeypatch.setattr(miopen_db.grp, "getgrgid", lambda gid: groups[gid])
-    assert miopen_db._private_group(1000)
-    groups[1000].gr_mem = ["kv"]
-    assert miopen_db._private_group(1000)
-    accounts[-1].pw_gid = 1000   # useradd -g kv bob: bob's primary group, which gr_mem doesn't list
-    assert not miopen_db._private_group(1000)
-    accounts[-1].pw_gid = 1001
-    groups[1000].gr_mem = ["kv", "a-colleague"]
-    assert not miopen_db._private_group(1000)
-    groups[1000] = SimpleNamespace(gr_name="users", gr_mem=[])   # a primary group users share
-    assert not miopen_db._private_group(1000)
-    assert not miopen_db._private_group(1001)   # not the user's primary group
-    assert not miopen_db._private_group(1002)   # nor this one, though it has the user's name
-    assert not miopen_db._private_group(4242)   # no such group
-
-    def nameless(uid):
-        raise KeyError(uid)
-
-    monkeypatch.setattr(miopen_db.pwd, "getpwuid", nameless)   # a uid with no name: a container's
-    assert not miopen_db._private_group(1000)
+    assert [r.levelname for r in caplog.records] == ["WARNING", "WARNING"]
+    assert "(Not a directory)" in caplog.records[0].getMessage()
+    assert f"not using {homes.owned} for its user db (not writable)" in caplog.records[1].getMessage()
 
 
 def test_m_star_s_db_dir_is_this_user_s_alone(homes, tmp_path, monkeypatch, caplog):
     """MIOpen opens the db files it writes to every user, so the directory is what keeps them
-    this user's: one with a wider mode is narrowed, and a symlink or another user's refused."""
+    this user's: one with a wider mode is narrowed, and a symlink or another user's refused.
+    ``$XDG_CACHE_HOME/mstar`` may be a symlink (to a bigger disk), as for the Inductor cache."""
     homes.owned.mkdir(parents=True)
-    homes.owned.parent.chmod(0o755)   # whatever the umask
     homes.owned.chmod(0o755)
     assert miopen_db.owned_user_db_dir() == homes.owned
     assert stat.S_IMODE(homes.owned.stat().st_mode) == 0o700
     uid = os.getuid()
     with monkeypatch.context() as other_user, caplog.at_level(logging.WARNING, logger=miopen_db.__name__):
         other_user.setattr(os, "getuid", lambda: uid + 1)
-        assert miopen_db._private_dir(homes.owned) is None
         assert miopen_db.owned_user_db_dir() is None
-        assert miopen_db.user_db_env() == {}
-    assert f"user {uid} owns it" in caplog.text
+    assert f"not using {homes.owned} for its user db (user {uid} owns it)" in caplog.text
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir(mode=0o700)
     homes.owned.rmdir()
@@ -433,25 +149,27 @@ def test_m_star_s_db_dir_is_this_user_s_alone(homes, tmp_path, monkeypatch, capl
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger=miopen_db.__name__):
         assert miopen_db.owned_user_db_dir() is None
-        assert miopen_db.user_db_env() == {}
-    # said once, though every process start asks twice or more
     (record,) = caplog.records
-    assert "it is a symlink; MIOPEN_USER_DB_PATH names another" in record.getMessage()
+    assert f"not using {homes.owned} for its user db (a symlink)" in record.getMessage()
+    homes.owned.unlink()
+    homes.owned.parent.rmdir()
+    (tmp_path / "data").mkdir()
+    homes.owned.parent.symlink_to(tmp_path / "data")
+    assert miopen_db.owned_user_db_dir() == homes.owned and (tmp_path / "data" / "miopen").is_dir()
 
 
-def test_no_seeding_without_a_safe_db_dir(mi300x, homes, tmp_path, caplog):
-    """Neither the cache dir nor the temp dir is safe: MIOpen keeps its default dir, which gets
-    no table, and the warning says how to name a dir."""
-    homes.owned.parent.mkdir()
-    for d in (homes.owned.parent, tmp_path / "tmp"):
-        d.chmod(0o777)
+def test_no_seeding_without_m_star_s_db_dir(mi300x, homes, tmp_path, monkeypatch, caplog):
+    """M*'s dir refused (a symlink there): MIOpen keeps its default dir, which gets no table, and
+    the warning says how to name a dir."""
+    _rocm_start(monkeypatch)
+    homes.owned.parent.mkdir(parents=True)
+    homes.owned.symlink_to(tmp_path)
     _db(homes.miopen_default / "miopen" / f"gfx942130.{VERSION}.ufdb.txt", b"p9=ConvOdd:1,0,ConvOdd\n")
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) is None
+        assert miopen_db.prepare_user_db(torch.device("cuda", 0)) is None
     assert "MIOPEN_USER_DB_PATH" not in os.environ
-    assert not homes.owned.exists() and not homes.temp.exists()
     assert [r.levelname for r in caplog.records] == ["WARNING", "WARNING"]
-    assert "set MIOPEN_USER_DB_PATH to one" in caplog.records[1].getMessage()
+    assert "set MIOPEN_USER_DB_PATH to a dir of yours on a local filesystem" in caplog.records[1].getMessage()
     assert sorted(p.name for p in (homes.miopen_default / "miopen").iterdir()) == [f"gfx942130.{VERSION}.ufdb.txt"]
 
 
@@ -459,20 +177,19 @@ def test_no_seeding_without_a_safe_db_dir(mi300x, homes, tmp_path, caplog):
 def test_with_seeding_off_m_star_owns_no_user_db(homes, monkeypatch, off):
     monkeypatch.setenv(SEED_VAR, off)
     assert miopen_db.owned_user_db_dir() is None
-    assert miopen_db.user_db_env() == {}
     assert not homes.owned.exists()
 
 
-def test_a_rocm_process_gets_m_star_s_user_db(homes, monkeypatch):
-    """The conductor and each worker set it before their first device call (``Platform.process_env_defaults``)."""
-    from mstar import platforms
-
-    monkeypatch.setattr(torch.version, "hip", "7.2")
-    platforms.apply_process_env_defaults()
-    assert os.environ["MIOPEN_USER_DB_PATH"] == str(homes.owned)
-    monkeypatch.setenv("MIOPEN_USER_DB_PATH", "/theirs")
-    platforms.apply_process_env_defaults()
-    assert os.environ["MIOPEN_USER_DB_PATH"] == "/theirs"
+def test_prepare_user_db_is_the_one_setter_of_miopen_s_db_dir():
+    """MIOpen reads ``MIOPEN_USER_DB_PATH`` once, at its first db access: one setter, called before
+    a worker builds a node, so no other path (the platform's env defaults, once) names a dir."""
+    root = Path(miopen_db.__file__).resolve().parents[1]
+    naming = sorted(path.relative_to(root.parent).as_posix() for path in root.rglob("*.py")
+                    if re.search(r"""["']MIOPEN_USER_DB_PATH["']""", path.read_text()))
+    assert naming == ["mstar/kernels/miopen_db.py"]
+    setters = re.findall(r"""environ\[["']MIOPEN_USER_DB_PATH["']\]\s*=(?!=)|setdefault\(["']MIOPEN_USER_DB_PATH"""
+                         r"""|["']MIOPEN_USER_DB_PATH["']\s*:""", Path(miopen_db.__file__).read_text())
+    assert len(setters) == 1 and setters[0] in inspect.getsource(miopen_db.prepare_user_db)
 
 
 def test_only_a_known_local_filesystem_counts_as_local():
@@ -516,13 +233,34 @@ def _table(path, *lines):
 def test_merge_adds_only_the_problems_the_user_db_lacks(tmp_path):
     table = _table(tmp_path / "t.txt.gz", b"p1=ConvA:1,2\n", b"p2=ConvB:3\n", b"p3=ConvC:4\n")
     user = _db(tmp_path / "u.txt", b"p2=ConvMine:9\n")
-    assert merge_missing(table, user) == (2, 3)
+    assert merge_missing([table], user) == (2, 3)
     assert user.read_bytes() == b"p2=ConvMine:9\np1=ConvA:1,2\np3=ConvC:4\n"
     stamp = (tmp_path / "u.txt.time").read_text()
     assert 0 < int(stamp) <= time.monotonic_ns()  # MIOpen's cue to read the db again, on its clock
-    assert merge_missing(table, user) == (0, 3)
+    assert merge_missing([table], user) == (0, 3)
     assert user.read_bytes() == b"p2=ConvMine:9\np1=ConvA:1,2\np3=ConvC:4\n"
     assert (tmp_path / "u.txt.time").read_text() == stamp
+
+
+def test_merge_takes_the_first_table_s_record_of_a_problem(tmp_path):
+    first = _table(tmp_path / "1.txt.gz", b"p1=ConvMine:0.1\n", b"p3=ConvC:3\n")
+    second = _table(tmp_path / "2.txt.gz", b"p1=ConvShipped:0.2\n", b"p2=ConvB:2\n")
+    user = tmp_path / "u.txt"
+    assert merge_missing([first, second], user) == (3, 3)
+    assert user.read_bytes() == b"p1=ConvMine:0.1\np3=ConvC:3\np2=ConvB:2\n"
+
+
+def test_find_tables_come_from_each_kernel_table_dir(tmp_path, monkeypatch):
+    """``MSTAR_KERNEL_TABLES``'s dirs, then the package's: a table for another chip or MIOpen
+    build, or more problems for a shipped one, needs no edit to the installed package."""
+    name, other = f"gfx942130.{VERSION}", f"gfx950100.{VERSION}"
+    mine = _table(table_path(tmp_path / "mine", name), b"p1=a\n")
+    mine_other = _table(table_path(tmp_path / "mine", other), b"p1=a\n")
+    monkeypatch.setenv(kernel_table.TABLES_ENV, os.pathsep.join([str(tmp_path / "missing"), str(tmp_path / "mine")]))
+    assert miopen_db.find_tables(name) == [mine, table_path(kernel_table.TABLE_DIR, name)]
+    assert miopen_db.find_tables(other) == [mine_other]
+    monkeypatch.delenv(kernel_table.TABLES_ENV)
+    assert miopen_db.find_tables(other) == []
 
 
 def _mode(path):
@@ -532,7 +270,7 @@ def _mode(path):
 def test_merge_creates_the_user_db_and_ends_a_cut_line(tmp_path):
     table = _table(tmp_path / "t.txt.gz", b"p1=a\n", b"p2=b")
     fresh = tmp_path / "new" / "dir" / "u.txt"
-    assert merge_missing(table, fresh) == (2, 2)
+    assert merge_missing([table], fresh) == (2, 2)
     assert fresh.read_bytes() == b"p1=a\np2=b\n"
     lock = miopen_db.lock_path(fresh)
     assert lock == fresh.parent / "miopen-lockfiles" / "u.txt.lock" and lock.is_file()
@@ -540,7 +278,7 @@ def test_merge_creates_the_user_db_and_ends_a_cut_line(tmp_path):
     assert [_mode(fresh), _mode(lock), _mode(lock.parent)] == [0o666, 0o777, 0o777]
     assert sorted(p.name for p in fresh.parent.iterdir()) == ["miopen-lockfiles", "u.txt", "u.txt.time"]
     cut = _db(tmp_path / "cut.txt", b"p1=mine")
-    assert merge_missing(table, cut) == (1, 2)
+    assert merge_missing([table], cut) == (1, 2)
     assert cut.read_bytes() == b"p1=mine\np2=b\n"
 
 
@@ -554,7 +292,7 @@ def test_merge_keeps_the_modes_of_what_exists(tmp_path):
     modes = {user: 0o640, lock: 0o640, lock.parent: 0o750, stamp: 0o600}
     for path, mode in modes.items():
         path.chmod(mode)
-    assert merge_missing(table, user) == (1, 1)
+    assert merge_missing([table], user) == (1, 1)
     assert user.read_bytes() == b"p0=mine\np1=a\n" and int(stamp.read_text()) > 1
     assert {path: _mode(path) for path in modes} == modes
 
@@ -593,7 +331,7 @@ def test_merge_opens_and_replaces_only_regular_files(tmp_path, monkeypatch, name
 
     with monkeypatch.context() as m, pytest.raises(OSError, match="not a regular file"):
         m.setattr(os, "open", spy)
-        merge_missing(table, user)
+        merge_missing([table], user)
     assert opened == []   # refused on its type alone
     assert theirs.read_bytes() == b"theirs\n" and _mode(theirs) == 0o644
     assert sorted(p.name for p in theirs.parent.iterdir()) == ["f"]
@@ -617,7 +355,7 @@ def test_a_symlink_swapped_in_after_the_check_is_not_followed(tmp_path, monkeypa
         # the check sees the regular file that was there before the swap
         m.setattr(os, "stat", lambda path, *a, **kw: regular if _is(path, odd) else real_stat(path, *a, **kw))
         m.setattr(os, "lstat", lambda path, *a, **kw: regular if _is(path, odd) else real_lstat(path, *a, **kw))
-        merge_missing(table, user)
+        merge_missing([table], user)
     assert theirs.read_bytes() == b"theirs\n"
     assert odd.is_symlink() and not user.with_name("u.txt.time").exists()
 
@@ -629,7 +367,7 @@ def test_merge_takes_no_lock_through_a_symlinked_lock_dir(tmp_path):
     user.parent.mkdir()
     miopen_db.lock_path(user).parent.symlink_to(theirs.parent)
     with pytest.raises(OSError):
-        merge_missing(table, user)
+        merge_missing([table], user)
     assert sorted(p.name for p in theirs.parent.iterdir()) == ["f"]
     assert not user.exists()
 
@@ -673,10 +411,10 @@ def test_merge_replaces_only_this_user_s_own_files(tmp_path, monkeypatch, name, 
 
         monkeypatch.setattr(os, "getxattr", acl)
     with pytest.raises(miopen_db.ForeignFileError):
-        merge_missing(table, user)
+        merge_missing([table], user)
     assert user.read_bytes() == b"p0=mine\n" and stamp.read_bytes() == b"1"
     # with nothing to add, nothing is replaced, so nothing is refused
-    assert merge_missing(_table(tmp_path / "t0.txt.gz", b"p0=theirs\n"), user) == (0, 1)
+    assert merge_missing([_table(tmp_path / "t0.txt.gz", b"p0=theirs\n")], user) == (0, 1)
 
 
 def test_a_replaced_file_keeps_its_group(tmp_path):
@@ -690,7 +428,7 @@ def test_a_replaced_file_keeps_its_group(tmp_path):
     for path in (user, stamp):
         os.chown(path, -1, other)
         path.chmod(0o660)
-    assert merge_missing(table, user) == (1, 1)
+    assert merge_missing([table], user) == (1, 1)
     for path in (user, stamp):
         st = os.lstat(path)
         assert (st.st_gid, stat.S_IMODE(st.st_mode)) == (other, 0o660), path.name
@@ -702,7 +440,7 @@ def test_seeding_leaves_another_user_s_db_alone_and_says_so(mi300x, monkeypatch,
     uid = os.getuid()
     monkeypatch.setattr(os, "getuid", lambda: uid + 1)
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) is None
+        assert seed_user_db(0) is None
     assert user_db.read_bytes() == b"p1=ConvTheirs:0.3,0,ConvTheirs\n"
     (record,) = caplog.records
     assert record.levelname == "INFO" and f"user {uid} owns {user_db}" in record.getMessage()
@@ -762,7 +500,7 @@ def test_a_merge_deletes_what_a_killed_merge_left(tmp_path, monkeypatch):
         return unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "unlink", spy)
-    assert merge_missing(table, user) == (1, 1)
+    assert merge_missing([table], user) == (1, 1)
     assert sorted(unlinked) == sorted((path, [user]) for path in left)   # under the db's lock
     assert all(os.path.lexists(path) for path in kept)
     assert user.read_bytes() == b"p0=mine\np1=a\n"
@@ -783,11 +521,11 @@ def test_a_merge_cut_short_adds_nothing_and_the_next_one_adds_all(tmp_path, monk
 
     monkeypatch.setattr(miopen_db, "_publish", full_disk)
     with pytest.raises(OSError, match="No space"):
-        merge_missing(table, user)
+        merge_missing([table], user)
     assert user.read_bytes() == b"p0=mine\n"
     monkeypatch.setattr(miopen_db, "_publish", publish)
     t0 = time.monotonic_ns()
-    assert merge_missing(table, user) == (2, 2)
+    assert merge_missing([table], user) == (2, 2)
     assert user.read_bytes() == b"p0=mine\np1=a\np2=b\n"
     assert int(user.with_name("u.txt.time").read_text()) >= t0
 
@@ -821,7 +559,7 @@ def test_merge_waits_for_a_miopen_writing_the_db(tmp_path):
     writer = _writer(user, 0.5)
     try:
         # read after the writer let go: p1 is its record, so only p2 is added
-        assert merge_missing(table, user) == (1, 2)
+        assert merge_missing([table], user) == (1, 2)
     finally:
         writer.wait(timeout=30)
     assert user.read_bytes() == b"p1=mine\np2=b\n"
@@ -840,7 +578,8 @@ def test_a_lock_held_too_long_times_out(tmp_path):
 
 @pytest.fixture
 def mi300x(tmp_path, monkeypatch):
-    """A gfx942 with 304 CUs under MIOpen ``VERSION``, a table dir and a user db dir under tmp_path."""
+    """A gfx942 with 304 CUs under MIOpen ``VERSION``, a kernel-table dir under tmp_path with its
+    find table, the only dir searched, and a user db dir under tmp_path."""
     props = SimpleNamespace(gcnArchName="gfx942:sramecc+:xnack-", multi_processor_count=304)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: props)
     monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: VERSION)
@@ -849,30 +588,41 @@ def mi300x(tmp_path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("MIOPEN_USER_DB_PATH", str(tmp_path / "user"))
     tables = tmp_path / "tables"
-    _table(tables / f"gfx942130.{VERSION}.ufdb.txt.gz", b"p1=ConvA:0.1,0,ConvA\n", b"p2=ConvB:0.2,0,ConvB\n")
+    monkeypatch.setattr(miopen_db, "table_dirs", lambda: (tables,))
+    _table(table_path(tables, f"gfx942130.{VERSION}"), b"p1=ConvA:0.1,0,ConvA\n", b"p2=ConvB:0.2,0,ConvB\n")
     return SimpleNamespace(props=props, tables=tables, user=tmp_path / "user")
 
 
 def test_seeding_fills_the_file_miopen_reads(mi300x, caplog):
     user_db = _db(mi300x.user / f"gfx942130.{VERSION}.ufdb.txt", b"p1=ConvMine:0.3,0,ConvMine\n")
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) == (1, 2)
+        assert seed_user_db(0) == (1, 2)
     assert user_db.read_bytes() == b"p1=ConvMine:0.3,0,ConvMine\np2=ConvB:0.2,0,ConvB\n"
     assert sorted(p.name for p in mi300x.user.glob("*.txt")) == [user_db.name]
     (line,) = [r.getMessage() for r in caplog.records]
-    assert f"added 1 of the 2 records of the shipped gfx942130.{VERSION} table" in line
-    assert seed_user_db(0, mi300x.tables) == (0, 2)
+    assert f"added 1 of the 2 records of {table_path(mi300x.tables, f'gfx942130.{VERSION}')} to {user_db}" in line
+    assert seed_user_db(0) == (0, 2)
 
 
-def test_seeding_with_no_db_named_fills_m_star_s_own(mi300x, homes, monkeypatch):
-    """An engine built outside a worker, which set no ``MIOPEN_USER_DB_PATH``: the seeding sets it
-    for this process's MIOpen, which reads it at its first db access, and fills the db there."""
-    assert seed_user_db(0, mi300x.tables) == (2, 2)
+def test_a_start_with_no_db_named_fills_m_star_s_own(mi300x, homes, monkeypatch):
+    """No ``MIOPEN_USER_DB_PATH``: the start sets it for this process's MIOpen, which reads it at its
+    first db access, and the seeding fills the db there."""
+    _rocm_start(monkeypatch)
+    assert miopen_db.prepare_user_db(torch.device("cuda", 0)) is None
     assert os.environ["MIOPEN_USER_DB_PATH"] == str(homes.owned)
     seeded = (homes.owned / f"gfx942130.{VERSION}.ufdb.txt").read_bytes()
     assert seeded == b"p1=ConvA:0.1,0,ConvA\np2=ConvB:0.2,0,ConvB\n"
     assert not homes.miopen_default.exists()
     assert not mi300x.user.exists()
+
+
+def test_a_db_dir_the_user_named_is_kept(mi300x, homes, monkeypatch):
+    _rocm_start(monkeypatch)
+    monkeypatch.setenv("MIOPEN_USER_DB_PATH", str(mi300x.user))
+    assert miopen_db.prepare_user_db(torch.device("cuda", 0)) is None
+    assert os.environ["MIOPEN_USER_DB_PATH"] == str(mi300x.user) and not homes.owned.exists()
+    seeded = (mi300x.user / f"gfx942130.{VERSION}.ufdb.txt").read_bytes()
+    assert seeded == b"p1=ConvA:0.1,0,ConvA\np2=ConvB:0.2,0,ConvB\n"
 
 
 _NAME_300X = f"gfx942130.{VERSION}"
@@ -900,8 +650,9 @@ def test_the_first_start_in_m_star_s_dir_takes_over_miopen_s_former_dbs(mi300x, 
         return read_file(path)
 
     monkeypatch.setattr(miopen_db, "_read_file", read)
+    _in_m_star_s_dir(monkeypatch)
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) == (1, 2)
+        assert seed_user_db(0) == (1, 2)
     mine_find, mine_perf = homes.owned / find.name, homes.owned / perf.name
     assert mine_find.read_bytes() == b"p1=ConvMine:0.3,0,ConvMine\np9=ConvOdd:1,0,ConvOdd\np2=ConvB:0.2,0,ConvB\n"
     assert mine_perf.read_bytes() == b"p1=ConvMine:tuned\n"
@@ -912,7 +663,7 @@ def test_the_first_start_in_m_star_s_dir_takes_over_miopen_s_former_dbs(mi300x, 
     assert find.read_bytes() == b"p1=ConvMine:0.3,0,ConvMine\np9=ConvOdd:1,0,ConvOdd\n"
     assert sorted(p.name for p in find.parent.iterdir()) == sorted(["miopen-lockfiles", find.name, perf.name])
     _db(find, b"p1=ConvMine:0.3,0,ConvMine\np3=ConvLater:2,0,ConvLater\n")
-    assert seed_user_db(0, mi300x.tables) == (0, 2)
+    assert seed_user_db(0) == (0, 2)
     assert b"p3=" not in mine_find.read_bytes()
 
 
@@ -928,7 +679,9 @@ def test_miopen_s_former_dbs_are_taken_over_only_into_m_star_s_dir_and_only_this
     if case == "named dir":
         monkeypatch.setenv("MIOPEN_USER_DB_PATH", str(mi300x.user))
         db_dir = mi300x.user
-    elif case == "another user's":
+    else:
+        _in_m_star_s_dir(monkeypatch)
+    if case == "another user's":
         for path in (find, perf):
             _owned_by_another(monkeypatch, path)
         read_file = miopen_db._read_file
@@ -960,7 +713,7 @@ def test_miopen_s_former_dbs_are_taken_over_only_into_m_star_s_dir_and_only_this
 
         monkeypatch.setattr(miopen_db, "miopen_lock", busy)
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) == (2, 2)
+        assert seed_user_db(0) == (2, 2)
     assert (db_dir / find.name).read_bytes() == b"p1=ConvA:0.1,0,ConvA\np2=ConvB:0.2,0,ConvB\n"
     assert not (db_dir / perf.name).exists()
     assert case != "named dir" or not homes.owned.exists()   # M*'s dir isn't even made
@@ -981,8 +734,7 @@ def test_miopen_s_former_dbs_are_taken_over_only_into_m_star_s_dir_and_only_this
 def test_a_start_that_took_over_miopen_s_former_db_is_not_a_first_one(mi300x, homes, monkeypatch, caplog):
     """No table for this GPU, but MIOpen's former db for it: the start takes it over and gets no
     first-start warning, as its convs are recorded."""
-    monkeypatch.setattr(miopen_db, "_prepared", set())
-    monkeypatch.setattr(torch.version, "hip", "7.2")
+    _rocm_start(monkeypatch)
     mi300x.props.multi_processor_count = 80   # an MI308X, which gets no table
     name = f"gfx94250.{VERSION}"
     _db(homes.miopen_default / "miopen" / f"{name}.ufdb.txt", b"p1=ConvMine:0.3,0,ConvMine\n")
@@ -992,32 +744,26 @@ def test_a_start_that_took_over_miopen_s_former_db_is_not_a_first_one(mi300x, ho
     assert miopen_db.prepare_user_db(torch.device("cuda", 0)) == f"gfx942_38.{VERSION}"
 
 
-@pytest.mark.parametrize("where", ["the temp dir", "a symlink's dir"])
-def test_a_take_over_goes_to_m_star_s_dir_wherever_it_is(mi300x, homes, tmp_path, where):
-    """M*'s dir is the temp dir where the cache is refused, and the dir a symlink of this user's at
-    $XDG_CACHE_HOME/mstar names: the dir that MIOPEN_USER_DB_PATH names is M*'s all the same."""
+def test_a_take_over_goes_to_m_star_s_dir_through_a_symlinked_cache(mi300x, homes, tmp_path, monkeypatch):
+    """``$XDG_CACHE_HOME/mstar`` a symlink to a bigger disk: the dir MIOPEN_USER_DB_PATH names is
+    M*'s all the same."""
     find, perf = _default_dbs(homes)
-    if where == "the temp dir":
-        homes.owned.parent.mkdir()
-        homes.owned.parent.chmod(0o775)   # a group not this user's alone may write it
-        owned = homes.temp
-    else:
-        real = tmp_path / "data" / "mstar"
-        real.mkdir(parents=True)
-        for d in (real, real.parent):
-            d.chmod(0o755)
-        homes.owned.parent.symlink_to(real)
-        owned = real / "miopen"
-    assert seed_user_db(0, mi300x.tables) == (1, 2)
-    assert os.environ["MIOPEN_USER_DB_PATH"] == str(owned)
-    assert (owned / find.name).read_bytes() == find.read_bytes() + b"p2=ConvB:0.2,0,ConvB\n"
-    assert (owned / perf.name).read_bytes() == perf.read_bytes()
+    real = tmp_path / "data" / "mstar"
+    real.mkdir(parents=True)
+    homes.owned.parent.parent.mkdir()
+    homes.owned.parent.symlink_to(real)
+    _rocm_start(monkeypatch)
+    assert miopen_db.prepare_user_db(torch.device("cuda", 0)) is None
+    assert os.environ["MIOPEN_USER_DB_PATH"] == str(homes.owned)
+    assert (real / "miopen" / find.name).read_bytes() == find.read_bytes() + b"p2=ConvB:0.2,0,ConvB\n"
+    assert (real / "miopen" / perf.name).read_bytes() == perf.read_bytes()
 
 
 def test_a_take_over_another_start_made_meanwhile_is_left_alone(mi300x, homes, monkeypatch):
     """Two starts at once: the one that gets M*'s db's lock second finds the db there, and copies
     nothing into it."""
     find, perf = _default_dbs(homes)
+    _in_m_star_s_dir(monkeypatch)
     lock = miopen_db.miopen_lock
 
     @contextlib.contextmanager
@@ -1028,7 +774,7 @@ def test_a_take_over_another_start_made_meanwhile_is_left_alone(mi300x, homes, m
             yield
 
     monkeypatch.setattr(miopen_db, "miopen_lock", raced)
-    assert seed_user_db(0, mi300x.tables) == (2, 2)
+    assert seed_user_db(0) == (2, 2)
     assert (homes.owned / find.name).read_bytes() == (
         b"p5=ConvOther:1,0,ConvOther\np1=ConvA:0.1,0,ConvA\np2=ConvB:0.2,0,ConvB\n")
     assert (homes.owned / perf.name).read_bytes() == b"p5=ConvOther:1,0,ConvOther\n"
@@ -1037,7 +783,7 @@ def test_a_take_over_another_start_made_meanwhile_is_left_alone(mi300x, homes, m
 def test_seeding_off_adds_nothing(mi300x, monkeypatch, caplog):
     monkeypatch.setenv(SEED_VAR, "0")
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) is None
+        assert seed_user_db(0) is None
     assert not mi300x.user.exists()
     assert f"{SEED_VAR}=0" in caplog.text
 
@@ -1047,9 +793,9 @@ def test_a_build_whose_db_lock_is_not_known_is_not_seeded(mi300x, monkeypatch, c
     the wrong lock could lose a record MIOpen writes meanwhile."""
     other = "HIP.3_5_1_0123456789"
     monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: other)
-    _table(mi300x.tables / f"gfx942130.{other}.ufdb.txt.gz", b"p1=ConvA:0.1,0,ConvA\n")
+    _table(table_path(mi300x.tables, f"gfx942130.{other}"), b"p1=ConvA:0.1,0,ConvA\n")
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) is None
+        assert seed_user_db(0) is None
     assert not mi300x.user.exists()
     (record,) = caplog.records
     assert record.levelname == "WARNING" and f"where MIOpen {other} locks its db is not known" in record.getMessage()
@@ -1069,39 +815,39 @@ def test_a_start_without_a_table_changes_nothing(mi300x, monkeypatch, caplog, ch
     """And says so; a first start's warning comes once its nodes are built (``warn_untabled``)."""
     change(monkeypatch, mi300x.props)
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) is None
+        assert seed_user_db(0) is None
     assert not mi300x.user.exists()
     (record,) = caplog.records
-    assert f"no shipped find table for {wanted} (shipped: gfx942130.{VERSION})" in record.getMessage()
+    assert f"no find table for {wanted} (tables: gfx942130.{VERSION})" in record.getMessage()
     assert record.levelname == "INFO"
-    assert miopen_db.untabled_first_start(0, mi300x.tables) == wanted
+    assert miopen_db.untabled_first_start(0) == wanted
 
 
 def test_only_a_first_start_without_a_table_is_warned_about(mi300x, monkeypatch, caplog):
     """MIOpen's find records the first start's conv problems in its user db, which later starts read."""
-    assert miopen_db.untabled_first_start(0, mi300x.tables) is None   # a table matches
+    assert miopen_db.untabled_first_start(0) is None   # a table matches
     other = "HIP.3_5_2_cd957402"
     monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: other)
-    assert miopen_db.untabled_first_start(0, mi300x.tables) == f"gfx942130.{other}"
+    assert miopen_db.untabled_first_start(0) == f"gfx942130.{other}"
     monkeypatch.setenv(SEED_VAR, "0")
-    assert miopen_db.untabled_first_start(0, mi300x.tables) is None
+    assert miopen_db.untabled_first_start(0) is None
     monkeypatch.delenv(SEED_VAR)
     _db(mi300x.user / f"gfx942130.{other}.ufdb.txt", b"p1=ConvMine:0.3,0,ConvMine\n")
-    assert miopen_db.untabled_first_start(0, mi300x.tables) is None
+    assert miopen_db.untabled_first_start(0) is None
     monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: None)
     monkeypatch.setattr(miopen_db, "loaded_miopen", lambda: Path("/opt/libMIOpen.so"))
-    assert miopen_db.untabled_first_start(0, mi300x.tables) == "the MIOpen in /opt/libMIOpen.so"
+    assert miopen_db.untabled_first_start(0) == "the MIOpen in /opt/libMIOpen.so"
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
         miopen_db.warn_untabled(f"gfx942130.{other}")
     (record,) = caplog.records
-    assert record.levelname == "WARNING" and f"no shipped find table for gfx942130.{other}" in record.getMessage()
+    assert record.levelname == "WARNING" and f"no find table for gfx942130.{other}" in record.getMessage()
 
 
 def test_a_db_off_a_local_filesystem_is_not_seeded(mi300x, monkeypatch, caplog):
     """A POSIX lock there may not keep out MIOpen on other hosts, which also lock with a hard link."""
     monkeypatch.setattr(miopen_db, "_on_local_fs", lambda path: path != mi300x.user)
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) is None
+        assert seed_user_db(0) is None
     assert not mi300x.user.exists()
     (record,) = caplog.records
     assert record.levelname == "INFO" and "not on a local filesystem" in record.getMessage()
@@ -1110,8 +856,9 @@ def test_a_db_off_a_local_filesystem_is_not_seeded(mi300x, monkeypatch, caplog):
 def test_a_start_without_a_table_still_points_miopen_at_m_star_s_dir(mi300x, homes, monkeypatch):
     """A GPU no table is shipped for, under a build M* seeds: MIOpen's records go to M*'s dir all
     the same, where the next start finds them."""
+    _rocm_start(monkeypatch)
     mi300x.props.multi_processor_count = 80   # an MI308X
-    assert seed_user_db(0, mi300x.tables) is None
+    assert miopen_db.prepare_user_db(torch.device("cuda", 0)) == f"gfx94250.{VERSION}"
     assert os.environ["MIOPEN_USER_DB_PATH"] == str(homes.owned) and homes.owned.is_dir()
 
 
@@ -1120,17 +867,18 @@ def test_a_build_whose_db_lock_is_not_known_keeps_miopen_s_default_dir(mi300x, h
     its lock, so MIOpen keeps that dir, where a later start finds its records."""
     other = "HIP.3_5_1_0123456789"
     monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: other)
-    assert miopen_db.owned_user_db_dir() is None and miopen_db.user_db_env() == {}
-    assert seed_user_db(0, mi300x.tables) is None
+    assert miopen_db.owned_user_db_dir() is None
+    _rocm_start(monkeypatch)
+    assert miopen_db.prepare_user_db(torch.device("cuda", 0)) == f"gfx942130.{other}"
     assert "MIOPEN_USER_DB_PATH" not in os.environ and not homes.owned.exists()
-    assert miopen_db.untabled_first_start(0, mi300x.tables) == f"gfx942130.{other}"
+    assert miopen_db.untabled_first_start(0) == f"gfx942130.{other}"
     name = f"gfx942130.{other}.ufdb.txt"
     _db(homes.miopen_default / "miopen" / name, b"p1=ConvMine:0.3,0,ConvMine\n")
-    assert miopen_db.untabled_first_start(0, mi300x.tables) is None   # a later start
+    assert miopen_db.untabled_first_start(0) is None   # a later start
     # M*'s dir named by hand: still nothing taken over, under a lock this build may not take
     homes.owned.mkdir(mode=0o700, parents=True)
     monkeypatch.setenv("MIOPEN_USER_DB_PATH", str(homes.owned))
-    assert seed_user_db(0, mi300x.tables) is None
+    assert seed_user_db(0) is None
     assert list(homes.owned.iterdir()) == []
 
 
@@ -1147,24 +895,24 @@ def test_a_first_start_looks_for_miopen_s_db_where_miopen_keeps_it(mi300x, homes
     kept, unread = (tmp_path / "tmp", default) if networked else (default, tmp_path / "tmp")
     name = f"gfx942130.{build}.ufdb.txt"
     _db(unread / name, b"p1=ConvMine:0.3,0,ConvMine\n")
-    assert miopen_db.untabled_first_start(0, mi300x.tables) == f"gfx942130.{build}"
+    assert miopen_db.untabled_first_start(0) == f"gfx942130.{build}"
     _db(kept / name, b"p1=ConvMine:0.3,0,ConvMine\n")
-    assert miopen_db.untabled_first_start(0, mi300x.tables) is None   # a later start
+    assert miopen_db.untabled_first_start(0) is None   # a later start
 
 
 def test_an_unreadable_build_table_or_db_is_logged_not_raised(mi300x, monkeypatch, caplog):
     monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: None)
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) is None
+        assert seed_user_db(0) is None
     monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: VERSION)
     mi300x.user.write_text("a file where the dir should be")
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) is None
+        assert seed_user_db(0) is None
     mi300x.user.unlink()
-    table = mi300x.tables / f"gfx942130.{VERSION}.ufdb.txt.gz"
+    table = table_path(mi300x.tables, f"gfx942130.{VERSION}")
     table.write_bytes(table.read_bytes()[:-12])   # a cut download: gzip's EOFError
     with caplog.at_level(logging.INFO, logger=miopen_db.__name__):
-        assert seed_user_db(0, mi300x.tables) is None
+        assert seed_user_db(0) is None
     assert [r.levelname for r in caplog.records] == ["INFO", "WARNING", "WARNING"]
 
 
@@ -1174,7 +922,7 @@ _NAME = re.compile(
 
 
 def test_shipped_tables_are_well_formed():
-    files = sorted(TABLE_DIR.glob("*"))
+    files = sorted((kernel_table.TABLE_DIR / miopen_db.TABLE_SUBDIR).glob("*"))
     assert files, "no MIOpen table shipped"
     for path in files:
         assert _NAME.fullmatch(path.name), f"{path.name}: not a gzipped MIOpen find-db name"
@@ -1223,6 +971,26 @@ def test_the_table_script_starts_only_on_an_empty_db(tmp_path, monkeypatch, held
     monkeypatch.setattr(sys, "argv", ["miopen_table", "kokoro", "--db", str(tmp_path / "db"), "--out", str(tmp_path)])
     with pytest.raises(SystemExit, match="is not empty"):
         miopen_table.main()
+
+
+def test_the_table_script_writes_where_a_server_reads(tmp_path, monkeypatch):
+    """``--out DIR`` writes the table that ``MSTAR_KERNEL_TABLES=DIR`` serves, outside the package."""
+    from benchmark.kernels import miopen_table
+
+    name = f"gfx942130.{VERSION}"
+
+    def cold_start(model, db, *args):
+        _db(db / f"{name}.ufdb.txt", b"p1=ConvA:0.1,0,ConvA\n")
+        return 1.0
+
+    monkeypatch.setattr(miopen_table, "cold_start", cold_start)
+    monkeypatch.setattr(miopen_table, "db_name", lambda device: name)
+    monkeypatch.setattr(sys, "argv", ["miopen_table", "kokoro", "--out", str(tmp_path / "out")])
+    miopen_table.main()
+    monkeypatch.setenv(kernel_table.TABLES_ENV, str(tmp_path / "out"))
+    table = miopen_db.find_tables(name)[0]
+    assert table == table_path(tmp_path / "out", name)
+    assert gzip.decompress(table.read_bytes()) == b"p1=ConvA:0.1,0,ConvA\n"
 
 
 class _Node(torch.nn.Module):
@@ -1293,8 +1061,8 @@ def test_an_engine_given_built_nodes_prepares_miopen_s_db_first(monkeypatch):
 
 def test_miopen_s_db_is_prepared_once_and_only_on_a_rocm_gpu(mi300x, homes, monkeypatch):
     """The path first, so the seeding and the first-start check see M*'s dir, then once per db
-    and dir however many callers ask (a worker's build, then its engine's load). On NVIDIA (a
-    build without HIP) and CPU, nothing at all."""
+    however many callers ask (a worker's build, then its engine's load). On NVIDIA (a build
+    without HIP) and CPU, nothing at all."""
     seen = []
     monkeypatch.setattr(miopen_db, "_prepared", set())
     monkeypatch.setattr(miopen_db, "untabled_first_start",
@@ -1317,11 +1085,7 @@ def test_miopen_s_db_is_prepared_once_and_only_on_a_rocm_gpu(mi300x, homes, monk
     assert seen == [("seed", str(homes.owned)), ("untabled?", str(homes.owned))]
     assert miopen_db.prepare_user_db(torch.device("cuda", 0)) is None
     assert len(seen) == 2
-    # another db (another MIOpen build loaded, say) is prepared in its turn
+    # another db (another MIOpen build loaded, say) is prepared in its turn, in the same dir
     monkeypatch.setattr(miopen_db, "miopen_db_version", lambda: "HIP.3_5_2_cd957402")
     assert miopen_db.prepare_user_db(torch.device("cuda", 0)) == "gfx.X"
-    assert len(seen) == 4
-    # and so is the same db in another dir: an engine whose caller named one before its load
-    monkeypatch.setenv("MIOPEN_USER_DB_PATH", str(mi300x.user))
-    assert miopen_db.prepare_user_db(torch.device("cuda", 0)) == "gfx.X"
-    assert seen[4:] == [("seed", str(mi300x.user)), ("untabled?", str(mi300x.user))]
+    assert seen[2:] == [("seed", str(homes.owned)), ("untabled?", str(homes.owned))]
