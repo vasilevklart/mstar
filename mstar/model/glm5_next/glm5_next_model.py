@@ -468,9 +468,14 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         if input_ids.numel() > limit:
             media = ""
             if prompt_in is not None:
+                # an unset budget already shares what the rest leaves, so only a set one is worth lowering
+                lower = " or ".join(
+                    key for modality, key in (("image", "max_image_tokens"), (VIDEO, "max_video_tokens"))
+                    if self._media_budgets[modality] is not None
+                )
                 media = (
-                    f", {sum(prompt_in.pads.tokens)} of them image and video pads; send fewer or smaller images or "
-                    "a shorter video, or serve with a lower max_image_tokens or max_video_tokens"
+                    f", {sum(prompt_in.pads.tokens)} of them image and video pads; send less text, fewer images "
+                    f"or a shorter video{f', or serve with a lower {lower}' if lower else ''}"
                 )
             raise ValueError(
                 f"prompt is {input_ids.numel()} tokens; GLM-5.3-Flash is served "
@@ -542,7 +547,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         def render(parts: list[PromptPart], raw: dict[str, list[torch.Tensor]]) -> torch.Tensor:
             nonlocal share
             ids = self._media_prompt_ids(parts, raw, kwargs)
-            share = self._media_share(ids, sum(len(attachments) for attachments in raw.values()))
+            share = self._media_share(ids, {modality: len(attachments) for modality, attachments in raw.items()})
             return ids
 
         def sized(prepare):
@@ -559,14 +564,18 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         leaving the other half to the reply."""
         return min(self.config.context_limit // 2, self.config.prompt_limit)
 
-    def _media_share(self, ids: torch.Tensor, attachments: int) -> int:
-        """The most tokens each of a prompt's ``attachments`` takes where its modality sets no budget: an even
-        share of what the rest of the prompt leaves of `_media_half`, so the prompt leaves the other half to the
-        reply however many it holds. The rest is in ``ids``, rendered with one pad a run: the text, the template's
-        tokens, each attachment's two sentinels and a video's frame stamps. `_budget` raises a share under the
+    def _media_share(self, ids: torch.Tensor, attachments: Mapping[str, int]) -> int:
+        """The most tokens each of a prompt's attachments (``attachments``, a count per modality) takes where its
+        modality sets no budget: an even share of what the rest of the prompt leaves of `_media_half`, so the
+        prompt leaves the other half to the reply however many it holds. The rest is ``ids``, rendered with one
+        pad a run (the text, the template's tokens, each attachment's two sentinels and a video's frame stamps),
+        and each attachment of a modality that sets a budget, counted at it. `_budget` raises a share under the
         least an attachment resizes to."""
         pads = int((ids == self.vision_config.image_token_id).sum())
-        return (self._media_half - (ids.numel() - pads)) // max(attachments, 1)
+        budgets = {modality: self._media_budgets[modality] for modality in attachments}
+        rest = ids.numel() - pads + sum(n * (budgets[m] or 0) for m, n in attachments.items())
+        shared = sum(n for m, n in attachments.items() if budgets[m] is None)
+        return (self._media_half - rest) // max(shared, 1)
 
     def _media_prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], kwargs: dict,

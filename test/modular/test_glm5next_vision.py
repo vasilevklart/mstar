@@ -451,15 +451,16 @@ def test_budgets_cap_an_image_and_a_whole_video():
 
 
 def test_an_unset_budget_is_sized_per_prompt_and_one_past_the_prompt_is_refused():
-    """The shipped vision config sets no budget, so each prompt sizes its attachments (`_media_share`); one alone
-    with no text gets half the context window, 32 tokens of the reduced model's 64. A budget set past the tokens a
-    prompt holds would turn every attachment resized to it into a 400, so startup refuses it."""
+    """The shipped vision config sets no budget, so each prompt sizes its attachments (`_media_share`): a prompt of
+    one image and no text stays within half the context window, 32 tokens of the reduced model's 64. A budget set
+    past the tokens a prompt holds would turn every attachment resized to it into a 400, so startup refuses it."""
     import yaml
 
     serve = yaml.safe_load((Path(__file__).parents[2] / "configs" / "glm5_next_tp2_vision.yaml").read_text())
     assert Glm5NextModel("x", **serve["model_kwargs"])._media_budgets == {"image": None, VIDEO: None}
     # an image of 600 tokens at the processor's own 8000
-    assert sum(_model()._image_intake(_image(560, 840, 6), {}).tokens) <= 32
+    out = _model().process_prompt(None, ["image"], ["text"], {"image_inputs": [_image(560, 840, 6)]})
+    assert out.metadata[PROMPT_LEN] <= 32
     # the prompt leaves two decode steps of the window free, an MTP step's k + 1 tokens each
     for k, room in ((0, 2046), (3, 2040)):
         fits = Glm5NextModel("x", vision=True, mtp_num_draft_tokens=k, max_image_tokens=room, max_video_tokens=room)
@@ -469,9 +470,9 @@ def test_an_unset_budget_is_sized_per_prompt_and_one_past_the_prompt_is_refused(
                 Glm5NextModel("x", vision=True, mtp_num_draft_tokens=k, **{key: room + 1})
 
 
-def _full_model() -> Glm5NextModel:
+def _full_model(**kwargs) -> Glm5NextModel:
     """The shipped model's 2048-token window, with the stand-in tokenizer writing its vision tokens' ids."""
-    model = Glm5NextModel("x", vision=True)
+    model = Glm5NextModel("x", vision=True, **kwargs)
     v = model.vision_config
     model._tokenizer = _Tokenizer({
         **SPECIAL, "<|image|>": v.image_token_id, "<|begin_of_image|>": v.image_start_token_id,
@@ -499,6 +500,27 @@ def test_a_prompts_attachments_share_half_the_window():
         assert out.metadata[PROMPT_LEN] <= 1024 and len(tokens) == len(images)
         # each close to its share, not cut to the processors' floor
         assert min(tokens) >= 900 // len(images), tokens
+
+
+def test_a_set_budget_counts_against_the_others_share():
+    """A photo under a set `max_image_tokens` takes up to it, so a video beside it with no budget shares only what
+    the photo leaves of half the window, and the prompt still leaves the other half to the reply."""
+    from transformers.models.glm5_next.video_processing_glm5_next import Glm5NextVideoProcessor
+
+    model = _full_model(max_image_tokens=600)
+    model._video_processor = Glm5NextVideoProcessor()
+    meta = {"total_num_frames": 4, "fps": 2.0, "width": 448, "height": 448, "duration": 2.0,
+            "video_backend": "torchcodec", "frames_indices": [0, 1, 2, 3]}
+    torch.manual_seed(11)
+    video = torch.randint(0, 256, (4, 3, 448, 448), dtype=torch.uint8)  # 2 groups of 256 tokens unresized
+    parts = [PromptPart(modality="image", index=0, role="user"), PromptPart(modality=VIDEO, index=0, role="user"),
+             PromptPart(modality=TEXT, text="?", role="user")]
+    out = model.process_prompt(
+        "?", ["image", VIDEO, TEXT], ["text"], {"image_inputs": [_image(1080, 1920, 8)], "video_inputs": [video]},
+        prompt_parts=parts, input_metadata={"video_inputs": [meta]},
+    )
+    photo, *groups = out.metadata[MEDIA_LAYOUT]["tokens"]
+    assert 500 < photo <= 600 and len(groups) == 2 and out.metadata[PROMPT_LEN] <= 1024
 
 
 def test_a_long_video_takes_a_token_for_each_frame_group_past_its_share():
