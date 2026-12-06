@@ -14,7 +14,7 @@ import ctypes
 import inspect
 import sys
 from contextlib import contextmanager
-from functools import partial
+from functools import cache, partial
 from types import SimpleNamespace
 
 sys.path.insert(0, ".")
@@ -447,18 +447,20 @@ def test_a_throwaway_capture_frees_its_memory_pass_or_fail(forward, monkeypatch)
     assert torch.cuda.memory_reserved(device) == reserved, "a throwaway capture must hand back all it took"
 
 
-@requires_cuda
-@pytest.mark.gpu_exclusive
-@pytest.mark.xfail(
-    not current_platform.is_cuda(), strict=True, raises=AssertionError,
-    reason="sizing measures a graph's executable memory through libcuda and counts it only on CUDA "
-           "(`_capture_thrown_away`), so the capture plan leaves it out on ROCm: a plan gap, issue to file")
-def test_graphs_take_no_more_executable_memory_than_sizing_counts():
-    """A graph's executable memory is outside the allocator, so no pool shows
-    it. On Qwen3-Omni, 162 graphs held 724 MiB beyond their pools, and capture
-    ended with less free memory than the largest eager step. The plan credits
-    a walk's graphs with what its copies held, so once the copies are released
-    the graphs must reuse at least that."""
+class UncountedExecutableMemoryError(AssertionError):
+    """Graphs took executable memory outside their pool, and sizing counted none of it."""
+
+
+@cache
+def _sixteen_graphs():
+    """A graph of 4096 adds, sized as a runner sizes a walk's first graph, then captured 8 times
+    while the measured copies are held and 8 more after they are released, as a runner captures:
+    what sizing counted for one graph, the copies, and what each 8 took outside their pool.
+
+    Once per process, for both tests that read it: the driver keeps a destroyed graph's
+    executable memory to reuse, so a second run starts from the first's and measures otherwise
+    (on an H200, copies holding more than 8 graphs take). Called in a test's body, not from a
+    module fixture, so it measures under the test's ``gpu_exclusive`` lock (`_gpu_neighbours`)."""
     device = torch.device("cuda")
     x = torch.zeros(8, device=device)
 
@@ -485,10 +487,38 @@ def test_graphs_take_no_more_executable_memory_than_sizing_counts():
     graphs += [capture(pool=pool) for _ in range(8)]
     fresh = free - torch.cuda.mem_get_info()[0] - (torch.cuda.memory_reserved() - reserved)
     del graphs
+    return memory, measured, executable, fresh
 
+
+@requires_cuda
+@pytest.mark.gpu_exclusive
+@pytest.mark.xfail(
+    not current_platform.is_cuda(), strict=True, raises=UncountedExecutableMemoryError,
+    reason="sizing measures a graph's executable memory through libcuda and counts it only on CUDA "
+           "(`_capture_thrown_away`), so the capture plan leaves it out on ROCm: a plan gap, issue to file")
+def test_graphs_take_no_more_executable_memory_than_sizing_counts():
+    """A graph's executable memory is outside the allocator, so no pool shows
+    it. On Qwen3-Omni, 162 graphs held 724 MiB beyond their pools, and capture
+    ended with less free memory than the largest eager step. Sizing counts
+    what a walk's first graph takes, for each of its graphs."""
+    memory, _, executable, _ = _sixteen_graphs()
+    if executable > 0 and memory.outside == 0:
+        raise UncountedExecutableMemoryError(
+            f"8 graphs took {executable / _MIB:.0f} MiB outside their pool, sizing counted 0")
     assert 0.75 * 8 * memory.outside <= executable <= 8 * memory.outside, (
         f"8 graphs took {executable / _MIB:.0f} MiB outside their pool, sizing counted {8 * memory.outside / _MIB:.0f}"
     )
+
+
+@requires_cuda
+@pytest.mark.gpu_exclusive
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="sizing holds copies of a graph only where it measures them, through libcuda (`ExecutableMemory`)")
+def test_graphs_captured_after_the_copies_are_released_reuse_their_memory():
+    """The plan credits a walk's graphs with what its copies held, so once the
+    copies are released the graphs must reuse at least that."""
+    memory, measured, _, fresh = _sixteen_graphs()
     assert 0 < measured.held and fresh <= 8 * memory.outside - measured.held, (
         f"8 graphs took {fresh / _MIB:.0f} MiB of new memory, the plan expected "
         f"{(8 * memory.outside - measured.held) / _MIB:.0f}"
