@@ -135,12 +135,43 @@ def test_a_bucket_a_resource_refuses_runs_eagerly_while_the_rest_of_its_config_c
 
 @pytest.mark.parametrize("piecewise", [False, True])
 @pytest.mark.parametrize("batch_sizes", [(1, 2), (1, 2, 2)])
-def test_a_config_whose_every_bucket_a_resource_refuses_is_dropped_whole(caplog, piecewise, batch_sizes):
-    """A resource that refuses every bucket of a config, one by one, refuses the config: it is dropped with the
-    error a resource that can't capture at all gets, asked over one step, and nothing is built or warmed up for it.
-    A batch size listed twice is one bucket, so it doesn't keep the config."""
+def test_a_config_whose_every_bucket_a_resource_refuses_still_warms_up_and_caps_its_batch(
+    caplog, piecewise, batch_sizes,
+):
+    """A resource that takes the config's step but refuses each of its buckets (GDN at
+    ``max_captured_prefill_tokens: 0``, which refuses every prefill bucket) leaves the config whole, as one
+    refused bucket does: every bucket keeps its buffers and is warmed up, so its eager peak is sized, and runs
+    eagerly, with one warning and no error, and the config still caps its walk's batch at what was sized. A batch
+    size listed twice is one bucket."""
     resource = make_resource(can_capture_step=lambda step, spec=None: spec is None)
-    runner, declare, step_runner = _runner(resource, piecewise, batch_sizes)
+    runner, _, step_runner = _runner(resource, piecewise, batch_sizes)
+
+    with caplog.at_level("WARNING", logger="mstar.engine.accelerator_graph_runner"):
+        specs = runner.prepare_for_capture()
+
+    step_runner.build_accelerator_graph_buffers.assert_called_once()
+    logs = _runner_logs(caplog)
+    assert len(logs) == 1 and logs[0][0] == "WARNING", logs
+    what = "shapes eagerly, (bs, total_tokens) [(1, 4), (2, 8)]" if piecewise else (
+        "buckets eagerly, (bs, tokens) [(2, 2), (1, 1)]"
+    )
+    assert f"runs 2 of its 2 {what}: resources cannot capture them: ['attention']" in logs[0][1], logs
+    if piecewise:
+        assert {(shape.bs, shape.total_tokens) for shape in specs} == {(1, 4), (2, 8)}
+        assert runner._refused == {(1, 4), (2, 8)} and not runner.dropped_shapes
+    else:
+        assert {spec.bucket.bs for spec in specs} == {1, 2}
+        assert {bucket.bs for bucket in runner._refused} == {1, 2} and not runner.dropped_buckets
+        assert runner.max_batch_size_for("decode") == 2 and runner.captures_walk("decode")
+
+
+@pytest.mark.parametrize("piecewise", [False, True])
+def test_a_config_whose_step_a_resource_refuses_is_dropped_whole(caplog, piecewise):
+    """A resource that refuses the config's step itself (KDA's prefill on the torch reference) refuses the config,
+    whatever it would say of each bucket: it is dropped with one error, asked over one step, and nothing is built
+    or warmed up for it, nor does it cap its walk's batch."""
+    resource = make_resource(can_capture_step=lambda step, spec=None: spec is not None)
+    runner, declare, step_runner = _runner(resource, piecewise)
 
     with caplog.at_level("WARNING", logger="mstar.engine.accelerator_graph_runner"):
         assert not runner.prepare_for_capture()

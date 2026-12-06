@@ -1332,8 +1332,9 @@ The spec types are:
        capture bucket larger than ``max_captured_prefill_tokens`` (512 by default), which
        runs eagerly while the config's other buckets capture; smaller ones capture a
        sequential kernel whose cost grows with the longest row. A config whose every bucket
-       is refused is dropped as KDA's is: nothing of it is captured or warmed up, and it no
-       longer caps its walk's batch.
+       is refused (``max_captured_prefill_tokens: 0`` refuses every prefill bucket) is not
+       dropped as KDA's is: its buckets are still warmed up, so their eager peak is sized,
+       and it still caps its walk's batch.
    * - ``LoraSpec`` (built from ``lora_roots``)
      - Per-request LoRA adapters on the node's LoRA-capable linears: a pool of device
        slots, a pinned host tier, and the per-step addressing a LoRA kernel reads.
