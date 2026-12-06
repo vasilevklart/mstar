@@ -32,6 +32,21 @@ def reference_attention(q, k, v, causal=True, window_left=-1):
     return torch.einsum("htl,lhd->thd", torch.softmax(scores, dim=-1), v), torch.logsumexp(scores, -1).T
 
 
+def cpu_reference_specs(specs: dict) -> dict:
+    """``specs``, a node's by key, with every ragged attention set to run on the reference: in fp32,
+    the CPU math's dtype, on the FlashInfer backend, with a 1 MiB workspace. The backend is named
+    because ``AUTO`` follows the platform, not the device: on ROCm it is AITER's GPU kernel even for
+    a CPU device, which refuses the CPU tensors."""
+    from mstar.engine.resources import RaggedAttentionConfig
+    from mstar.engine.resources.attn.ragged.config import RaggedAttnBackend
+
+    for spec in specs.values():
+        if isinstance(getattr(spec, "config", None), RaggedAttentionConfig):
+            spec.config.dtype, spec.config.workspace_mb = torch.float32, 1
+            spec.config.backend = RaggedAttnBackend.FLASHINFER
+    return specs
+
+
 def reference_flashinfer() -> types.ModuleType:
     """FlashInfer's paged prefill/decode and ragged wrappers, with their lse bases and the paged
     ones' ``window_left``. A paged plan

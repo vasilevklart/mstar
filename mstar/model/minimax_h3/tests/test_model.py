@@ -515,7 +515,6 @@ def _sp_resources(model: H3Model, keys, group) -> dict:
     import sys
 
     from mstar.distributed.communication import CommGroup, JointGroups
-    from mstar.engine.resources import RaggedAttentionConfig
     from mstar.engine.resources.base import EngineResourceInfo, build_resource
     from mstar.engine.resources.spec import resolve_spec_dependencies
 
@@ -527,15 +526,13 @@ def _sp_resources(model: H3Model, keys, group) -> dict:
     sys.modules["flashinfer"] = helper.reference_flashinfer()
     from mstar.engine.state.adapters import node_resources
 
-    specs = resolve_spec_dependencies(node_resources(model))
+    specs = helper.cpu_reference_specs(resolve_spec_dependencies(node_resources(model)))
     info = EngineResourceInfo(
         device=torch.device("cpu"), compute_dtype=torch.float32,
         joint_comm_group=JointGroups(tp_group=CommGroup.trivial(), sp_group=group, instance=group),
     )
     res = {}
     for key in keys:
-        if isinstance(getattr(specs[key], "config", None), RaggedAttentionConfig):
-            specs[key].config.dtype, specs[key].config.workspace_mb = torch.float32, 1
         deps = {dep: specs[dep] for dep in specs[key].depends_on()}
         res[key] = build_resource(specs[key], dataclasses.replace(info, dependencies=deps))
     for key in keys:
