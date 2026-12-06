@@ -1838,13 +1838,24 @@ Chatterbox notes
   (one graph per rows x frames x steps; the estimator's hundreds of tiny
   kernels per Euler step make the eager solve launch-bound, 170 ms vs 45 ms
   for one row on an H100), the token encoder (per rows x token bucket) and
-  the HiFT vocoder up to its output spectrum (per exact chunk length, its
-  excitation noise drawn outside the graph in the reference's order; the
-  inverse STFT runs eagerly since ``torch.istft`` synchronises). Rows are
-  padded to the powers
+  the HiFT vocoder up to its output spectrum (its excitation noise drawn
+  outside the graph in the reference's order; the inverse STFT runs eagerly
+  since ``torch.istft`` synchronises). The vocoder pads each chunk's mel to
+  a multiple of ``s3gen_vocoder_frame_bucket`` (64) frames, the step doubling
+  every octave past 16 steps, and masks each conv past the chunk's frames, so
+  an utterance's last chunk, whose length is its own, replays a graph too
+  (exact to float rounding; ``0`` keys on the exact length and leaves last
+  chunks eager, which on ROCm meant a MIOpen find for each new conv shape). A
+  call longer than the longest streamed chunk (414 frames, 420 on Turbo,
+  about 8 s), such as a longer unstreamed utterance, runs eagerly at its own
+  length, so the vocoder holds at most 14 graphs (7 buckets, with and
+  without a cache; 0.6 GiB on an H200, about 1.2 GiB allocated and 1.45 GiB
+  reserved on an MI300X), outside the memory the capture plan budgets.
+  Rows are padded to the powers
   of two up to ``s3gen_max_batch_size`` (8) and frames to
-  ``s3gen_frame_bucket`` (64); the built-in voice's chunk shapes are captured
-  at startup, other shapes on first use; ``s3gen_graph_stages`` (default
+  ``s3gen_frame_bucket`` (64); the built-in voice's flow-solve shapes are
+  captured at startup, other shapes and every vocoder bucket on first use;
+  ``s3gen_graph_stages`` (default
   ``solve,encoder,vocoder``) picks the stages. The flow estimator runs in
   ``s3gen_estimator_dtype`` float16 by default with the Euler state in
   float32 (within 0.02-0.15 of the float32 log-mel; ``bfloat16`` is as fast

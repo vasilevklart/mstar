@@ -20,6 +20,7 @@ pytest.importorskip("chatterbox.models")
 from safetensors.torch import load_file  # noqa: E402
 
 from mstar.model.chatterbox.components.s3gen import ReferenceConditioning, S3Gen  # noqa: E402
+from mstar.model.chatterbox.components.s3gen_graphs import VOCODER_FRAME_BUCKET, vocoder_bucket  # noqa: E402
 from mstar.model.chatterbox.config import S3GenConfig  # noqa: E402
 from mstar.model.chatterbox.loader import iter_weights, resolve_snapshot  # noqa: E402
 
@@ -328,6 +329,10 @@ def test_graphed_solve_matches_eager_on_cuda(pair):
         rows.append(FlowRow(tokens=toks, ref=gref, finalize=final, noise=noise))
     eager = gpu.tokens_to_mel_rows(rows, n_timesteps=n_steps, frame_bucket=64)
     wav_eager = gpu.mel_to_wav(eager[0], generator=torch.Generator(device="cuda").manual_seed(8))
+    # 65 frames, off every vocoder bucket (multiples of the default step): padding and its masks under test
+    cut = eager[0][..., :65]
+    assert eager[0].shape[-1] > 65 and 65 % VOCODER_FRAME_BUCKET
+    wav_cut_eager = gpu.mel_to_wav(cut, generator=torch.Generator(device="cuda").manual_seed(8))
     solver = gpu.enable_graphs(rows=(1, 2, 4))  # solve, encoder and vocoder graphs
     graphed = gpu.tokens_to_mel_rows(rows, n_timesteps=n_steps, frame_bucket=64)
     again = gpu.tokens_to_mel_rows(rows, n_timesteps=n_steps, frame_bucket=64)
@@ -341,16 +346,15 @@ def test_graphed_solve_matches_eager_on_cuda(pair):
         print(f"[{variant}] graphed vs eager: max {diff:.3e}, log-mel corr {corr:.6f}")
         assert diff < 2e-2 and corr > 0.99999
         assert torch.equal(b, c), "a replay must be deterministic"
-    # the vocoder captures a length on its second use (one-off final-chunk lengths stay eager)
-    wav_first = gpu.mel_to_wav(eager[0], generator=torch.Generator(device="cuda").manual_seed(8))
-    # eager on first sight; cuDNN may pick another algorithm than the run above, so a tolerance rather than equality
-    assert gpu.vocoder_graphs.captures == 0
-    assert (wav_first - wav_eager).abs().max().item() < 1e-3
-    wav_graphed = gpu.mel_to_wav(eager[0], generator=torch.Generator(device="cuda").manual_seed(8))
-    assert gpu.vocoder_graphs.captures == 1 and gpu.vocoder_graphs.replays == 1
-    wav_diff = (wav_eager - wav_graphed).abs().max().item()
-    print(f"[{variant}] graphed vocoder vs eager: max {wav_diff:.3e}")
-    assert wav_diff < 1e-3
+    # the vocoder pads each call to its frame bucket, masked, and captures a bucket on first use;
+    # cuDNN may pick other algorithms than the eager runs above, so a tolerance rather than equality
+    buckets = {vocoder_bucket(mel.shape[-1], gpu.vocoder_graphs.frame_bucket) for mel in (eager[0], cut)}
+    for mel, want in ((eager[0], wav_eager), (cut, wav_cut_eager)):
+        wav_graphed = gpu.mel_to_wav(mel, generator=torch.Generator(device="cuda").manual_seed(8))
+        wav_diff = (want - wav_graphed).abs().max().item()
+        print(f"[{variant}] graphed vocoder vs eager at {mel.shape[-1]} frames: max {wav_diff:.3e}")
+        assert wav_graphed.shape == want.shape and wav_diff < 1e-3
+    assert gpu.vocoder_graphs.captures == len(buckets) and gpu.vocoder_graphs.replays == 2
 
 
 def test_embed_reference_matches(pair):

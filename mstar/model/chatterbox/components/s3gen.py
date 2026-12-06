@@ -30,7 +30,12 @@ from torch import nn
 from mstar.model.chatterbox.components.audio_frontend import kaldi_fbank_80
 from mstar.model.chatterbox.components.s3gen_cfm import CausalConditionalCFM, ConditionalDecoder
 from mstar.model.chatterbox.components.s3gen_flow import FlowTokenEncoder
-from mstar.model.chatterbox.components.s3gen_graphs import EncoderGraphs, SolveGraphs, VocoderGraphs
+from mstar.model.chatterbox.components.s3gen_graphs import (
+    VOCODER_FRAME_BUCKET,
+    EncoderGraphs,
+    SolveGraphs,
+    VocoderGraphs,
+)
 from mstar.model.chatterbox.components.s3gen_hift import HiFTGenerator, HiFTNoise
 from mstar.model.chatterbox.components.s3gen_xvector import CAMPPlus
 from mstar.model.chatterbox.config import S3GenConfig
@@ -122,17 +127,25 @@ class S3Gen(nn.Module):
     def enable_graphs(
         self, rows: Sequence[int] = (1, 2, 4, 8), max_graphs: int = 64, *,
         stages: Sequence[str] = ("solve", "encoder", "vocoder"), token_bucket: int = 32,
+        vocoder_frame_bucket: int = VOCODER_FRAME_BUCKET, vocoder_max_frames: int | None = None,
     ) -> "SolveGraphs | None":
         """Replay the flow solve (one graph per rows x frames x steps), the
-        token encoder (per rows x token bucket) and the vocoder (per exact
-        length) from CUDA graphs; ``stages`` picks which."""
+        token encoder (per rows x token bucket) and the vocoder (per frame
+        bucket, ``vocoder_bucket``, up to ``vocoder_max_frames``, None for no
+        cap; bucket 0 = per exact length) from CUDA graphs; ``stages`` picks
+        which."""
         self.solver = SolveGraphs(self.solve, rows=rows, max_graphs=max_graphs) if "solve" in stages else None
         self.encoder_graphs = (
             EncoderGraphs(self.flow_encoder, rows=rows, token_bucket=token_bucket, max_graphs=max_graphs)
             if "encoder" in stages else None
         )
+        hift = self.config.hift
         self.vocoder_graphs = (
-            VocoderGraphs(self.vocoder.spectrum, max_graphs=2 * max_graphs) if "vocoder" in stages else None
+            VocoderGraphs(
+                self.vocoder.spectrum, max_graphs=2 * max_graphs, frame_bucket=vocoder_frame_bucket,
+                max_frames=vocoder_max_frames, samples_per_frame=hift.upsample_factor, hop=hift.istft_hop_len,
+            )
+            if "vocoder" in stages else None
         )
         return self.solver
 

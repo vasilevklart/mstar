@@ -462,8 +462,22 @@ class ChatterboxConfig:
     # others on first use. Off = the eager reference path.
     s3gen_graphs: bool = True
     # Which S3Gen stages the graphs cover: the flow solve, the token encoder
-    # (rows and tokens padded to the bucket) and the vocoder (exact lengths).
+    # (rows and tokens padded to the bucket) and the vocoder (frames padded to
+    # ``s3gen_vocoder_frame_bucket``).
     s3gen_graph_stages: str = "solve,encoder,vocoder"
+    # Pad the vocoder's mel to a multiple of this many frames, a power of two
+    # (of twice that past 16 x it, doubling every octave: ``vocoder_bucket``),
+    # masked, so its graphs serve every streamed chunk, an utterance's last one
+    # included, each bucket captured on first use. Up to the longest streamed
+    # chunk (about 8 s) that is 7 buckets at 64, so at most 14 graphs (with
+    # and without a cache), whose memory sits outside the capture plan (0.6
+    # GiB all told on an H200, about 1.2 GiB allocated and 1.45 GiB reserved
+    # on an MI300X; at 16 the H200's was 1.2 GiB, for no faster c8); a
+    # longer call, such as a longer unstreamed utterance, runs eagerly at its
+    # own length. 0 = one graph per exact length, captured on its second use,
+    # which leaves each last chunk to the eager vocoder, where a new length
+    # searches its conv algorithms again (MIOpen's find on ROCm).
+    s3gen_vocoder_frame_bucket: int = 64
     # Precision of the flow estimator ("float32", "bfloat16", "float16"); the
     # Euler state and update stay in float32. float16 runs the estimator 2.5x
     # faster than float32 under a graph and stays within 0.02-0.15 of the

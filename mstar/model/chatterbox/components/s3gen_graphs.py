@@ -15,7 +15,7 @@ concurrently and every static input and output stays allocated, so no replay
 can write into another graph's memory), and an eager fallback off the GPU
 or after a failed capture. The subclasses decide the shape key: the solve
 pads request rows to a captured row count, the encoder pads rows and tokens
-to a bucket, the vocoder runs one request at its exact length.
+to a bucket, the vocoder pads one request's frames to a bucket.
 """
 
 from __future__ import annotations
@@ -309,27 +309,89 @@ class EncoderGraphs(ShapeGraphs):
         return self.run({"tokens": tokens, "lens": lens})
 
 
+# The vocoder's default frame step (``ChatterboxConfig.s3gen_vocoder_frame_bucket``):
+# 7 buckets up to the longest streamed chunk, so at most 14 graphs with and without
+# a cache, each holding its own GPU memory outside the engine's capture plan.
+VOCODER_FRAME_BUCKET = 64
+
+
+def vocoder_bucket(frames: int, step: int) -> int:
+    """The padded frame count a ``frames``-frame vocoder call replays at: a
+    multiple of ``step`` (a power of two) up to ``16 * step`` frames, then of a
+    step that doubles every octave, so padding costs at most an eighth past
+    there and a few dozen buckets cover every chunk length."""
+    unit = max(step, 1 << max(0, (frames - 1).bit_length() - 4))
+    return -(-frames // unit) * unit
+
+
 class VocoderGraphs(ShapeGraphs):
-    """One graph per exact ``(frames, with cache)`` for the HiFT vocoder up to
+    """One graph per ``(frame bucket, with cache)`` for the HiFT vocoder up to
     its output spectrum (``HiFTGenerator.spectrum``); the inverse STFT runs
     eagerly behind the replay because ``torch.istft`` synchronises.
 
-    The vocoder runs one request at a time behind its own excitation cache,
-    so nothing is padded: the mel's frame count and whether a cache is
-    present make the key. The excitation noise is drawn outside (see
-    ``HiFTGenerator.draw_noise``) and comes in as a tensor input.
+    The vocoder runs one request at a time behind its own excitation cache.
+    The mel and the excitation noise are zero-padded to the frame bucket
+    (``vocoder_bucket``) and the valid frame count goes in as a tensor, which
+    ``spectrum`` masks every conv past, so the trimmed result is the
+    exact-length one and an utterance's last chunk, whose length is its own,
+    replays a graph instead of running eagerly. Eagerly each new conv shape is
+    a search for its algorithms (MIOpen's find, on ROCm) and launches hundreds
+    of small kernels. A call past ``max_frames`` (None: no cap) runs eagerly
+    at its own length: past the longest streamed chunk that is a long
+    unstreamed utterance, whose length rarely recurs and whose graph would
+    hold buffers its size for good. ``frame_bucket=0`` keys on the exact frame
+    count instead, capturing a length on its second use. The excitation noise
+    is drawn outside (see ``HiFTGenerator.draw_noise``) and comes in as a
+    tensor input.
     """
 
     def __init__(
-        self, spectrum: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]], *, max_graphs: int = 128,
-        capture_after: int = 2,
+        self, spectrum: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]], *,
+        samples_per_frame: int, hop: int, max_graphs: int = 128, frame_bucket: int = VOCODER_FRAME_BUCKET,
+        max_frames: int | None = None,
     ):
-        def fn(tensors: Tensors, extra: tuple) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            return tuple(spectrum(tensors["mel"], tensors["phase"], tensors["harmonic"], tensors.get("cache")))
+        if frame_bucket < 0 or frame_bucket & (frame_bucket - 1):
+            raise ValueError("frame_bucket must be 0 (exact lengths) or a power of two")
+        self.frame_bucket = int(frame_bucket)
+        self.max_frames = max_frames
+        self.samples_per_frame = int(samples_per_frame)
+        self.hop = int(hop)
 
-        # the ramp's chunk lengths recur across requests and get captured on
-        # their second use; a final chunk's length is usually unique and stays eager
-        super().__init__(fn, max_graphs=max_graphs, capture_after=capture_after)
+        def fn(tensors: Tensors, extra: tuple) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return tuple(spectrum(
+                tensors["mel"], tensors["phase"], tensors["harmonic"], tensors.get("cache"), tensors.get("frames"),
+            ))
+
+        # exact lengths: the ramp's chunk lengths recur across requests and get
+        # captured on their second use; a final chunk's length is usually unique
+        # and stays eager. Buckets recur, so they are captured on first use.
+        super().__init__(fn, max_graphs=max_graphs, capture_after=1 if self.frame_bucket else 2)
+
+    def pad(self, tensors: Tensors, extra: tuple) -> Tensors | None:
+        mel = tensors["mel"]
+        frames = mel.shape[-1]
+        if self.max_frames is not None and frames > self.max_frames:
+            return None
+        if not self.frame_bucket:
+            return tensors
+        extra_frames = vocoder_bucket(frames, self.frame_bucket) - frames
+        return {
+            **tensors,
+            "mel": torch.nn.functional.pad(mel, (0, extra_frames)),
+            "harmonic": torch.nn.functional.pad(tensors["harmonic"], (0, extra_frames * self.samples_per_frame)),
+            "frames": torch.full((mel.shape[0],), frames, dtype=torch.long, device=mel.device),
+        }
+
+    def trim(self, output: Output, tensors: Tensors) -> Output:
+        if not self.frame_bucket:
+            return output
+        frames = tensors["mel"].shape[-1]
+        magnitude, phase, source = output
+        spectrum_frames = frames * self.samples_per_frame // self.hop + 1
+        return (
+            magnitude[..., :spectrum_frames], phase[..., :spectrum_frames],
+            source[..., : frames * self.samples_per_frame],
+        )
 
     def __call__(
         self, mel: torch.Tensor, phase: torch.Tensor, harmonic: torch.Tensor, cache: torch.Tensor | None,
