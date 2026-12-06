@@ -80,7 +80,9 @@ gets faster on a GPU without a change to model code.
 ## The ops
 
 - `moe_gemm`: `fused_experts`' bf16 grouped GEMMs (Qwen3-Omni, Command A+): tiles per token
-  count.
+  count. On AMD GPUs the sweep also tunes Triton's HIP compiler options (`waves_per_eu`,
+  `matrix_instr_nonkdim`, `kpack`), which ride in the row's config into eager and compiled
+  launches alike.
 - `moe_decode`: the small-batch fp8 MoE's per-pair kernels (`--dtype float8_e4m3fn --shape
   H=...,E=...,I=...,K=...`: hidden, experts, one rank's intermediate, top-k). Its rows are the
   per-pair tiles by token count, then the grouped `"*"` row. Its `bfloat16` entries are
