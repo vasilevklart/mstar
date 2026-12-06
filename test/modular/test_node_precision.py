@@ -100,6 +100,15 @@ def test_a_glob_naming_the_part_itself_pins_all_of_it():
     assert {p.dtype for p in block.parameters()} == {torch.float32}, "the part's own path is a name the globs match"
 
 
+def test_a_glob_naming_a_module_that_holds_the_part_pins_all_of_it():
+    # as on the whole node, where the glob matches the holder and everything under it stays fp32;
+    # loaded bf16, the whole node's apply_loaded_precision would refuse to widen the part
+    with torch.device("meta"):
+        block = _Block()
+    block = materialize(block, NodePrecision(torch.bfloat16, fp32_modules=("blocks",)), "cpu", "blocks.1")
+    assert {p.dtype for p in block.parameters()} == {torch.float32}
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA for peak memory")
 def test_materialize_never_allocates_bf16_params_in_fp32():
     device = torch.device("cuda")

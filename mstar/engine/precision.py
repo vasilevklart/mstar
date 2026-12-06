@@ -61,12 +61,16 @@ def fp32_names(module: torch.nn.Module, globs: tuple[str, ...], at: str | None =
     """Names of the modules, params and buffers ``globs`` match. A glob that
     matches nothing is an error: it would otherwise be a silently ineffective
     setting. With ``at``, ``module`` is the part of a node at that path: names are
-    matched under it, and a glob that matches another part is no error here."""
+    matched under it, at it and at the modules that hold it (a glob naming one of
+    those pins all of the part, as it would in the whole node), and a glob that
+    matches another part is no error here."""
     names = [name for name, _ in module.named_modules() if name]
     names += [name for name, _ in module.named_parameters()]
     names += [name for name, _ in module.named_buffers()]
     if at is not None:
-        names = [at] + [f"{at}.{name}" for name in names]
+        parts = at.split(".")
+        holders = [".".join(parts[:i]) for i in range(1, len(parts))]
+        names = holders + [at] + [f"{at}.{name}" for name in names]
     matched: set[str] = set()
     for glob in globs:
         hits = fnmatch.filter(names, glob)
@@ -121,6 +125,17 @@ def materialize(
     dtype. ``at`` is ``module``'s path in the node when it is only a part of it,
     since the policy's globs name paths in the node."""
     return apply_precision(module, precision, at).to_empty(device=device)
+
+
+def precision_mismatches(module: torch.nn.Module, precision: NodePrecision, at: str | None = None) -> list[str]:
+    """Each floating param and buffer of ``module`` held in another dtype than the one
+    ``precision`` gives it, with both dtypes; ``at`` is as in `materialize`. For a module
+    built once and handed to several callers, each with a policy of its own."""
+    return [
+        f"{full} ({kind[local].dtype}, policy {dtype})"
+        for _, kind, local, full, dtype in _target_dtypes(module, precision, at)
+        if dtype is not None and kind[local].dtype != dtype
+    ]
 
 
 def apply_loaded_precision(module: torch.nn.Module, precision: NodePrecision) -> torch.nn.Module:

@@ -64,7 +64,7 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import PartitionDefinition
 from mstar.distributed.base import ShardingConfig
-from mstar.engine.precision import NodePrecision, apply_precision, materialize
+from mstar.engine.precision import NodePrecision, apply_precision, materialize, precision_mismatches
 from mstar.engine.resources.attn.ragged.config import RaggedAttnBackend
 from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.state import (
@@ -1969,9 +1969,22 @@ class Cosmos3Model(Model):
     ) -> torch.nn.Module | None:
         """``precision`` defaults to the node's own policy, so a caller outside the engine (the
         reference pipeline, a test) gets the dtypes the node serves in: the transformer is built
-        on the meta device, whose float32 would otherwise stay."""
+        on the meta device, whose float32 would otherwise stay.
+
+        The dit and the reasoner share the transformer the first of them built, so a load that
+        asks for other dtypes than it holds is refused: the engine checks the nodes it loads, but
+        a direct caller would otherwise get the other dtypes silently."""
         if precision is None:
             precision = self.get_node_precision(node_name)
+        if node_name in TRANSFORMER_PATH and self._transformer is not None:
+            mismatched = precision_mismatches(self._transformer, precision, TRANSFORMER_PATH[node_name])
+            if mismatched:
+                raise ValueError(
+                    f"the {node_name} node shares the transformer an earlier load built, which holds "
+                    f"other dtypes than its precision gives them: {mismatched[:5]}"
+                    f"{' ...' if len(mismatched) > 5 else ''}. Load the dit and the reasoner with "
+                    "policies that agree"
+                )
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device, precision, tp_group)
