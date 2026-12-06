@@ -294,7 +294,11 @@ def test_the_moe_gemm_sweep_searches_amd_tiles_at_two_stages_and_their_hip_optio
     nvidia = list(candidates(m, 8, amd=False))
     assert amd and {c["num_stages"] for c in amd} == {2}
     assert {c["num_warps"] for c in amd} == {1, 2, 4, 8}
+    # NVIDIA's search is main's: four warps or eight, two to five stages at decode sizes, two to four above
     assert {c["num_warps"] for c in nvidia} == {4, 8}
+    assert {c["num_stages"] for c in nvidia} == ({2, 3, 4, 5} if m <= 128 else {2, 3, 4})
+    quick = list(candidates(m, 8, quick=True, amd=False))
+    assert quick and all(c["num_warps"] == 4 and c["num_stages"] > 2 for c in quick)
     # the platform is set here, so the test reads the same on an AMD GPU as on NVIDIA or CPU
     for platform, space in ((platforms.RocmPlatform(), amd), (platforms.CudaPlatform(), nvidia)):
         monkeypatch.setattr(platforms, "resolve_platform", lambda platform=platform: platform)
