@@ -3,6 +3,7 @@ writes them (mstar/kernels, benchmark/kernels)."""
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 
@@ -279,6 +280,83 @@ def test_a_moe_gemm_row_launches_the_tiles_it_was_written_from():
     entry = TableEntry(op="moe_gemm", dtype="bfloat16", shape=(), provenance=PROV, source="t",
                        rows=((None, row),))
     assert kernels._entry_tiles(entry) == ((), ((tuple(up.items()), tuple(down.items())),))
+
+
+@pytest.mark.parametrize("dropped", [(), ("kpack",)], ids=["torch>=2.12", "torch<2.12"])
+@pytest.mark.parametrize("m", [1, 64, 512, 4096])
+def test_the_moe_gemm_sweep_searches_amd_tiles_at_two_stages_and_their_hip_options(m, dropped, monkeypatch):
+    """On AMD GPUs the tiles run at two stages on one to eight warps, and each tile's HIP variants
+    keep matrix_instr_nonkdim within its row and column blocks. Left to itself, the sweep searches
+    the space of the platform it runs on. An option every launch drops isn't searched."""
+    pytest.importorskip("triton")
+    from benchmark.kernels.moe_gemm import AMD_OPTIONS, amd_variants, candidates
+    from mstar import platforms
+    from mstar.utils.fused_moe import kernels
+
+    monkeypatch.setattr(kernels, "DROPPED_HIP_OPTIONS", dropped)
+
+    amd = list(candidates(m, 8, amd=True))
+    nvidia = list(candidates(m, 8, amd=False))
+    assert amd and {c["num_stages"] for c in amd} == {2}
+    assert {c["num_warps"] for c in amd} == {1, 2, 4, 8}
+    # NVIDIA's search is main's: four warps or eight, two to five stages at decode sizes, two to four above
+    assert {c["num_warps"] for c in nvidia} == {4, 8}
+    assert {c["num_stages"] for c in nvidia} == ({2, 3, 4, 5} if m <= 128 else {2, 3, 4})
+    quick = list(candidates(m, 8, quick=True, amd=False))
+    assert quick and all(c["num_warps"] == 4 and c["num_stages"] > 2 for c in quick)
+    # the platform is set here, so the test reads the same on an AMD GPU as on NVIDIA or CPU
+    for platform, space in ((platforms.RocmPlatform(), amd), (platforms.CudaPlatform(), nvidia)):
+        monkeypatch.setattr(platforms, "resolve_platform", lambda platform=platform: platform)
+        assert list(candidates(m, 8)) == space
+    searched = [name for name in AMD_OPTIONS if name not in dropped]
+    for cfg in amd[:: max(1, len(amd) // 20)]:
+        variants = list(amd_variants(cfg))
+        assert variants and all(v.keys() == cfg.keys() | set(searched) and v.items() >= cfg.items() for v in variants)
+        nonk = [k for k in AMD_OPTIONS["matrix_instr_nonkdim"] if k <= min(cfg["BLOCK_SIZE_M"], cfg["BLOCK_SIZE_N"])]
+        assert sorted(tuple(v[name] for name in searched) for v in variants) == sorted(
+            itertools.product(*(nonk if name == "matrix_instr_nonkdim" else AMD_OPTIONS[name] for name in searched)))
+
+
+def test_on_amd_the_best_moe_gemm_candidate_takes_hip_options_timed_for_each_gemm(monkeypatch):
+    """On AMD GPUs the plain tiles only seed the HIP-option sweep: the best candidate's gate/up
+    and its down each carry options that were timed for that GEMM, even when a plain tile is the
+    fastest down. Otherwise the down would inherit the gate/up's options, which nobody timed for
+    it. Whether the best replaces what runs now is pick_row's call. The GPU work is faked on CPU:
+    a plain tile times fastest, then the variant with each GEMM's own waves_per_eu (2 for
+    gate/up, 0 for down)."""
+    pytest.importorskip("triton")
+    from benchmark.kernels import moe_gemm
+    from mstar import platforms
+
+    rocm = platforms.RocmPlatform()
+    monkeypatch.setattr(platforms, "resolve_platform", lambda *args, **kwargs: rocm)
+    launched, timed = [], {"up": [], "down": []}
+
+    def launch(*, C, config, mul_routed_weight, **kwargs):
+        C.zero_()
+        launched.append(("down" if mul_routed_weight else "up", dict(config)))
+
+    def time_graph(fn, replays=10):
+        fn()
+        gemm, cfg = launched[-1]
+        timed[gemm].append(cfg)
+        if "waves_per_eu" not in cfg:
+            return 1.0
+        return 2.0 if cfg["waves_per_eu"] == {"up": 2, "down": 0}[gemm] else 3.0
+
+    monkeypatch.setattr(moe_gemm, "invoke_fused_moe_kernel", launch)
+    monkeypatch.setattr(moe_gemm, "moe_align_block_size", lambda ids, bm, e: (ids, ids, ids))
+    monkeypatch.setattr(moe_gemm, "time_graph", time_graph)
+    sweep = moe_gemm.MoeGemmSweep({"E": 4, "N": 64, "K": 32, "top_k": 2}, torch.bfloat16, torch.device("cpu"),
+                                  quick=True)
+    result = sweep.run_bucket(512, None)
+
+    up, down = sweep.tiles(result.best)
+    assert tuple(moe_gemm.AMD_OPTIONS) == moe_gemm.kernels.HIP_OPTIONS  # the options a launch carries
+    searched = set(moe_gemm.AMD_OPTIONS) - set(moe_gemm.kernels.DROPPED_HIP_OPTIONS)
+    assert searched <= set(up) and searched <= set(down)
+    assert (up["waves_per_eu"], down["waves_per_eu"]) == (2, 0)
+    assert up in timed["up"] and down in timed["down"]
 
 
 # --- the sweep end to end, its GPU work faked: what it writes, and what it refuses to ---------
