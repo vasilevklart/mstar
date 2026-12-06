@@ -7,8 +7,9 @@ steps, a prefill a captured bucket can hold, and decode.
 
 ``FlashInferGDNKernels`` runs FlashInfer's CUTLASS kernels (NVIDIA), whose
 chunked prefill captures as is. ``AiterGDNKernels`` (``gdn_kernels_aiter.py``)
-runs AITER's Triton and FlyDSL kernels (AMD), whose chunked prefill builds its
-schedule on the host and so serves eager steps only.
+runs AITER's Triton, HIP and FlyDSL kernels (AMD), whose chunked prefill
+builds its schedule on the host, so a captured bucket runs it on a schedule
+bounded by the bucket instead.
 """
 
 from __future__ import annotations
@@ -190,8 +191,12 @@ class GDNKernels(ABC):
         """For eager steps, of any length."""
 
     @abstractmethod
-    def captured_prefill(self, bs: int, num_tokens: int) -> GDNPrefillKernel:
-        """For one capture bucket; its buffers are sized to it."""
+    def captured_prefill(
+        self, bs: int, num_tokens: int, rows: int | None = None,
+    ) -> GDNPrefillKernel:
+        """For one capture bucket; its buffers are sized to it. ``rows`` is how
+        many rows a step of the bucket plans (a replay pads to them), when
+        fewer than the ``bs`` the buffers hold."""
 
     @abstractmethod
     def decode(self, bs: int | None) -> GDNDecodeKernel:
@@ -303,7 +308,9 @@ class FlashInferGDNKernels(GDNKernels):
     def chunked_prefill(self) -> GDNPrefillKernel:
         return FlashInferPrefill(self, captured=False)
 
-    def captured_prefill(self, bs: int, num_tokens: int) -> GDNPrefillKernel:
+    def captured_prefill(
+        self, bs: int, num_tokens: int, rows: int | None = None,
+    ) -> GDNPrefillKernel:
         return FlashInferPrefill(self, captured=True)
 
     def decode(self, bs: int | None) -> GDNDecodeKernel:
@@ -466,8 +473,13 @@ def build_gdn_kernels(
     state_dtype: torch.dtype,
     has_sink: bool,
     device: torch.device,
+    compute_dtype: torch.dtype | None = None,
+    pool_rows: int | None = None,
 ) -> GDNKernels:
-    """The kernels ``backend`` (already resolved from ``AUTO``) names."""
+    """The kernels ``backend`` (already resolved from ``AUTO``) names.
+    ``compute_dtype`` is the nodes' activation dtype (None when unknown) and
+    ``pool_rows`` the rows a layer's state in the pool always has (its
+    slots); AITER's picks its captured prefill by them."""
     if backend is LinearAttnBackend.FLASHINFER:
         return FlashInferGDNKernels.build(
             config, geometry, state_dtype, has_sink, device,
@@ -478,5 +490,6 @@ def build_gdn_kernels(
 
         return AiterGDNKernels.build(
             config, geometry, state_dtype, has_sink, device,
+            compute_dtype=compute_dtype, pool_rows=pool_rows,
         )
     raise ValueError(f"Unknown linear attention backend {backend!r}")

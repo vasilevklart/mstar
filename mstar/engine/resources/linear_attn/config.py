@@ -68,10 +68,10 @@ class LinearAttnConfig:
     # and prompt rows on the prefill one (`GDNMixedWrapper`)
     splits: tuple[CombinedSplit, ...] = ()
 
-    # The largest prefill capture bucket, in tokens, a backend whose chunked
-    # prefill cannot be captured serves with its sequential kernel; larger
-    # buckets run eagerly. None takes the backend's own bound. A capture-safe
-    # chunked prefill (FlashInfer's) has no bound and ignores this.
+    # The largest prefill capture bucket, in tokens, of a backend whose
+    # captured prefill is bounded (AITER's: a schedule fixed per bucket, or a
+    # sequential kernel); larger buckets run eagerly. None takes the backend's
+    # own bound. FlashInfer's chunked prefill captures as is and ignores this.
     max_captured_prefill_tokens: int | None = None
 
 

@@ -151,6 +151,7 @@ class GDNPrefillWrapper(GDNWrapper):
         null_slot_id: int = 0,
         *,
         kernels: GDNKernels,
+        rows: int | None = None,
     ):
         super().__init__(
             device=device,
@@ -161,8 +162,10 @@ class GDNPrefillWrapper(GDNWrapper):
             null_slot_id=null_slot_id,
         )
         self._has_sink_state = has_sink_state
+        # `rows`: what a captured bucket's steps plan, when fewer than the `bs`
+        # its buffers hold (see `GDNKernels.captured_prefill`)
         self._kernel: GDNPrefillKernel = (
-            kernels.captured_prefill(bs, num_tokens) if accelerator_graph
+            kernels.captured_prefill(bs, num_tokens, rows=rows) if accelerator_graph
             else kernels.chunked_prefill()
         )
 

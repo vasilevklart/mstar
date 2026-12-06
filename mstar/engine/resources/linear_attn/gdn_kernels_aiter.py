@@ -4,13 +4,14 @@ Every kernel reads and writes the K-last pool in place by slot, so nothing is
 gathered, transposed or scattered:
 
 - eager prefill: ``chunk_gated_delta_rule_opt_vk``, its chunk schedule built
-  once per step in ``plan`` and shared by every layer. It reads that schedule
-  on the host, so it cannot be captured.
-- captured prefill: ``fused_rearrange_sigmoid_gated_delta_rule``, which walks
-  each row's tokens in turn. One program per (row, head, value block) and no
-  host schedule, but its cost grows with the longest row, which a bucket bounds
-  only by its token count; buckets past ``max_captured_prefill_tokens`` stay
-  eager on the chunked kernel.
+  once per step in ``plan`` and shared by every layer. AITER's schedule holds
+  the step's chunk count on the host and refuses capture.
+- captured prefill: the same chunked kernel on a schedule whose launch bounds
+  the bucket fixes and whose device tensors ``plan`` refills
+  (``AiterCapturedChunkedPrefill``), where its stages serve the geometry (K = V
+  = 128 on gfx942/gfx950). Elsewhere ``fused_rearrange_sigmoid_gated_delta_rule``,
+  which walks each row's tokens in turn: no host schedule, but its cost grows
+  with the longest row. Buckets past ``max_captured_prefill_tokens`` stay eager.
 - decode: FlyDSL's ``flydsl_gdr_decode``, or the sequential kernel above where
   FlyDSL cannot serve the geometry or the scale.
 
@@ -22,6 +23,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 
+import numpy as np
 import torch
 
 from mstar.engine.resources.linear_attn.config import LinearAttnConfig
@@ -36,14 +38,16 @@ from mstar.engine.resources.linear_attn.gdn_kernels import (
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry
 from mstar.engine.resources.recurrent.pool import SINK_SLOT
 from mstar.platforms import current_platform
+from mstar.platforms.compile import compiled
 
 logger = logging.getLogger(__name__)
 
-# The largest prefill capture bucket served by the sequential kernel, whose
-# cost grows with the bucket's longest row (~1.8 us per token per layer on
-# MI300X) while an eager step is host-bound and nearly flat in length. On
-# Qwen3.5 a captured 1024-token bucket beat eager prefill on 0.8B but not on
-# 9B; deployments of small models can raise it.
+# The largest prefill capture bucket. The sequential kernel's cost grows with
+# the bucket's longest row (~1.8 us per token per layer on MI300X) while an
+# eager step is host-bound and nearly flat in length; on Qwen3.5 a captured
+# 1024-token bucket beat eager prefill on 0.8B but not on 9B. The captured
+# chunked kernel has no such slope; the bound keeps the set of captured buckets
+# as it was, and deployments can raise it.
 DEFAULT_MAX_CAPTURED_PREFILL_TOKENS = 512
 
 # Chunk length of AITER's chunked kernels; their HIP and FlyDSL stages are
@@ -108,6 +112,8 @@ class AiterGDNKernels(GDNKernels):
         qk_l2norm: bool,
         max_captured_prefill_tokens: int,
         flydsl_decode: bool,
+        chunked_capture: bool = False,
+        pool_rows: int | None = None,
     ):
         self.geometry = geometry
         self.state_dtype = state_dtype
@@ -117,6 +123,12 @@ class AiterGDNKernels(GDNKernels):
         self.qk_l2norm = qk_l2norm
         self.max_captured_prefill_tokens = max_captured_prefill_tokens
         self.flydsl_decode = flydsl_decode
+        # whether a captured prefill bucket may run the chunked kernel
+        # (`AiterCapturedChunkedPrefill`) rather than the sequential one; a
+        # bucket of more rows than the pool has slots (``pool_rows``) may not (see
+        # `captured_prefill`)
+        self.chunked_capture = chunked_capture
+        self.pool_rows = pool_rows
         # dt_bias in the activations' dtype, which FlyDSL's decode takes; see
         # `dt_bias_as`
         self._dt_bias: dict[int, tuple[torch.Tensor, int, torch.Tensor]] = {}
@@ -131,6 +143,9 @@ class AiterGDNKernels(GDNKernels):
         state_dtype: torch.dtype,
         has_sink: bool,
         device: torch.device,
+        *,
+        compute_dtype: torch.dtype | None = None,
+        pool_rows: int | None = None,
     ) -> AiterGDNKernels:
         if not _installed("aiter"):
             raise ImportError(
@@ -166,6 +181,12 @@ class AiterGDNKernels(GDNKernels):
             logger.info(
                 "gdn decode: AITER's sequential kernel, not FlyDSL's (%s)", reason,
             )
+        chunked = cls._chunked_capture_unsupported(geometry, device, compute_dtype)
+        if chunked is not None:
+            logger.info(
+                "gdn captured prefill: AITER's sequential kernel, not the "
+                "chunked one (%s)", chunked,
+            )
         return cls(
             geometry=geometry,
             state_dtype=state_dtype,
@@ -173,7 +194,35 @@ class AiterGDNKernels(GDNKernels):
             qk_l2norm=config.qk_l2norm,
             max_captured_prefill_tokens=bound,
             flydsl_decode=reason is None,
+            chunked_capture=chunked is None,
+            pool_rows=pool_rows,
         )
+
+    @staticmethod
+    def _chunked_capture_unsupported(
+        geometry: DeltaNetGeometry, device: torch.device, compute_dtype: torch.dtype | None,
+    ) -> str | None:
+        """Why a captured bucket cannot run the chunked kernel, or None.
+
+        Its bounded schedule is checked against the stages
+        `AiterCapturedChunkedPrefill` names: FlyDSL's prepare and the HIP
+        hidden-state stage, which take bf16 K = V = 128 on gfx942/gfx950. The
+        Triton stages AITER falls back to elsewhere (fp16 among them) are not,
+        so fp16 or an unknown compute dtype keeps the sequential kernel.
+        """
+        if compute_dtype is not torch.bfloat16:
+            return (
+                f"its stages are checked for bf16 activations, and these nodes compute "
+                f"in {compute_dtype if compute_dtype is not None else 'differing or unknown dtypes'}"
+            )
+        k, v = geometry.head_k_dim, geometry.head_v_dim
+        if k != 128 or v != 128:
+            return f"its prepare and hidden-state stages take K=V=128, got K={k} V={v}"
+        if device.type != "cuda" or current_platform.arch(device) not in _FLYDSL_ARCHS:
+            return "its prepare stage is built for gfx942 and gfx950 only"
+        if not _installed("flydsl"):
+            return "flydsl is not installed"
+        return None
 
     @staticmethod
     def _flydsl_decode_unsupported(
@@ -202,8 +251,7 @@ class AiterGDNKernels(GDNKernels):
         if num_tokens <= self.max_captured_prefill_tokens:
             return None
         return (
-            f"AITER's chunked GDN prefill builds its schedule on the host, and "
-            f"a {num_tokens}-token bucket is past the sequential kernel's "
+            f"a {num_tokens}-token GDN prefill bucket is past the captured "
             f"bound of {self.max_captured_prefill_tokens} "
             "(linear_attn.max_captured_prefill_tokens)"
         )
@@ -211,8 +259,22 @@ class AiterGDNKernels(GDNKernels):
     def chunked_prefill(self) -> GDNPrefillKernel:
         return AiterChunkedPrefill(self)
 
-    def captured_prefill(self, bs: int, num_tokens: int) -> GDNPrefillKernel:
+    def captured_prefill(
+        self, bs: int, num_tokens: int, rows: int | None = None,
+    ) -> GDNPrefillKernel:
+        if self.chunked_capture and self.chunked_capture_fits(bs if rows is None else rows):
+            return AiterCapturedChunkedPrefill(self, num_tokens=num_tokens)
         return AiterSequentialPrefill(self, bs=bs, num_tokens=num_tokens)
+
+    def chunked_capture_fits(self, rows: int | None) -> bool:
+        """Whether a captured bucket whose steps plan ``rows`` rows fits the
+        chunked kernel's pool check. AITER 0.1.25's hidden-state stage requires
+        ``initial_state.size(0) >= rows``, padding rows included, although
+        they all address the sink, so a bucket of more rows than the pool has
+        slots runs the sequential kernel. (A layer's state also has the
+        snapshot slots after them where the engine opens the prefix cache,
+        which this bound leaves out.)"""
+        return rows is not None and self.pool_rows is not None and rows <= self.pool_rows
 
     def decode(self, bs: int | None) -> GDNDecodeKernel:
         if self.flydsl_decode:
@@ -323,6 +385,185 @@ class AiterChunkedPrefill(GDNPrefillKernel):
             inplace_final_state=True,
         )
         return out.squeeze(0)[: plan.real_tokens]
+
+
+class _BucketSchedule:
+    """What AITER's chunked stages read from a
+    ``GatedDeltaRulePrefillMetadata``, for one capture bucket.
+
+    AITER's own metadata describes one layout and refuses capture in
+    ``validate``; this one's host values are bounds the bucket fixes, valid for
+    every layout it replays (`AiterCapturedChunkedPrefill`), and its tensors
+    are static buffers each plan refills.
+    """
+
+    def __init__(self, schedule):
+        self.schedule = schedule  # a GatedDeltaRuleChunkSchedule
+
+    def validate(self, **_) -> None:
+        """AITER's checks the call against the layout it was built for, which
+        a bucket's schedule has none of: the plan checks the step instead."""
+
+    def get_chunk_schedule(self, chunk_size: int, *, num_decodes: int = 0, num_decode_tokens: int = 0):
+        assert chunk_size == _CHUNK and not num_decodes and not num_decode_tokens, (
+            chunk_size, num_decodes, num_decode_tokens,
+        )
+        return self.schedule
+
+
+class AiterCapturedChunkedPrefill(GDNPrefillKernel):
+    """``chunk_gated_delta_rule_opt_vk`` over a capture bucket, on a chunk
+    schedule whose launch bounds the bucket fixes.
+
+    The eager schedule (``build_gated_delta_rule_prefill_metadata``) carries
+    the step's chunk count and longest row on the host and sizes the launches
+    by them. Here they are the bucket's: no row is longer than ``num_tokens``
+    (``ceil(num_tokens / 64)`` chunks), and its ``rows`` rows make at most
+    ``r + (num_tokens - r) // 64`` chunks, r = min(rows, num_tokens). The
+    per-step layout lives in four static int32 buffers that `plan` fills from
+    the host spans in one copy (each chunk's row and index in it, each row's
+    first chunk and first token), and every stage tolerates the bounds:
+
+    - the prepare stage (FlyDSL) runs a program per (chunk, row, head) up to
+      the longest row's chunks, and one past its row's last chunk exits;
+    - the hidden-state stage (HIP) runs a program per (row, head, value
+      block) that walks its row's chunks from the buffers, storing chunk i at
+      ``chunk_offsets[row] + i``; the chunk bound only sizes that store;
+    - the output stage (Triton) runs a program per listed chunk; the slots
+      past the step's chunks are listed as chunks past the last row's end.
+      Their token loads and stores are masked by that row's length, and the
+      chunk-state tile each still loads at its grid index stays inside the
+      hidden states, which are sized by the bucket's chunk bound.
+
+    A row with no tokens (padding, or a row with nothing to extend, which the
+    pool sends to its sink) gets an empty span here, where the wrapper's
+    ``cu_seqlens`` lends it a token: every stage takes an empty row (the
+    hidden-state stage reads its slot and writes it back), so no input needs
+    room for lent tokens, and the bucket's padded tail is never read. The
+    output there stays zero.
+    """
+
+    qk_l2norm_in_kernel = False
+    # q and k are made contiguous here (the output stage reads them as rows),
+    # v by the prepare stage; the gates read a and b in place
+    takes_strided_inputs = True
+
+    def __init__(self, kernels: AiterGDNKernels, num_tokens: int):
+        from mstar.engine.resources.linear_attn.wrappers import _PinnedIndexStage
+
+        self._kernels = kernels
+        self._num_tokens = num_tokens
+        self._fresh = _FreshSlots()
+        self._stage = _PinnedIndexStage()
+        # sized on first plan, to its row count, which every later plan of
+        # the bucket repeats (a replay pads to it); a graph holds the buffers
+        self._rows = 0
+        self._chunks = 0
+        self._block: torch.Tensor | None = None
+        self._starts: np.ndarray | None = None
+        self._schedule: _BucketSchedule | None = None
+
+    def _allocate(self, rows: int, device: torch.device) -> None:
+        from aiter.ops.prefill_batch_metadata import ChunkGrid, GatedDeltaRuleChunkSchedule
+
+        t = self._num_tokens
+        r = min(rows, t)
+        chunks = r + (t - r) // _CHUNK
+        # each chunk's row, its index in the row, each row's first chunk and
+        # first token; every part starts 16-byte aligned
+        lengths = (chunks, chunks, rows + 1, rows + 1)
+        starts = np.cumsum((0, *(-(-n // 4) * 4 for n in lengths)))
+        block = torch.zeros(int(starts[-1]), dtype=torch.int32, device=device)
+        parts = [block[s:s + n] for s, n in zip(starts, lengths, strict=False)]
+        grid = ChunkGrid(
+            block_size=_CHUNK,
+            total_chunks=chunks,
+            max_seq_chunks=-(-t // _CHUNK),
+            chunk_counts=(),
+            sequence_ids=parts[0],
+            chunk_ids=parts[1],
+        )
+        self._schedule = _BucketSchedule(GatedDeltaRuleChunkSchedule(
+            chunk_size=_CHUNK,
+            num_decodes=0,
+            num_decode_tokens=0,
+            n_prefill=rows,
+            total_prefill_tokens=t,
+            grid=grid,
+            chunk_offsets=parts[2],
+            kernel_cu_seqlens=parts[3],
+        ))
+        self._rows, self._chunks, self._block = rows, chunks, block
+        self._starts = starts
+
+    def plan(self, plan: GDNPrefillPlan) -> None:
+        _refuse_checkpoints(plan)
+        rows = plan.num_rows
+        if self._block is None:
+            self._allocate(rows, plan.slots.device)
+        spans = np.asarray(plan.real_spans, dtype=np.int64)
+        if rows != self._rows or spans.size != rows:
+            raise ValueError(
+                f"a {rows}-row step in a captured GDN prefill sized for "
+                f"{self._rows} rows; a replay pads to its capture's rows"
+            )
+        if spans.sum() > self._num_tokens:
+            raise ValueError(
+                f"a step of {int(spans.sum())} tokens does not fit a bucket "
+                f"of {self._num_tokens}"
+            )
+        counts = -(-spans // _CHUNK)
+        offsets = np.zeros(rows + 1, dtype=np.int64)
+        np.cumsum(counts, out=offsets[1:])
+        live, chunks = int(offsets[-1]), self._chunks
+        assert live <= chunks, (live, chunks, spans)
+        # The slots past the step's chunks continue the last row past its
+        # end, so the output stage masks them off.
+        seq = np.full(chunks, rows - 1, dtype=np.int64)
+        seq[:live] = np.repeat(np.arange(rows), counts)
+        index = np.arange(chunks, dtype=np.int64) - offsets[seq]
+        cu = np.zeros(rows + 1, dtype=np.int64)
+        np.cumsum(spans, out=cu[1:])
+        host = np.zeros(self._block.shape[0], dtype=np.int32)
+        for start, part in zip(self._starts, (seq, index, offsets, cu), strict=False):
+            host[start:start + part.size] = part
+        self._stage.begin()
+        try:
+            self._stage.upload("schedule", host, self._block)
+        finally:
+            self._stage.end()  # also on a raise; see `_PinnedIndexStage`
+        self._fresh.plan(plan)
+
+    def run(self, plan, q, k, v, a, b, state, a_log, dt_bias):
+        from aiter.ops.triton.gated_delta_net import chunk_gated_delta_rule_opt_vk
+
+        if q.dtype is not torch.bfloat16:
+            raise NotImplementedError(
+                f"the captured chunked GDN prefill takes bf16 activations, got "
+                f"{q.dtype}; its fp16 stages are not checked against a "
+                "bucket's schedule"
+            )
+        self._fresh.zero(state)
+        g, beta = compiled(gdn_gates, dynamic_args=(0, 1))(a, b, a_log, dt_bias)
+        # Only the rows' tokens are written; zeros keep the bucket's tail
+        # finite for the layers after.
+        out = torch.zeros((1, *v.shape), dtype=q.dtype, device=q.device)
+        chunk_gated_delta_rule_opt_vk(
+            q=q.contiguous().unsqueeze(0), k=k.contiguous().unsqueeze(0), v=v.unsqueeze(0),
+            o=out,
+            g=g.unsqueeze(0), beta=beta.unsqueeze(0),
+            scale=self._kernels.scale,
+            initial_state=state,
+            output_final_state=True,
+            cu_seqlens=plan.cu_seqlens,
+            state_dtype=state.dtype,
+            use_chunk_hip=True,
+            use_prepare_flydsl=True,
+            prefill_metadata=self._schedule,
+            initial_state_indices=plan.slots,
+            inplace_final_state=True,
+        )
+        return out.squeeze(0)
 
 
 class AiterSequentialPrefill(GDNPrefillKernel):

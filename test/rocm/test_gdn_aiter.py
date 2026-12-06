@@ -9,11 +9,12 @@ a sequential fp32 torch reference of the gated delta rule:
 with q and k L2-normalised, the state K-last ([HV, V, K]) as the pool holds
 it, and v-head h reading k-head h // (HV / HK).
 
-The eager chunked prefill, the sequential prefill a captured bucket runs, and
-both decode kernels must each match the reference, and so each other. Capture
-tests record a bucket against the runner's dummy rows and replay it on layouts
-it never saw: fewer rows (padding rows on the sink), slots handed back and
-reused, a batch that fills the bucket exactly.
+The eager chunked prefill, the two prefills a captured bucket can run (the
+chunked one on the bucket's bounded schedule, and the sequential one), and both
+decode kernels must each match the reference, and so each other. Capture tests
+record a bucket against the runner's dummy rows and replay it on layouts it
+never saw: fewer rows (padding rows on the sink), slots handed back and reused,
+a batch that fills the bucket exactly.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from mstar.engine.resources.linear_attn import (
     LinearAttnVariant,
 )
 from mstar.engine.resources.linear_attn.gdn_kernels_aiter import (
+    AiterCapturedChunkedPrefill,
     AiterChunkedPrefill,
     AiterGDNKernels,
     AiterSequentialDecode,
@@ -106,7 +108,8 @@ def reference_row(q, k, v, a, b, a_log, dt_bias, h0, scale):
 # --- the resource, driven as the engine drives it ---------------------------------
 
 
-def build(geometry=GQA, state_dtype=torch.float32, *, max_slots=MAX_SLOTS, **config):
+def build(geometry=GQA, state_dtype=torch.float32, *, max_slots=MAX_SLOTS,
+          compute_dtype=torch.bfloat16, **config):
     spec = RecurrentStateSpec(
         POOL, {"llm"},
         RecurrentStateConfig(
@@ -120,7 +123,7 @@ def build(geometry=GQA, state_dtype=torch.float32, *, max_slots=MAX_SLOTS, **con
             BACKEND, {"llm"},
             LinearAttnConfig(recurrent_state=POOL, variant=LinearAttnVariant.GDN, **config),
         ),
-        EngineResourceInfo(device=DEV, dependencies={POOL: spec}),
+        EngineResourceInfo(device=DEV, dependencies={POOL: spec}, compute_dtype=compute_dtype),
     )
     assert isinstance(manager._kernels, AiterGDNKernels)
     return pool, manager
@@ -151,11 +154,11 @@ def plan_step(pool, manager, rows, *, walk, lease=None, capture=False, padding=(
     return rstep, ctx
 
 
-def inputs(tokens: int, geometry=GQA, seed: int = 0):
+def inputs(tokens: int, geometry=GQA, seed: int = 0, dtype=torch.bfloat16):
     gen = torch.Generator(device=DEV).manual_seed(seed)
 
     def randn(*shape, scale=1.0):
-        return (torch.randn(*shape, generator=gen, device=DEV) * scale).to(torch.bfloat16)
+        return (torch.randn(*shape, generator=gen, device=DEV) * scale).to(dtype)
 
     hk, hv, kd, vd = (
         geometry.num_k_heads, geometry.num_v_heads, geometry.head_k_dim, geometry.head_v_dim,
@@ -301,24 +304,45 @@ def test_eager_prefill_with_a_zero_span_row():
     assert torch.equal(state[others], before[others])
 
 
-# --- the sequential prefill a captured bucket runs -------------------------------
+# --- the prefills a captured bucket runs -------------------------------------------
+
+CAPTURED = {"chunked": AiterCapturedChunkedPrefill, "sequential": AiterSequentialPrefill}
 
 
-def test_sequential_prefill_agrees_with_chunked_and_the_reference():
+def chunked_unsupported(geometry=GQA, compute_dtype=torch.bfloat16):
+    """Why production captures the sequential kernel on this GPU, or None."""
+    return AiterGDNKernels._chunked_capture_unsupported(geometry, DEV, compute_dtype)
+
+
+def build_captured(kind, geometry=GQA, state_dtype=torch.float32, **config):
+    """`build`, with captured buckets on the ``kind`` prefill: the chunked one
+    only where production picks it (skipped elsewhere), the sequential one by
+    turning the chunked one off."""
+    if kind == "chunked" and (why := chunked_unsupported(geometry)) is not None:
+        pytest.skip(f"production captures the sequential kernel here: {why}")
+    pool, manager = build(geometry, state_dtype, **config)
+    assert manager._kernels.chunked_capture is (chunked_unsupported(geometry) is None)
+    if kind == "sequential":
+        manager._kernels.chunked_capture = False
+    return pool, manager
+
+
+@pytest.mark.parametrize("kind", list(CAPTURED))
+def test_captured_prefill_agrees_with_chunked_and_the_reference(kind):
     rows = [("r0", 100), ("r1", 3), ("r2", 120), ("r3", 13)]
     tokens = sum(s for _, s in rows)  # 236 of the bucket's 256
     w = weights()
     x = inputs(tokens)
     outs, states = [], []
     for captured in (False, True):
-        pool, manager = build()
+        pool, manager = build_captured(kind)
         lease = (
             SlotLease(slot=0, bucket=BucketKey("prefill", bs=4, num_tokens=256))
             if captured else None
         )
         plan_step(pool, manager, rows, walk="prefill", lease=lease)
         kernel = manager.current_plan()._kernel
-        assert isinstance(kernel, AiterSequentialPrefill if captured else AiterChunkedPrefill)
+        assert isinstance(kernel, CAPTURED[kind] if captured else AiterChunkedPrefill)
         state = pool.block("state", 0)
         before = state.clone()
         # a captured bucket's inputs are its whole token width; the tail is
@@ -387,30 +411,49 @@ def capture(fn):
     return graph, out
 
 
-def test_a_captured_prefill_bucket_replays_layouts_it_never_saw():
-    bs, tokens = 4, 64
-    pool, manager = build()
+REPLAYS = {
+    (4, 64): [
+        [("a", 20), ("b", 9)],                      # padding rows on the sink
+        [("c", 16), ("d", 16), ("e", 16), ("f", 16)],  # fills the bucket exactly
+        [("g", 64)],                                 # one row takes it all
+        [("h", 5), ("i", 1), ("j", 30)],
+    ],
+    # rows of many chunks, a chunk's worth of rows past the bucket's, and the
+    # most chunks the bucket can hold (three one-token rows and 509 tokens)
+    (4, 512): [
+        [("a", 300), ("b", 77)],
+        [("c", 1), ("d", 1), ("e", 1), ("f", 509)],
+        [("g", 512)],
+        [("h", 128), ("i", 64), ("j", 200), ("k", 120)],
+        [("l", 65)],
+    ],
+    # (a one-token row alone would plan as decode here; a packed capture forces prefill)
+    (1, 256): [[("a", 256)], [("b", 3)], [("c", 129)]],
+}
+
+
+def replay_bucket(pool, manager, bucket, layouts, kernel, *, max_slots=MAX_SLOTS,
+                  dtype=torch.bfloat16):
+    """Capture a packed prefill bucket of (rows, tokens) on its dummy rows, as the
+    runner does (warm-up included), check it picked ``kernel``, then replay
+    ``layouts`` it never saw, each row against the reference."""
+    bs, tokens = bucket
     w = weights()
     lease = SlotLease(slot=0, bucket=BucketKey("prefill", bs=bs, num_tokens=tokens))
-    static = inputs(tokens, seed=99)
+    static = inputs(tokens, seed=99, dtype=dtype)
     dummies = [f"__cg_{i}" for i in range(bs)]
     for rid in dummies:
         pool.ingest_request(rid)
     plan_step(pool, manager, [(rid, tokens // bs) for rid in dummies],
               walk="prefill", lease=lease, capture=True)
+    assert type(manager.current_plan()._kernel) is kernel
     graph, out = capture(lambda: run(manager, pool, static, w))
     torch.cuda.synchronize()
 
-    layouts = [
-        [("a", 20), ("b", 9)],                      # padding rows on the sink
-        [("c", 16), ("d", 16), ("e", 16), ("f", 16)],  # fills the bucket exactly
-        [("g", 64)],                                 # one row takes it all
-        [("h", 5), ("i", 1), ("j", 30)],
-    ]
     for step, rows in enumerate(layouts):
         padding = dummies[len(rows):]
         rstep, ctx = plan_step(pool, manager, rows, walk="prefill", lease=lease, padding=padding)
-        x = inputs(tokens, seed=step)
+        x = inputs(tokens, seed=step, dtype=dtype)
         for name, t in static.items():
             t.copy_(x[name])
         state = pool.block("state", 0)
@@ -422,11 +465,55 @@ def test_a_captured_prefill_bucket_replays_layouts_it_never_saw():
         check_rows(out, state, before, rows, live, [False] * len(rows), x, w,
                    torch.float32, 128 ** -0.5)
         assert torch.equal(out[real:], torch.zeros_like(out[real:])), "tail must be zero"
-        others = [s for s in range(MAX_SLOTS) if s not in live and s != SINK_SLOT]
+        others = [s for s in range(max_slots) if s not in live and s != SINK_SLOT]
         assert torch.equal(state[others], before[others])
         pool.commit(rstep, ctx)
         for rid, _ in rows:
             pool.remove_request(rid)
+
+
+@pytest.mark.parametrize("bucket", list(REPLAYS), ids=lambda b: f"bs{b[0]}x{b[1]}")
+@pytest.mark.parametrize("kind", list(CAPTURED))
+def test_a_captured_prefill_bucket_replays_layouts_it_never_saw(kind, bucket):
+    pool, manager = build_captured(kind)
+    replay_bucket(pool, manager, bucket, REPLAYS[bucket], CAPTURED[kind])
+
+
+def test_where_the_chunked_stages_dont_serve_a_captured_bucket_runs_the_sequential_kernel():
+    """On a GPU production keeps off the chunked kernel (one without FlyDSL's
+    prepare build, or without flydsl), the bucket it picks warms up, captures
+    and replays."""
+    if chunked_unsupported() is None:
+        pytest.skip("the chunked stages serve this GPU")
+    pool, manager = build()
+    assert not manager._kernels.chunked_capture
+    replay_bucket(pool, manager, (4, 64), REPLAYS[(4, 64)], AiterSequentialPrefill)
+
+
+def test_a_bucket_of_more_rows_than_the_pools_state_runs_the_sequential_kernel():
+    """AITER 0.1.25's hidden-state stage requires ``initial_state.size(0) >=
+    rows``, padding rows included. On an 8-slot pool (7 for requests) a
+    16-row bucket takes the sequential kernel, through warm-up, capture and
+    replays padded to 16 rows; an 8-row one keeps the chunked kernel."""
+    pool, manager = build(max_slots=8)
+    layouts = [
+        [("a", 20), ("b", 9), ("c", 1), ("d", 30), ("e", 4)],  # 11 padding rows
+        [("f", 64)],
+        [("g", 3), ("h", 5), ("i", 7), ("j", 9), ("k", 11), ("l", 13), ("m", 15)],
+    ]
+    replay_bucket(pool, manager, (16, 64), layouts, AiterSequentialPrefill, max_slots=8)
+    if chunked_unsupported() is None:
+        pool, manager = build(max_slots=8)
+        replay_bucket(pool, manager, (8, 64), layouts, AiterCapturedChunkedPrefill, max_slots=8)
+
+
+def test_fp16_activations_warm_up_capture_and_replay_on_the_sequential_kernel():
+    """The chunked stages are checked against a bucket's schedule for bf16 only;
+    an fp16 deployment captures the sequential kernel, which takes both."""
+    pool, manager = build(compute_dtype=torch.float16)
+    assert not manager._kernels.chunked_capture
+    replay_bucket(pool, manager, (4, 64), REPLAYS[(4, 64)], AiterSequentialPrefill,
+                  dtype=torch.float16)
 
 
 @pytest.mark.parametrize("flydsl", [True, False], ids=["flydsl", "sequential"])
