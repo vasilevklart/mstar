@@ -174,8 +174,9 @@ class FlashInferBlockCausalManager(FlashInferManager):
             )
         return wrapper
 
-    def _eager_wrapper(self, label, is_decode, slot):
-        del is_decode
+    def _eager_wrapper(self, label, is_decode, slot, qo_indptr=None):
+        # one wrapper, on the spec's backend: the short-rows rule (`SHORT_ROW_QUERIES`) was measured on causal rows
+        del is_decode, qo_indptr
         key = EagerSlotKey(label=label, slot=slot, is_decode=False)
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None:

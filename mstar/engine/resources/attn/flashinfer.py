@@ -44,6 +44,14 @@ if TYPE_CHECKING:
     from mstar.engine.resources.resident import CapturedResidentStep
 
 
+# On Hopper, `flashinfer_backend: auto` plans prefill on FlashInfer's SM90 kernel, which reads a row's keys once per
+# query head. Under GQA, a step whose rows query at most this many tokens each (a verify block, a short chunk) runs
+# 1.07 to 8.7 times faster per layer on its fa2 kernel causal, and 1.08 to 9.9 bidirectional, since it packs a KV
+# head's query heads into one tile (H200, 4096-token context, GQA groups 2 to 16, head dims 128 and 256, 1 to 64
+# rows). At 64 a row it is mixed, and at 128 the SM90 kernel wins most shapes. Under MHA fa2 is slower from 8 rows on.
+SHORT_ROW_QUERIES = 32
+
+
 class FlashInferManager(PlacedAttention):
     supports_split_steps = True
     supports_drop = True
@@ -103,6 +111,11 @@ class FlashInferManager(PlacedAttention):
             and fmha_decode_applies(device)
         )
         self._sm_scale = sm_scale
+        # whether a step of short rows plans prefill on fa2: `auto` on Hopper, under GQA (`SHORT_ROW_QUERIES`)
+        self._short_rows_on_fa2 = (
+            backend == "auto" and kv_config.num_qo_heads > kv_config.num_kv_heads
+            and current_platform.cuda_capability(device) == (9, 0)
+        )
 
         # a split label's whole step's qo_indptr, for `select_last_hidden` (`kv_gather` plans this
         # rank's queries alone)
@@ -118,6 +131,8 @@ class FlashInferManager(PlacedAttention):
         # every attention over the pool: a window's layers are whole on every partner, so not placed,
         # but they prefill in the same node's lockstep steps
         if isinstance(resources[self._kv_cache_name].placement, SPPlacement):
+            # short rows keep `auto` too, so no step over the pool takes fa2 unasked (#1363)
+            self._short_rows_on_fa2 = False
             self._check_fa2_over_sp()
 
     def _check_fa2_over_sp(self) -> None:
@@ -284,12 +299,16 @@ class FlashInferManager(PlacedAttention):
                 **kv_kwargs,
             )
         else:
+            # by the bucket's tokens a row, which a verify bucket holds at its span. A replay's rows may differ, and fa2
+            # still won every skewed replay measured at that average (one long row and the rest single tokens, or half
+            # the rows at twice it: 1.04 to 2.2 times, H200, GQA groups 4 to 8, 8 to 64 rows)
+            short = self._short_rows_on_fa2 and bucket.num_tokens <= SHORT_ROW_QUERIES * num_rows
             wrapper = FlashInferPrefillWrapper(
                 workspace_buffer=workspace,
                 batch_size=num_rows,
                 max_total_tokens=bucket.num_tokens,
                 accelerator_graph=True,
-                **kv_kwargs,
+                **({**kv_kwargs, "backend": "fa2"} if short else kv_kwargs),
             )
         self._cg_plan_states[key] = wrapper
         return wrapper
@@ -332,15 +351,21 @@ class FlashInferManager(PlacedAttention):
         return wrapper
 
     def _eager_wrapper(
-        self, label: str, is_decode: bool, slot: int
+        self, label: str, is_decode: bool, slot: int, qo_indptr: torch.Tensor | None = None,
     ) -> AttentionWrapper:
         """The persistent eager wrapper for one (label, kind, slot).
 
         Takes the workspace this slot's captured wrappers already hold: the
         two never run at once, since the pipeline retires step N before the
-        host stages N+2 and a slot repeats no sooner than that.
+        host stages N+2 and a slot repeats no sooner than that. A prefill
+        step's ``qo_indptr`` says whether its rows are short enough for fa2
+        (`SHORT_ROW_QUERIES`), which takes a wrapper of its own.
         """
-        key = EagerSlotKey(label=label, slot=slot, is_decode=is_decode)
+        fa2 = (
+            self._short_rows_on_fa2 and not is_decode and self._placement is None and qo_indptr is not None
+            and len(qo_indptr) > 1 and int(np.diff(qo_indptr.numpy()).max()) <= SHORT_ROW_QUERIES
+        )
+        key = EagerSlotKey(label=label, slot=slot, is_decode=is_decode, fa2=fa2)
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None and self._placement is not None:
             wrapper = self._eager_plan_states[key] = self._context_parallel_wrapper(
@@ -353,6 +378,8 @@ class FlashInferManager(PlacedAttention):
                 kwargs["use_tensor_cores"] = self._decode_tensor_cores
             else:
                 cls = FlashInferPrefillWrapper
+                if fa2:
+                    kwargs["backend"] = "fa2"
             wrapper = self._eager_plan_states[key] = cls(
                 workspace_buffer=self._workspaces.get(label, slot), **kwargs,
             )
@@ -456,7 +483,7 @@ class FlashInferManager(PlacedAttention):
                 wrapper = self._cg_wrapper(lease, label, num_rows, ctx.force_prefill)
             else:
                 is_decode = one_token_rows(len(indptrs.qo_indptr) - 1, int(indptrs.qo_indptr[-1]), ctx.force_prefill)
-                wrapper = self._eager_wrapper(label, is_decode, ctx.slot)
+                wrapper = self._eager_wrapper(label, is_decode, ctx.slot, indptrs.qo_indptr)
 
             if self._placement is not None:
                 laps.lap("wrapper")

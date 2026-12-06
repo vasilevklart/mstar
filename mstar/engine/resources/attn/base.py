@@ -760,6 +760,8 @@ class EagerSlotKey(NamedTuple):
     is_decode: bool = False
     # a ring step's (`RingAttentionWrapper`), beside the label's copied one
     ring: bool = False
+    # a step of short rows' on FlashInfer's fa2 kernel, beside the label's other prefill one (`SHORT_ROW_QUERIES`)
+    fa2: bool = False
 
 
 AttentionWrapper = FlashInferPrefillWrapper | FlashInferDecodeWrapper

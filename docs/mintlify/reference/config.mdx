@@ -146,6 +146,8 @@ Each declaration in a model's `declare_state` becomes a resource. A deployment t
 | `SeqShard` | `SeqShardSpec` | the shard's name | `min_tokens`, `exchange` (`auto`, `none`, `ulysses`, `all_gather`, `ring`) |
 | `lora_roots()` | `LoraSpec`, only with a `resources: lora:` block | `lora`, and each node's pool is `lora@<node>` | `max_slots`, `max_rank`, `cpu_capacity`, `adapters`, `targets`, `runtime_updates`, `runtime_update_timeout_s`, `dtype` (the slot weights’) |
 
+An attention's `flashinfer_backend: auto` is FlashInfer's own choice, except under GQA on Hopper: there a prefill step whose rows each query at most 32 tokens, eager or a captured bucket of at most 32 tokens a row, such as a verify block or a short chunk, plans on `fa2`, which runs such steps faster than the SM90 kernel, skewed rows included. A step of one token a row still decodes, and block-causal attention and a pool placed over sequence-parallel ranks keep `auto`.
+
 <a id="resource-dtype"></a>
 
 <Accordion title="How each resource picks its dtype">
