@@ -356,6 +356,49 @@ def test_the_moe_decode_sweep_refuses_rows_the_kernels_would_refuse(fake_moe_dec
     assert not path.exists()
 
 
+MOE_SHAPE = {"E": 8, "N": 64, "K": 32, "top_k": 2}
+PREFILL_TILE = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}
+FASTER_TILE = {**PREFILL_TILE, "BLOCK_SIZE_M": 32}
+
+
+@pytest.fixture
+def fake_moe_gemm_sweep(on_gpu, monkeypatch):
+    """benchmark.kernels.sweep.sweep over the real moe_gemm op on a GPU the sweep knows by ``name``:
+    what runs now is the "Test GPU" table's row (PREFILL_TILE without one), as on a GPU, and every
+    bucket's best candidate, FASTER_TILE, times twice as fast as it."""
+    pytest.importorskip("triton")
+    from benchmark.kernels import moe_gemm
+    from benchmark.kernels import sweep as sweep_mod
+
+    class Sweep(moe_gemm.MoeGemmSweep):
+        def __init__(self, shape, dtype, device, quick=False):
+            pass
+
+        def run_bucket(self, m, current):
+            return sweep_mod.BucketResult(bucket=m, current=current or Choice("triton", PREFILL_TILE), current_us=2.0,
+                                          default_us=2.0, best=Choice("triton", FASTER_TILE), best_us=1.0)
+
+    monkeypatch.setattr(sweep_mod, "_sweeper", lambda op: Sweep)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def run(name="Test GPU", arch=False):
+        monkeypatch.setattr(sweep_mod, "device_key", lambda device: DeviceKey(name, "gfx942"))
+        return sweep_mod.sweep("moe_gemm", MOE_SHAPE, torch.bfloat16, [256, 512], quick=True, note=None,
+                               out_dir=on_gpu / "out", report=[], min_gain=0.02, arch=arch)
+
+    return run, on_gpu / "out" / "moe_gemm"
+
+
+def test_the_sweep_files_no_table_under_libdrms_name_for_an_amd_gpu_it_cant_name(fake_moe_gemm_sweep):
+    """Every AMD GPU libdrm can't name would read it. The architecture's file is still written."""
+    run, out = fake_moe_gemm_sweep
+    with pytest.raises(SystemExit, match="libdrm can't name this AMD GPU"):
+        run(table.AMD_UNNAMED)
+    assert not out.exists()
+    assert run(table.AMD_UNNAMED, arch=True)
+    assert [p.name for p in out.iterdir()] == ["gfx942.json"]
+
+
 # --- the shipped tables and the ops that read them ------------------------------------------
 
 MOE_ROW_KEYS = {"BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "GROUP_SIZE_M"}
