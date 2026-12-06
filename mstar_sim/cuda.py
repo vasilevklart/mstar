@@ -621,6 +621,8 @@ def install() -> None:
         "init": _noop,
         "_lazy_init": _noop,
         "is_initialized": lambda: True,
+        # a handle no call reads: the emulator keeps no cuBLAS workspace
+        "current_blas_handle": lambda: 1,
         "ipc_collect": _noop,
         "get_arch_list": lambda: ["sm_90", "sm_100"],
     }.items():
