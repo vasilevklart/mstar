@@ -143,9 +143,9 @@ def test_specs_equal_the_hand_written_ones_apart_from_the_named_differences(vari
     _assert_equal_per_key(enabled_resources(model, {}, StateSetup()), _reference(model))
 
 
-def test_the_published_configs_are_the_three_shipped_ones():
+def test_the_published_configs_are_the_four_shipped_ones():
     assert {path.stem for path in _published("Glm5NextModel")} == {
-        "glm5_next_tp8", "glm5_next_tp8_mtp", "glm5_next_tp2_vision",
+        "glm5_next_tp8", "glm5_next_tp8_mtp", "glm5_next_tp8_vision", "glm5_next_tp2_vision",
     }, "a config here that the port never compares would change with no test noticing"
 
 
