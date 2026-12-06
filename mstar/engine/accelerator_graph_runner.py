@@ -263,16 +263,38 @@ def capture_with_static_outputs(
 
 
 def fail_if_graphs_required(missing: list[str]) -> None:
-    """MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1 turns a dropped bucket into a startup
-    failure, for deployments that would rather not come up than serve the
-    eager path at 10-20x the latency."""
+    """MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1 turns a requested bucket with no
+    graph on this worker into a startup failure, for deployments that would
+    rather not come up than serve the eager path at 10-20x the latency. Its
+    steps may still replay a larger bucket's graph: the count is of buckets,
+    not of steps that run eagerly."""
     required = os.environ.get("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "0")
     if not missing or required != "1":
         return
+    n = len(missing)
     raise RuntimeError(
-        "accelerator graph capture failed for " + ", ".join(missing)
-        + " and accelerator graphs are required"
+        f"accelerator graphs are required (MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1), but {n} requested "
+        f"bucket{' has' if n == 1 else 's have'} no graph on this worker (refused by a resource, left out "
+        "of the capture plan, failed to capture here or on a peer rank, or no graph backend on the device; "
+        "each worker logs why, its capture plan at INFO and the rest at WARNING or above): " + ", ".join(missing)
     )
+
+
+def buckets_without_graphs(
+    runners: Mapping[str, "AcceleratorGraphRunner"],
+    regions: Mapping[str, Mapping[str, "PiecewiseAcceleratorGraphRunner"]],
+) -> list[str]:
+    """Every bucket a node asked for that has no graph on this worker, named
+    for ``fail_if_graphs_required``: each runner's dropped buckets, and each
+    region's dropped shapes and those asked of a device with no graph backend."""
+    return [
+        f"{node_name} {key}" for node_name, runner in runners.items() for key in runner.dropped_buckets
+    ] + [
+        f"{node_name} {label} bs={bs} total_tokens={tokens}"
+        for node_name, by_label in regions.items()
+        for label, runner in by_label.items()
+        for bs, tokens in [*runner.dropped_shapes, *runner.unbacked_shapes]
+    ]
 
 
 def _plain_twin(key) -> BucketKey | None:
@@ -792,7 +814,9 @@ class AcceleratorGraphRunner:
         self._twins: dict[BucketKey, dict[frozenset[str], BucketKey]] = {}
 
         self._memory_pool: AcceleratorGraphPool | None = None
-        # buckets that failed to capture (here or on a peer rank) and run eagerly
+        # buckets with no graph, whose steps run eagerly or replay a larger bucket's: refused by a
+        # resource, left out of the capture plan, failed to capture (here or on a peer rank), or
+        # every one on a device with no graph backend
         self.dropped_buckets: list[BucketKey] = []
         self._blocked_buckets: list[BucketKey] = []
         # the configs a resource blocked, which capture nothing, so they neither replay a walk nor cap its batch
@@ -1086,6 +1110,11 @@ class AcceleratorGraphRunner:
                 getattr(self._device, "type", "accelerator").upper(),
                 self._submodule_name,
             )
+            # nothing is captured here: every bucket asked for runs eagerly
+            self.dropped_buckets = list(dict.fromkeys([
+                *self._blocked_buckets,
+                *(spec.bucket for spec in self.prepare_for_capture() if not spec.bucket.lean),
+            ]))
             return
 
         self._memory_pool = self._graph_backend.graph_pool_handle()
@@ -1167,17 +1196,18 @@ class AcceleratorGraphRunner:
         self._log_memory(mem_before, mem_after)
 
     def _report_dropped(self, wanted: list, kept) -> None:
-        """Say loudly which buckets run eagerly. A dropped bucket is a silent
-        10-20x latency cliff otherwise, and one failure used to take every
-        later bucket with it. A lean twin left out is no such cliff: its steps
+        """Say loudly which buckets have no graph. A dropped bucket is a silent
+        10-20x latency cliff otherwise (its steps run eagerly, or replay a
+        larger bucket's graph), and one failure used to take every later
+        bucket with it. A lean twin left out is no such cliff: its steps
         replay a twin with fewer resources lean, or the plain bucket."""
         wanted = list(dict.fromkeys([*self._blocked_buckets, *wanted]))
         plain = [key for key in wanted if not key.lean]
         self.dropped_buckets = [key for key in plain if key not in kept]
         if self.dropped_buckets:
             logger.error(
-                "AcceleratorGraphRunner[%s]: captured %d of %d buckets; these run "
-                "eagerly: %s",
+                "AcceleratorGraphRunner[%s]: captured %d of %d buckets; these have no "
+                "graph, their steps run eagerly or on a larger bucket's graph: %s",
                 self._submodule_name, len(plain) - len(self.dropped_buckets),
                 len(plain), self.dropped_buckets,
             )
@@ -2013,8 +2043,13 @@ class PiecewiseAcceleratorGraphRunner:
 
         self._graphs: dict[PiecewiseGraphKey, PiecewiseGraphData] = {}
         self._memory_pool = memory_pool
-        # (bs, total_tokens) shapes that failed to capture and run eagerly
+        # (bs, total_tokens) shapes with no graph: refused by a resource, left out of the capture
+        # plan, or failed to capture (here or on a peer rank)
         self.dropped_shapes: list[tuple[int, int]] = []
+        # the shapes asked for on a device with no graph backend, none captured. Kept apart from
+        # ``dropped_shapes``, which fail a required region's startup: with no graph backend no
+        # required region keeps a runner, and its node takes its own eager path (CosyVoice3's HiFT)
+        self.unbacked_shapes: list[tuple[int, int]] = []
         # bucket -> what it costs, from size_captures
         self._capture_costs: dict[BucketKey, CaptureCost] = {}
         # the buckets of them sized by a lender's capture, not their own
@@ -2089,7 +2124,11 @@ class PiecewiseAcceleratorGraphRunner:
     def prepare_for_capture(self) -> list:
         """Claim this region's static buffers; see ``CudaGraphRunner``."""
         if self._prepared_shapes is None:
-            shapes = self._config.get_capture_shapes(self._capture_batch_sizes)
+            # one graph per (bs, total_tokens): a batch size listed twice is one shape
+            shapes = list({
+                (shape.bs, shape.total_tokens): shape
+                for shape in self._config.get_capture_shapes(self._capture_batch_sizes)
+            }.values())
             if shapes:
                 shape = shapes[0]
                 step = self._region_step(
@@ -2213,6 +2252,7 @@ class PiecewiseAcceleratorGraphRunner:
                 getattr(self._device, "type", "accelerator").upper(),
                 self._label,
             )
+            self.unbacked_shapes = [(shape.bs, shape.total_tokens) for shape in self.prepare_for_capture()]
             return
 
         self._graph_backend.set_device()
@@ -2292,10 +2332,14 @@ class PiecewiseAcceleratorGraphRunner:
             # a packed replay pads with zero-length rows; a batched one replays real spans
             self._dummy_rows.release_all()
         if self.dropped_shapes:
+            # as `_resolve` looks them up: a batched step only at its padded batch size, a packed
+            # one at the smallest captured token bucket of that batch size it fits
+            packed = self._config.get_config_type() == PiecewiseConfigType.PACKED
             logger.error(
-                "PiecewiseAcceleratorGraphRunner[%s]: captured %d of %d shapes; these "
-                "run eagerly: %s", self._label,
+                "PiecewiseAcceleratorGraphRunner[%s]: captured %d of %d shapes; these have "
+                "no graph, their steps run %s: %s", self._label,
                 len(ordered) - len(self.dropped_shapes), len(ordered),
+                "eagerly or on a larger token bucket's graph" if packed else "eagerly",
                 self.dropped_shapes,
             )
 

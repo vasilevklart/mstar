@@ -1,4 +1,5 @@
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,11 +9,14 @@ import torch
 from mstar.engine.accelerator_graph_config import (
     BatchedAcceleratorGraphConfig,
     PiecewiseBatchedConfig,
+    PiecewisePackedConfig,
 )
 from mstar.engine.accelerator_graph_runner import (
     AcceleratorGraphRunner,
     PiecewiseAcceleratorGraphRunner,
+    PiecewiseGraphKey,
     blocked_capture_resources,
+    buckets_without_graphs,
     fail_if_graphs_required,
 )
 from mstar.model.submodule_base import NodeInputs
@@ -154,6 +158,119 @@ def test_a_resource_that_overrides_can_capture_alone_still_blocks_each_step():
     step = SimpleNamespace(steps={"attention": object()})
     blocked = blocked_capture_resources(step, {"attention": make_resource(can_capture=lambda: False)})
     assert blocked == ["attention"], "an override of can_capture alone no longer reaches the runner"
+
+
+def _region(batch_sizes: list[int], can_capture: bool = True, **kwargs) -> PiecewiseAcceleratorGraphRunner:
+    return PiecewiseAcceleratorGraphRunner(
+        label="blocks", config=PiecewiseBatchedConfig(
+            seq_len=4, capture_batch_sizes=batch_sizes,
+            declare_step=Mock(return_value=SimpleNamespace(steps={"attention": object()}, state={})),
+            capture_fn=lambda **kwargs: None, make_static_inputs=lambda shape: {},
+        ),
+        resources={"attention": make_resource(can_capture=lambda: can_capture)}, step_runner=Mock(),
+        device=torch.device("cpu"), autocast_dtype=None, num_slots=1, **kwargs,
+    )
+
+
+@pytest.mark.parametrize(("piecewise", "refused"), [(False, False), (False, True), (True, False)])
+def test_no_graph_backend_leaves_every_requested_bucket_without_a_graph(monkeypatch, piecewise, refused):
+    """A device with no graph backend captures nothing, so under
+    MSTAR_REQUIRE_ACCELERATOR_GRAPHS every bucket a node asked for fails
+    startup, not an empty list: the plain buckets, as a lean twin's steps
+    would replay its plain bucket, and those a resource refused as well. A
+    region's shapes stay out of ``dropped_shapes``, which would fail a
+    required region its node serves eagerly when there are no graphs at all."""
+    if piecewise:
+        runner = _region([1, 2])
+    else:
+        config = BatchedAcceleratorGraphConfig(
+            capture_graph_walk="decode", capture_batch_sizes=[1, 2],
+            single_request_inputs=NodeInputs(tensor_inputs={}, input_seq_len=1),
+        )
+        step = SimpleNamespace(steps={"attention": object(), "sampler": object()}, state={})
+        runner = AcceleratorGraphRunner(
+            submodule_name="llm",
+            submodule=SimpleNamespace(
+                get_accelerator_graph_configs=lambda *args: [config], compiled_entries_per_shape=1,
+                declare_step=Mock(return_value=step),
+            ),
+            resources={
+                "attention": make_resource(can_capture=lambda: not refused),
+                "sampler": make_resource(can_capture=lambda: True, lean_capture=True),
+            },
+            step_runner=Mock(), device=torch.device("cpu"), autocast_dtype=None,
+            joint_comm_group=SimpleNamespace(world_size=1), num_slots=2, head_shards=1,
+        )
+    assert runner._graph_backend is None
+    specs = runner.prepare_for_capture()
+    if refused:
+        assert not specs and len(runner._blocked_buckets) == 2, "the refused config leaves nothing to capture"
+    else:
+        assert piecewise or any(spec.bucket.lean for spec in specs), "a lean twin beside each plain bucket"
+    runner.warmup_and_capture(None)
+    regions = {"llm": {"blocks": runner}} if piecewise else {}
+    missing = buckets_without_graphs({} if piecewise else {"llm": runner}, regions)
+    assert len(missing) == 2 and not (piecewise and runner.dropped_shapes)
+    monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
+    with pytest.raises(RuntimeError, match="but 2 requested buckets have no graph on this worker"):
+        fail_if_graphs_required(missing)
+
+
+def test_a_region_shape_a_resource_refuses_is_dropped_with_no_graph_backend_too():
+    """With no graph backend a region's shapes are unbacked, which a required
+    region's node serves eagerly; those a resource refused are dropped all the
+    same, so a required region's startup still fails on them (as the
+    MSTAR_REQUIRE_ACCELERATOR_GRAPHS docs say)."""
+    runner = _region([1, 2], can_capture=False)
+    assert runner._graph_backend is None
+    runner.prepare_for_capture()
+    runner.warmup_and_capture(None)
+    assert runner.dropped_shapes == [(1, 4), (2, 8)] and not runner.unbacked_shapes
+
+
+def test_a_batch_size_listed_twice_is_one_bucket_without_a_graph(monkeypatch):
+    """``capture_batch_sizes=[1, 1]`` (Kokoro takes it) is one shape: the plan
+    leaving it out drops it once, and the strict check counts one bucket."""
+    backend = SimpleNamespace(is_available=lambda: True, set_device=lambda: None, graph_pool_handle=lambda: None)
+    runner = _region([1, 1], device_capability=SimpleNamespace(graph_backend=backend))
+    assert [(shape.bs, shape.total_tokens) for shape in runner.prepare_for_capture()] == [(1, 4)]
+    runner.warmup_and_capture(set())  # a plan that kept none of it
+    assert runner.dropped_shapes == [(1, 4)] and not runner.unbacked_shapes
+    monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
+    with pytest.raises(RuntimeError, match=r"but 1 requested bucket has no graph on this worker \(.*\): "
+                                           r"llm blocks bs=1 total_tokens=4$"):
+        fail_if_graphs_required(buckets_without_graphs({}, {"llm": {"blocks": runner}}))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_a_regions_error_says_where_a_dropped_shapes_steps_run(caplog, packed):
+    """The ERROR line says what ``_resolve`` does with a dropped shape's step. A
+    batched region looks up only its padded batch size's graph, so the step
+    runs eagerly beside a larger batch size's graph; a packed one takes the
+    smallest captured token bucket of that batch size it fits."""
+    backend = SimpleNamespace(is_available=lambda: True, set_device=lambda: None, graph_pool_handle=lambda: None)
+    step = dict(
+        declare_step=Mock(return_value=SimpleNamespace(steps={"attention": object()}, state={})),
+        capture_fn=lambda **kwargs: None, make_static_inputs=lambda shape: {},
+    )
+    config = (
+        PiecewisePackedConfig(total_tokens=[4, 8], capture_batch_sizes=[1], **step) if packed
+        else PiecewiseBatchedConfig(seq_len=4, capture_batch_sizes=[1, 2], **step)
+    )
+    runner = PiecewiseAcceleratorGraphRunner(
+        label="blocks", config=config, resources={"attention": make_resource(can_capture=lambda: True)},
+        step_runner=Mock(), device=torch.device("cpu"), autocast_dtype=None, num_slots=1,
+        device_capability=SimpleNamespace(graph_backend=backend),
+    )
+    runner.prepare_for_capture()
+    with caplog.at_level(logging.ERROR):
+        runner.warmup_and_capture(set())  # a plan that kept none of it
+    where = "eagerly or on a larger token bucket's graph" if packed else "eagerly"
+    assert f"these have no graph, their steps run {where}: [(" in caplog.text
+    # the larger shape's graph after all: a step of the (1, 4) shape replays it only when packed
+    bs, tokens = (1, 8) if packed else (2, 8)
+    runner._graphs[PiecewiseGraphKey(bs=bs, seq_len=tokens, slot=0)] = graph = object()
+    assert runner._resolve(1, 4) is (graph if packed else None)
 
 
 def test_a_resource_can_block_one_kind_of_step_and_not_another():

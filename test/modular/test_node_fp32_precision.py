@@ -203,6 +203,7 @@ def test_capture_runs_under_the_node_precision(monkeypatch):
         any_graphs = False
         eager_fallback = False
         dropped_shapes = ()
+        unbacked_shapes = ()
         required = False
 
         def __init__(self, node):
