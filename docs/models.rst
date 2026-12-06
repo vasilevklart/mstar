@@ -673,11 +673,13 @@ by a ``<t seconds>`` timestamp in the prompt and placed in MRoPE like a
 one-frame image. The template's
 ``<|vision_start|><|video_pad|><|vision_end|>`` is replaced by each group's
 own ``<t seconds><|vision_start|>...<|vision_end|>``, with no pair around the
-groups: the layout the checkpoints were trained on. mstar writes it whatever
-transformers version is installed (5.10 to 5.24 kept the template's pair too,
-a bug 5.25 fixed). Resizing follows the installed transformers version:
-transformers 5.22 turns on the per-frame pixel cap of qwen-vl-utils by
-default, which lowers the token count of short clips. Notes:
+groups: the layout `Qwen recommends
+<https://huggingface.co/Qwen/Qwen3.8-Flash-Next/discussions/87>`_ for its
+released checkpoints. mstar writes it whatever transformers version is
+installed (5.10 to 5.24 kept the template's pair too, a bug 5.25 fixed).
+Resizing follows the installed transformers version: transformers 5.22 turns
+on the per-frame pixel cap of qwen-vl-utils by default, which lowers the token
+count of short clips. Notes:
 
 - The vision encoder attends within each image and each video frame group
   separately, and its captured CUDA graphs hold up to 16384 patches and 64 such
