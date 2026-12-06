@@ -30,7 +30,6 @@ from torch import nn
 from mstar.model.chatterbox.components.audio_frontend import kaldi_fbank_80
 from mstar.model.chatterbox.components.s3gen_cfm import CausalConditionalCFM, ConditionalDecoder
 from mstar.model.chatterbox.components.s3gen_flow import FlowTokenEncoder
-from mstar.model.chatterbox.components.s3gen_graphs import EncoderGraphs, SolveGraphs
 from mstar.model.chatterbox.components.s3gen_hift import HiFTGenerator, HiFTNoise
 from mstar.model.chatterbox.components.s3gen_xvector import CAMPPlus
 from mstar.model.chatterbox.config import S3GenConfig
@@ -82,9 +81,6 @@ class S3Gen(nn.Module):
             config.cfm, ConditionalDecoder(config.estimator, meanflow=config.meanflow),
         )
         self.vocoder = HiFTGenerator(config.hift)
-        # optional CUDA-graph replay of the solve and the encoder (``enable_graphs``)
-        self.solver: SolveGraphs | None = None
-        self.encoder_graphs: EncoderGraphs | None = None
 
         n_trim = config.trim_fade_frames
         trim_fade = torch.zeros(2 * n_trim)
@@ -107,31 +103,6 @@ class S3Gen(nn.Module):
         if self.config.meanflow:
             return self.decoder.solve_meanflow(mu, mask, spks, cond, noise, n_timesteps)
         return self.decoder.solve(mu, mask, spks, cond, noise, n_timesteps)
-
-    def _run_solve(self, mu, mask, spks, cond, noise, n_timesteps: int) -> torch.Tensor:
-        if self.solver is not None:
-            return self.solver(mu, mask, spks, cond, noise, n_timesteps)
-        return self.solve(mu, mask, spks, cond, noise, n_timesteps)
-
-    def _run_encoder(self, tokens: torch.Tensor, token_lens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.encoder_graphs is not None:
-            return self.encoder_graphs(tokens, token_lens)
-        return self.flow_encoder(tokens, token_lens)
-
-    def enable_graphs(
-        self, rows: Sequence[int] = (1, 2, 4, 8), max_graphs: int = 64, *,
-        stages: Sequence[str] = ("solve", "encoder"), token_bucket: int = 32,
-    ) -> "SolveGraphs | None":
-        """Replay the flow solve (one graph per rows x frames x steps) and the
-        token encoder (per rows x token bucket) from CUDA graphs; ``stages``
-        picks which. The vocoder's graphs are the S3Gen node's piecewise
-        regions, which ``vocode`` replays through its ``spectrum``."""
-        self.solver = SolveGraphs(self.solve, rows=rows, max_graphs=max_graphs) if "solve" in stages else None
-        self.encoder_graphs = (
-            EncoderGraphs(self.flow_encoder, rows=rows, token_bucket=token_bucket, max_graphs=max_graphs)
-            if "encoder" in stages else None
-        )
-        return self.solver
 
     @property
     def device(self) -> torch.device:
@@ -216,7 +187,7 @@ class S3Gen(nn.Module):
         full_lens = token_lens.to(self.device) + prompt_len
 
         spk = self.flow_encoder.project_speaker(ref.embedding.expand(batch, -1))
-        mu, h_masks = self._run_encoder(full_tokens, full_lens)
+        mu, h_masks = self.flow_encoder(full_tokens, full_lens)
         h_lens = h_masks.sum(dim=-1).squeeze(-1)
         if not finalize:
             cut = self.config.encoder.pre_lookahead_len * self.config.token_mel_ratio
@@ -233,12 +204,14 @@ class S3Gen(nn.Module):
             noise = self.draw_noise(batch, mel_prompt, total - mel_prompt, generator)
         elif noise.shape[-1] != total:
             noise = noise[:, :, :total]
-        mel = self._run_solve(mu, mask, spk, cond, noise, n_timesteps)
+        mel = self.solve(mu, mask, spk, cond, noise, n_timesteps)
         return mel[:, :, mel_prompt:]
 
     @torch.no_grad()
     def tokens_to_mel_rows(
         self, rows: Sequence[FlowRow], *, n_timesteps: int | None = None, frame_bucket: int = 0,
+        encoder: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
+        solve: Callable[..., torch.Tensor] | None = None,
     ) -> list[torch.Tensor]:
         """Several requests, each with its own reference, look-ahead state and
         noise, solved as one right-padded batch. Returns each row's generated
@@ -251,7 +224,12 @@ class S3Gen(nn.Module):
         not depend on the longer rows it shares the batch with. ``frame_bucket``
         pads the solve to a multiple of that many frames for the same reason,
         so a compiled or graph-captured estimator meets few distinct shapes.
+        ``encoder`` and ``solve`` stand in for ``flow_encoder`` and ``solve``
+        (the S3Gen node's replays of its regions), and may return more frames,
+        padding the same way.
         """
+        encoder = encoder or self.flow_encoder
+        solve = solve or self.solve
         n_timesteps = n_timesteps or self.config.cfm.n_timesteps
         ratio = self.config.token_mel_ratio
         lookahead = self.config.encoder.pre_lookahead_len * ratio
@@ -264,7 +242,7 @@ class S3Gen(nn.Module):
         tokens = torch.nn.utils.rnn.pad_sequence(full, batch_first=True)
 
         spk = self.flow_encoder.project_speaker(torch.cat([ref.embedding for ref in refs], dim=0))
-        mu, h_masks = self._run_encoder(tokens, full_lens)
+        mu, h_masks = encoder(tokens, full_lens)
         cuts = torch.tensor([0 if row.finalize else lookahead for row in rows], device=self.device)
         h_lens = (h_masks.sum(dim=-1).squeeze(-1) - cuts).clamp_min(0)
         total = mu.shape[-1]
@@ -281,7 +259,7 @@ class S3Gen(nn.Module):
             cond[i, :, :mel_prompt] = ref.prompt_feat[0].transpose(0, 1)
             noise[i, :, :valid] = row.noise[0, :, :valid].to(noise.dtype)
         mask = length_mask(h_lens, total).unsqueeze(1).to(mu.dtype)
-        mel = self._run_solve(mu, mask, spk, cond, noise, n_timesteps)
+        mel = solve(mu, mask, spk, cond, noise, n_timesteps)
         return [
             mel[i : i + 1, :, ref.num_prompt_tokens * ratio : int(h_lens[i])]
             for i, ref in enumerate(refs)

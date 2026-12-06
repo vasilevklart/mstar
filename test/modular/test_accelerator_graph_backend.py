@@ -319,22 +319,3 @@ def test_to_device_nonblocking_takes_a_sequence_on_cpu():
     torch.testing.assert_close(to_device_nonblocking([3, 1], "cpu"), torch.tensor([3, 1]))
     keep = to_device_nonblocking([True, False], "cpu", dtype=torch.bool)
     assert keep.dtype == torch.bool and keep.tolist() == [True, False]
-
-
-def test_chatterbox_shape_graphs_keep_results_across_replays(graph_device):
-    from mstar.model.chatterbox.components.s3gen_graphs import ShapeGraphs
-
-    graphs = ShapeGraphs(lambda tensors, extra: tensors["x"] * extra[0] + 1)
-    source = torch.arange(8, device=graph_device, dtype=torch.float32)
-    first = graphs.run({"x": source}, (2,))
-    second = graphs.run({"x": source + 10}, (3,))
-    third = graphs.run({"x": source + 20}, (2,))
-    backend = get_accelerator_graph_backend(graph_device)
-    backend.synchronize()
-
-    assert not graphs.disabled
-    assert graphs.captures == 2 and graphs.replays == 3
-    host_source = torch.arange(8, dtype=torch.float32)
-    torch.testing.assert_close(first.cpu(), host_source * 2 + 1)
-    torch.testing.assert_close(second.cpu(), (host_source + 10) * 3 + 1)
-    torch.testing.assert_close(third.cpu(), (host_source + 20) * 2 + 1)

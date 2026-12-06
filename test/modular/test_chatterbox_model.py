@@ -32,13 +32,16 @@ from mstar.model.chatterbox.chatterbox_model import (
     VOICE_KEY,
     ChatterboxModel,
     _stream_ramp,
+    encoder_buckets,
+    flow_max_tokens,
+    solve_buckets,
     vocoder_buckets,
     vocoder_max_frames,
     vocoder_uncached_max_frames,
     voice_key_for,
 )
 from mstar.model.chatterbox.components.s3gen import ReferenceConditioning, S3Gen
-from mstar.model.chatterbox.components.s3gen_graphs import EncoderGraphs, SolveGraphs, vocoder_bucket
+from mstar.model.chatterbox.components.s3gen_graphs import vocoder_bucket
 from mstar.model.chatterbox.components.s3gen_hift import HiFTGenerator
 from mstar.model.chatterbox.config import (
     COND_LABEL,
@@ -59,6 +62,9 @@ from mstar.model.chatterbox.submodules import (
     S3GenSubmodule,
     T3Submodule,
     VoiceCache,
+    encoder_region,
+    max_reference_tokens,
+    solve_region,
     vocoder_region,
 )
 from mstar.model.registry import HF_MODELS, get_model_class, model_init_kwargs
@@ -936,7 +942,8 @@ class _FakeS3Gen(torch.nn.Module):
             frames = frames[:, :, :-6]
         return frames.expand(-1, 80, -1).clone()
 
-    def tokens_to_mel_rows(self, rows, *, n_timesteps, frame_bucket=0):
+    def tokens_to_mel_rows(self, rows, *, n_timesteps, frame_bucket=0, encoder=None, solve=None):
+        del encoder, solve  # the node's region replays; `_FlowS3Gen` runs them
         self.buckets.append(frame_bucket)
         mels = [
             self.tokens_to_mel(
@@ -980,13 +987,19 @@ def _bind_stream(sub: S3GenSubmodule) -> None:
     FAKES.FakeS3GenStream(sub)
 
 
-def _s3_submodule(variant="chatterbox", fake=None, vocoder_buckets=()):
+def _s3_submodule(variant="chatterbox", fake=None, vocoder_buckets=(), builtin=None, **regions):
+    """The S3Gen node over ``fake`` (a `_FakeS3Gen` by default) and the
+    built-in voice ``builtin``, its regions ``vocoder_buckets`` and
+    ``regions`` (``solve_buckets``, ``encoder_buckets``, ``graph_rows``)."""
     config = ChatterboxConfig.from_variant(variant)
     config.stream_context_tokens = 0  # these tests check the full-history bookkeeping
     if fake is None:
         fake = _FakeS3Gen()
-    builtin = SimpleNamespace(num_prompt_tokens=4)
-    sub = S3GenSubmodule(fake, s3_tokenizer=None, config=config, builtin_voice=builtin, vocoder_buckets=vocoder_buckets)
+    if builtin is None:
+        builtin = SimpleNamespace(num_prompt_tokens=4)
+    sub = S3GenSubmodule(
+        fake, s3_tokenizer=None, config=config, builtin_voice=builtin, vocoder_buckets=vocoder_buckets, **regions,
+    )
     _bind_stream(sub)
     return sub, fake
 
@@ -1296,177 +1309,6 @@ def test_graph_and_precision_knobs_reach_the_config():
     assert plain.config.s3gen_graphs is False and plain.config.s3gen_frame_bucket == 64
 
 
-def test_graph_warmup_covers_the_built_in_voice_chunk_shapes():
-    """One bucketed solve length per chunk size of the ramp: prompt frames plus
-    2 x (left context + chunk + look-ahead), rounded up to the frame bucket."""
-    model = _make_model()
-    model.config.s3gen_frame_bucket = 64
-    # 314 prompt frames; chunks 15 / 50 / 100 / 200 with 25 context and 3 look-ahead tokens
-    assert ChatterboxModel._graph_warmup_frames(model, 314) == [448, 512, 576, 832]
-    model.config.stream_chunk_tokens = 0  # whole-utterance mode: every utterance length is its own shape
-    assert ChatterboxModel._graph_warmup_frames(model, 314) == []
-
-
-# ---------------------------------------------------------------------------
-# SolveGraphs: shape keys, row padding, reuse and eviction (no CUDA: a stand-in
-# graph re-runs the solve on the static buffers when replayed)
-# ---------------------------------------------------------------------------
-
-
-class _FakeGraph:
-    """Stands in for a captured CUDA graph: a replay recomputes the function on
-    the static inputs into the static outputs (a tensor or a tuple of them)."""
-
-    def __init__(self, run, output):
-        self.run, self.output = run, output
-
-    def replay(self):
-        fresh = self.run()
-        if isinstance(self.output, tuple):
-            for static, value in zip(self.output, fresh, strict=True):
-                static.copy_(value)
-        else:
-            self.output.copy_(fresh)
-
-
-def _fake_solve(mu, mask, spks, cond, noise, n_timesteps):
-    return (2 * mu + noise + spks[:, :, None] + cond) * mask * n_timesteps
-
-
-def _solve_graphs_on_cpu(solve=_fake_solve, **kwargs) -> SolveGraphs:
-    graphs = SolveGraphs(solve, **kwargs)
-    graphs._capturable = lambda mu: True
-
-    def record(run, device):
-        del device
-        out = run()
-        return _FakeGraph(run, out), out
-
-    graphs._record = record
-    return graphs
-
-
-def _solve_inputs(batch: int, frames: int, seed: int) -> dict:
-    g = torch.Generator().manual_seed(seed)
-    return {
-        "mu": torch.randn(batch, 3, frames, generator=g), "mask": torch.ones(batch, 1, frames),
-        "spks": torch.randn(batch, 3, generator=g), "cond": torch.randn(batch, 3, frames, generator=g),
-        "noise": torch.randn(batch, 3, frames, generator=g),
-    }
-
-
-def test_solve_graphs_pad_rows_reuse_shapes_and_match_eager():
-    seen = []
-
-    def solve(mu, mask, spks, cond, noise, n_timesteps):
-        seen.append(mu.shape[0])
-        return _fake_solve(mu, mask, spks, cond, noise, n_timesteps)
-
-    graphs = _solve_graphs_on_cpu(solve, rows=(1, 2, 4), max_graphs=8)
-    a = _solve_inputs(3, 16, 1)
-    assert torch.equal(graphs(**a, n_timesteps=2), _fake_solve(**a, n_timesteps=2))
-    assert graphs.keys() == [(4, 16, 2)] and graphs.captures == 1 and seen[-1] == 4  # 3 rows padded to 4
-    b = _solve_inputs(4, 16, 2)
-    assert torch.equal(graphs(**b, n_timesteps=2), _fake_solve(**b, n_timesteps=2))
-    assert graphs.captures == 1 and graphs.replays == 2  # same shape, replayed
-    c = _solve_inputs(5, 16, 3)  # more rows than captured: eager
-    assert torch.equal(graphs(**c, n_timesteps=2), _fake_solve(**c, n_timesteps=2))
-    assert graphs.captures == 1 and graphs.replays == 2
-    graphs(**_solve_inputs(1, 32, 4), n_timesteps=2)
-    graphs(**_solve_inputs(1, 16, 5), n_timesteps=3)
-    assert graphs.captures == 3 and set(graphs.keys()) == {(4, 16, 2), (1, 32, 2), (1, 16, 3)}
-
-
-def test_solve_graphs_fall_back_to_eager_when_a_capture_fails(caplog):
-    graphs = _solve_graphs_on_cpu(rows=(1,))
-
-    def failing(run, device):
-        raise RuntimeError("operation not permitted when stream is capturing")
-
-    graphs._record = failing
-    a = _solve_inputs(1, 8, 0)
-    with caplog.at_level("WARNING"):
-        assert torch.equal(graphs(**a, n_timesteps=2), _fake_solve(**a, n_timesteps=2))
-    assert graphs.disabled and graphs.captures == 0 and "eagerly" in caplog.text
-    assert graphs.warmup([8, 16], n_timesteps=2, example=_solve_inputs(1, 16, 0)) == 0
-    assert torch.equal(graphs(**a, n_timesteps=2), _fake_solve(**a, n_timesteps=2))  # still served
-
-
-def test_solve_graphs_run_without_autograd():
-    """Warm-up and replay are inference: with autograd on, the warm-up solves
-    kept every activation of the 10-step estimator chain alive and ran the
-    GPU out of memory at start-up (74 GB for two rows on an H100)."""
-    grad_states = []
-
-    def solve(mu, mask, spks, cond, noise, n_timesteps):
-        grad_states.append(torch.is_grad_enabled())
-        return _fake_solve(mu, mask, spks, cond, noise, n_timesteps)
-
-    graphs = _solve_graphs_on_cpu(solve, rows=(1, 2))
-    with torch.enable_grad():
-        graphs.warmup([8], n_timesteps=1, example=_solve_inputs(1, 8, 0))
-        out = graphs(**_solve_inputs(2, 8, 1), n_timesteps=1)
-    assert grad_states and not any(grad_states)
-    assert not out.requires_grad
-
-
-def test_solve_graphs_drop_the_least_recently_used_shape():
-    graphs = _solve_graphs_on_cpu(rows=(1,), max_graphs=2)
-    for frames in (8, 16):
-        graphs(**_solve_inputs(1, frames, 0), n_timesteps=1)
-    graphs(**_solve_inputs(1, 8, 0), n_timesteps=1)  # 8 is recent again, 16 is the oldest
-    graphs(**_solve_inputs(1, 24, 0), n_timesteps=1)
-    assert graphs.keys() == [(1, 8, 1), (1, 24, 1)]
-
-
-def test_solve_graphs_warmup_captures_the_grid_once():
-    graphs = _solve_graphs_on_cpu(rows=(1, 2))
-    example = _solve_inputs(1, 64, 0)
-    assert graphs.warmup([32, 64], n_timesteps=2, example=example) == 4
-    assert set(graphs.keys()) == {(1, 32, 2), (2, 32, 2), (1, 64, 2), (2, 64, 2)}
-    assert graphs.warmup([32], n_timesteps=2, example=example) == 0
-    out = graphs(**_solve_inputs(2, 32, 1), n_timesteps=2)
-    assert out.shape == (2, 3, 32) and graphs.captures == 4
-
-
-def _graphs_on_cpu(graphs):
-    graphs._capturable = lambda tensors: True
-
-    def record(run, device):
-        del device
-        out = run()
-        return _FakeGraph(run, out), out
-
-    graphs._record = record
-    return graphs
-
-
-def test_encoder_graphs_pad_rows_and_tokens_to_the_bucket_and_trim():
-    seen = []
-
-    def encoder(tokens, lens):
-        seen.append((tuple(tokens.shape), lens.tolist()))
-        # mu [B, 3, 2T] from the tokens, mask [B, 1, 2T] from the lengths
-        mu = tokens.float().repeat_interleave(2, dim=1)[:, None, :].expand(-1, 3, -1) * (lens[:, None, None] > 0)
-        mask = (torch.arange(2 * tokens.shape[1])[None, None, :] < 2 * lens[:, None, None])
-        return mu, mask
-
-    graphs = _graphs_on_cpu(EncoderGraphs(encoder, rows=(1, 2, 4), token_bucket=8))
-    tokens = torch.arange(1, 3 * 11 + 1).view(3, 11)
-    lens = torch.tensor([11, 7, 5])
-    mu, mask = graphs(tokens, lens)
-    assert seen[-1] == ((4, 16), [11, 7, 5, 0])  # 3 rows -> 4, 11 tokens -> 16
-    assert mu.shape == (3, 3, 32) and mask.shape == (3, 1, 32)  # padding rows cut, frames stay bucketed
-    assert mask[0, 0].sum() == 22 and mask[2, 0].sum() == 10
-    assert torch.equal(mu[1, 0, :14], tokens[1, :7].float().repeat_interleave(2))
-    graphs(tokens[:2, :5], lens[:2])
-    assert graphs.captures == 2 and set(graphs.keys()) == {
-        ((("tokens", (4, 16)), ("lens", (4,))), ()), ((("tokens", (2, 8)), ("lens", (2,))), ()),
-    }
-    with pytest.raises(ValueError):
-        EncoderGraphs(encoder, token_bucket=0)
-
-
 def _hift(seed: int = 0, voiced: bool = False) -> HiFTGenerator:
     """Chatterbox's HiFT at its real size, random weights, float64 (so the
     padded and exact paths compare to rounding), its exp head kept in range.
@@ -1484,9 +1326,9 @@ def _hift(seed: int = 0, voiced: bool = False) -> HiFTGenerator:
     return hift
 
 
-def _vocoder_regions(sub: S3GenSubmodule, drop=()) -> dict:
-    """The S3Gen node's vocoder regions as the engine captures them, one request
-    each, on CPU (``_captured_on_cpu``: the real runner, with a "graph" whose
+def _s3gen_regions(sub: S3GenSubmodule, drop=()) -> dict:
+    """The S3Gen node's regions as the engine captures them, at each one's row
+    counts, on CPU (``_captured_on_cpu``: the real runner, with a "graph" whose
     replay re-runs the region), but those ``drop`` names, which a capture plan
     left out. Each runner counts its replays in ``calls``. As the engine, no
     autograd on the node (each region's outputs would keep its forward's
@@ -1496,7 +1338,7 @@ def _vocoder_regions(sub: S3GenSubmodule, drop=()) -> dict:
     sub.requires_grad_(False)
     configs = sub.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32)
     return {
-        label: _captured_on_cpu(config, label, bs=(1,), node=sub)
+        label: _captured_on_cpu(config, label, bs=tuple(config.capture_batch_sizes), node=sub)
         for label, config in configs.items() if label not in drop
     }
 
@@ -1561,7 +1403,7 @@ def test_the_vocoder_regions_replay_a_bucket_for_every_length_in_it():
     hift = _hift()
     buckets = [(frames, cached) for frames in (16, 32, 48) for cached in (False, True)]
     sub, _ = _s3_submodule(fake=_HiFTS3Gen(hift), vocoder_buckets=buckets)
-    regions = _vocoder_regions(sub)
+    regions = _s3gen_regions(sub)
     calls = _spy_spectrum(hift)
     with torch.no_grad():
         for i, (frames, cache) in enumerate([(19, False), (30, False), (21, True), (32, True)]):
@@ -1588,7 +1430,7 @@ def test_a_vocoder_call_no_captured_region_holds_runs_eagerly_at_its_own_length(
     larger region, as CosyVoice3's HiFT does."""
     hift = _hift()
     sub, _ = _s3_submodule(fake=_HiFTS3Gen(hift), vocoder_buckets=[(16, False), (32, False), (48, False)])
-    regions = _vocoder_regions(sub, drop={vocoder_region(16, False)})
+    regions = _s3gen_regions(sub, drop={vocoder_region(16, False)})
     calls = _spy_spectrum(hift)
     with torch.no_grad():
         for frames, cache, held in ((49, False, regions), (10, True, regions), (10, False, {}), (10, False, regions)):
@@ -1640,6 +1482,26 @@ def test_a_vocoder_step_finer_than_a_tokens_frames_is_refused(variant):
         model_path_hf="ResembleAI/chatterbox", variant=variant, s3gen_vocoder_frame_bucket=ratio // 2,
         s3gen_graph_stages="solve,encoder",
     )
+
+
+@pytest.mark.parametrize("variant", ["chatterbox", "chatterbox_turbo"])
+def test_a_frame_bucket_finer_than_a_tokens_frames_is_refused(variant):
+    """A flow solve spans whole tokens (prompt and speech), so its frames step
+    by ``token_mel_ratio``: a finer frame bucket's odd regions could never
+    replay, yet each would be captured at startup at every row count. Refused
+    at construction by the solve's own rule, as the vocoder's step; one
+    token's frames is the finest allowed, and the eager path (graphs or the
+    solve's stage off) takes any bucket."""
+    ratio = ChatterboxModel(model_path_hf="ResembleAI/chatterbox", variant=variant).config.s3gen.token_mel_ratio
+    with pytest.raises(ValueError, match="s3gen_frame_bucket=1 is finer than a speech token's .* startup"):
+        ChatterboxModel(model_path_hf="ResembleAI/chatterbox", variant=variant, s3gen_frame_bucket=ratio - 1)
+    model = ChatterboxModel(model_path_hf="ResembleAI/chatterbox", variant=variant, s3gen_frame_bucket=ratio)
+    assert solve_buckets(model.config)[:2] == [ratio, 2 * ratio]
+    model.config.s3gen_frame_bucket = ratio - 1  # past the constructor too: the rule itself refuses
+    with pytest.raises(ValueError, match="finer than a speech token's"):
+        solve_buckets(model.config)
+    for off in ({"s3gen_graphs": False}, {"s3gen_graph_stages": "encoder,vocoder"}):
+        ChatterboxModel(model_path_hf="ResembleAI/chatterbox", variant=variant, s3gen_frame_bucket=ratio - 1, **off)
 
 
 @pytest.mark.parametrize("stream_chunk_tokens,growth,bucket,regions", [
@@ -1697,39 +1559,18 @@ def test_the_s3gen_node_declares_a_vocoder_region_per_bucket():
         assert statics["frames"].tolist() == [frames]
 
 
-def test_a_capture_that_fails_on_first_use_releases_the_graphs():
-    """Captured on first use, a failed capture turns the graphs off: every
-    call runs eagerly from then on, so the graphs already captured, which
-    would never replay, are dropped rather than holding their memory."""
-    graphs = _solve_graphs_on_cpu(rows=(1,))
-    record = graphs._record
-
-    def record_once(run, device):
-        if graphs.captures:
-            raise RuntimeError("out of memory")
-        return record(run, device)
-
-    graphs._record = record_once
-    for frames in (8, 16, 24):
-        a = _solve_inputs(1, frames, 0)
-        assert torch.equal(graphs(**a, n_timesteps=1), _fake_solve(**a, n_timesteps=1))
-    assert graphs.disabled and len(graphs) == 0
-    assert (graphs.captures, graphs.replays) == (1, 1)
-
-
 def test_graph_stages_knob_selects_the_stages():
-    s3gen = object.__new__(S3Gen)
-    s3gen.solve = lambda *a: a[0]
-    s3gen.flow_encoder = lambda tokens, lens: (tokens, lens)
-    S3Gen.enable_graphs(s3gen, rows=(1, 2), stages=("solve",), token_bucket=16)
-    assert s3gen.solver is not None and s3gen.encoder_graphs is None
-    S3Gen.enable_graphs(s3gen, stages=("encoder",))
-    assert s3gen.solver is None and s3gen.encoder_graphs.token_bucket == 32
+    """Each stage the knob names declares its regions, and only those."""
     model = ChatterboxModel(
         model_path_hf="ResembleAI/chatterbox", variant="chatterbox", s3gen_graphs=True,
         s3gen_graph_stages="solve, vocoder",
     )
-    assert model._graph_stages == ("solve", "vocoder") and model._s3gen_graph_options()["stages"] == ("solve",)
+    assert model._graph_stages == ("solve", "vocoder")
+    assert model._solve_buckets() and model._vocoder_buckets() and model._encoder_buckets() == []
+    model = ChatterboxModel(model_path_hf="ResembleAI/chatterbox", variant="chatterbox", s3gen_graph_stages="encoder")
+    assert model._encoder_buckets() and model._solve_buckets() == [] and model._vocoder_buckets() == []
+    off = ChatterboxModel(model_path_hf="ResembleAI/chatterbox", variant="chatterbox", s3gen_graphs=False)
+    assert off._solve_buckets() == off._encoder_buckets() == off._vocoder_buckets() == []
     with pytest.raises(ValueError, match="unknown s3gen_graph_stages"):
         ChatterboxModel(model_path_hf="ResembleAI/chatterbox", variant="chatterbox", s3gen_graph_stages="solve,hift")
     assert _make_model().config.s3gen_graph_stages == "solve,encoder,vocoder"
@@ -1810,15 +1651,14 @@ def test_the_vocoder_caps_are_the_longest_calls_a_stream_makes(variant, growth, 
 
 
 class _HiFTS3Gen(_FakeS3Gen):
-    """``_FakeS3Gen`` with S3Gen's own vocoder path (``vocode``,
-    ``enable_graphs``) over Chatterbox's HiFT (``hift``, else a voiced one),
-    random weights, float64. Each mel frame is a function of its token, in a
-    log-mel's range, so a frame solved again comes out the same."""
+    """``_FakeS3Gen`` with S3Gen's own vocoder path (``vocode``) over
+    Chatterbox's HiFT (``hift``, else a voiced one), random weights, float64.
+    Each mel frame is a function of its token, in a log-mel's range, so a
+    frame solved again comes out the same."""
 
     dtype = torch.float64
     device = torch.device("cpu")
     vocode = S3Gen.vocode
-    enable_graphs = S3Gen.enable_graphs
 
     def __init__(self, hift: HiFTGenerator | None = None):
         super().__init__()
@@ -1834,16 +1674,19 @@ class _HiFTS3Gen(_FakeS3Gen):
         return torch.sin(0.37 * ids + 0.1 * torch.arange(80.0)[:, None]) - 5
 
 
-def _start_s3gen(monkeypatch, model: ChatterboxModel, fake: _HiFTS3Gen) -> tuple[S3GenSubmodule, dict]:
+def _start_s3gen(
+    monkeypatch, model: ChatterboxModel, fake: _FakeS3Gen, stages=("vocoder",),
+) -> tuple[S3GenSubmodule, dict]:
     """The S3Gen node as a worker loads it (``get_submodule``), ``fake`` for
-    the network and its checkpoint, the vocoder's graph stage alone, and the
-    regions the engine captures for it (``_vocoder_regions``)."""
+    the network and its checkpoint, ``stages`` its graph stages (the vocoder's
+    alone by default), and the regions the engine captures for it
+    (``_s3gen_regions``)."""
     from mstar.model.chatterbox import loader
     from mstar.model.chatterbox.components import s3gen as s3gen_module
 
     monkeypatch.setattr(s3gen_module, "S3Gen", lambda config: fake)
     monkeypatch.setattr(loader, "iter_weights", lambda *args, **kwargs: iter(()))
-    model._graph_stages = ("vocoder",)
+    model._graph_stages = tuple(stages)
     model._s3gen_estimator_dtype = torch.float32
     voice = {"prompt_token": torch.zeros(1, 4, dtype=torch.long), "prompt_feat": torch.zeros(1, 8, 80),
              "embedding": torch.zeros(1, 192)}
@@ -1854,7 +1697,7 @@ def _start_s3gen(monkeypatch, model: ChatterboxModel, fake: _HiFTS3Gen) -> tuple
         monkeypatch.setattr(model, name, value, raising=False)
     sub = model.get_submodule(S3GEN_NODE, "cpu")
     _bind_stream(sub)
-    return sub, _vocoder_regions(sub)
+    return sub, _s3gen_regions(sub)
 
 
 @pytest.mark.parametrize("short", [1, 0], ids=["before-a-boundary", "on-a-boundary"])
@@ -1904,25 +1747,199 @@ def test_an_unstreamed_model_replays_utterances_up_to_the_largest_bucket_and_run
     assert sum(runner.calls for runner in regions.values()) == 3
 
 
-def test_s3gen_solves_go_through_the_solver_when_enabled():
-    """``S3Gen.enable_graphs`` routes both the single and the batched path
-    through the solver; without it the decoder is called directly."""
-    from mstar.model.chatterbox.components.s3gen import S3Gen
+class _StandInEncoder(torch.nn.Module):
+    """The flow's token encoder in shape only: two frames per token carrying
+    its id in every channel, zero past each row's length, and the frames'
+    mask. Each call is recorded as ``("encode", rows, tokens)``."""
 
-    s3gen = object.__new__(S3Gen)
-    s3gen.config = SimpleNamespace(meanflow=False)
-    calls = []
-    s3gen.decoder = SimpleNamespace(
-        solve=lambda *a: calls.append(("decoder", a[-1])) or a[0],
-        solve_meanflow=lambda *a: calls.append(("meanflow", a[-1])) or a[0],
+    def __init__(self, calls: list):
+        super().__init__()
+        self.calls = calls
+
+    def forward(self, tokens, lens):
+        self.calls.append(("encode", tokens.shape[0], tokens.shape[1]))
+        valid = torch.arange(2 * tokens.shape[1])[None, :] < 2 * lens[:, None]
+        mu = tokens.double().repeat_interleave(2, dim=1)[:, None, :].expand(-1, 80, -1) * valid[:, None, :]
+        return mu.contiguous(), valid[:, None, :]
+
+    def project_speaker(self, embedding):
+        return embedding[:, :80]
+
+
+class _FlowS3Gen(_FakeS3Gen):
+    """``_FakeS3Gen`` with S3Gen's own batched flow path
+    (``tokens_to_mel_rows``) over stand-ins, float64: the encoder above and a
+    solve that mixes its inputs frame by frame under the mask, so padded
+    frames and rows cannot reach the valid ones. ``flow_calls`` records each
+    encoder and solve call, ``("solve", rows, frames, steps)``, eager or a
+    region's."""
+
+    dtype = torch.float64
+    device = torch.device("cpu")
+    tokens_to_mel_rows = S3Gen.tokens_to_mel_rows
+
+    def __init__(self):
+        super().__init__()
+        self.config = S3GenConfig.standard()
+        self.flow_calls = []
+        self.flow_encoder = _StandInEncoder(self.flow_calls)
+
+    def solve(self, mu, mask, spks, cond, noise, n_timesteps):
+        self.flow_calls.append(("solve", mu.shape[0], mu.shape[-1], n_timesteps))
+        return (mu + torch.sin(mu) + 0.5 * cond + noise + spks[:, :, None]) * mask * n_timesteps
+
+    def load_weights(self, weights):
+        return set()
+
+
+def _voice(prompt_tokens: int = 4) -> ReferenceConditioning:
+    return ReferenceConditioning(
+        prompt_tokens=torch.arange(1, prompt_tokens + 1)[None], prompt_feat=torch.zeros(1, 2 * prompt_tokens, 80),
+        embedding=torch.linspace(-1, 1, 192)[None],
     )
-    s3gen.solver = None
-    mu = torch.zeros(1, 2, 4)
-    S3Gen._run_solve(s3gen, mu, mu, mu, mu, mu, 3)
-    assert calls == [("decoder", 3)]
-    s3gen.solver = lambda *a: calls.append(("graphs", a[-1])) or a[0]
-    S3Gen._run_solve(s3gen, mu, mu, mu, mu, mu, 5)
-    assert calls[-1] == ("graphs", 5)
+
+
+def test_the_flow_regions_replay_the_smallest_bucket_that_holds_a_batch():
+    """The encoder and the solve replay the smallest captured bucket that
+    holds a batch's tokens or frames at its row count, the batch padded behind
+    zero lengths and masks (rows to a captured count, tokens and frames to the
+    bucket), and the valid part is the eager call's; the encoder's frames come
+    back as its bucket's. More rows than any capture, a step count other than
+    the regions', or nothing captured large enough: eager, at the batch's own
+    shape. A bucket the plan left out with a larger one captured replays that."""
+    fake = _FlowS3Gen()
+    sub, _ = _s3_submodule(fake=fake, solve_buckets=[64, 128], encoder_buckets=[32, 64], graph_rows=[1, 2, 4])
+    regions = _s3gen_regions(sub)
+    g = torch.Generator().manual_seed(0)
+    tokens = torch.randint(1, 500, (3, 40), generator=g)
+    lens = torch.tensor([40, 31, 7])
+    with torch.no_grad():
+        eager_mu, eager_masks = fake.flow_encoder(tokens, lens)
+        fake.flow_calls.clear()
+        mu, masks = sub._encode(regions, tokens, lens)
+    assert fake.flow_calls == [("encode", 4, 64)]  # 3 rows padded to 4, 40 tokens to the 64 bucket
+    assert mu.shape == (3, 80, 128) and masks.shape == (3, 1, 128)
+    assert torch.equal(mu[..., :80], eager_mu) and not mu[..., 80:].any()
+    assert torch.equal(masks[..., :80], eager_masks) and not masks[..., 80:].any()
+    valid = torch.arange(100)[None, None] < torch.tensor([100, 70, 20])[:, None, None]
+    mask = valid.double()
+    inputs = [
+        torch.randn(3, 80, 100, generator=g, dtype=torch.float64) * mask, mask,
+        torch.randn(3, 80, generator=g, dtype=torch.float64),
+        torch.randn(3, 80, 100, generator=g, dtype=torch.float64),
+        torch.randn(3, 80, 100, generator=g, dtype=torch.float64),
+    ]
+    steps = sub.solve_steps
+    with torch.no_grad():
+        eager = fake.solve(*inputs, steps)
+        fake.flow_calls.clear()
+        assert torch.equal(sub._flow_solve(regions, *inputs, steps), eager)
+        assert fake.flow_calls == [("solve", 4, 128, steps)]
+        fake.flow_calls.clear()
+        five = [torch.cat([t, t[:2]]) for t in inputs]
+        assert torch.equal(sub._flow_solve(regions, *five, steps), fake.solve(*five, steps))
+        assert torch.equal(sub._flow_solve(regions, *inputs, steps + 1), fake.solve(*inputs, steps + 1))
+        assert sub._encode(regions, tokens[:, :1].repeat(1, 70), lens.clamp(max=70))[0].shape[-1] == 140
+    assert fake.flow_calls[::2] == [("solve", 5, 100, steps), ("solve", 3, 100, steps + 1), ("encode", 3, 70)]
+    assert [regions[label].calls for label in (solve_region(128), encoder_region(64))] == [1, 1]
+    # the 64 buckets left out: a 40-frame solve replays 128; 128 left out too, it runs eagerly
+    small = [t[..., :40] if t.dim() == 3 else t for t in inputs]
+    for drop, replayed in (({solve_region(64)}, ("solve", 4, 128, steps)), (
+            {solve_region(64), solve_region(128)}, ("solve", 3, 40, steps))):
+        fake.flow_calls.clear()
+        with torch.no_grad():
+            out = sub._flow_solve(_s3gen_regions(sub, drop=drop), *small, steps)
+        assert fake.flow_calls[-1] == replayed and torch.equal(out, fake.solve(*small, steps))
+
+
+def test_the_s3gen_node_declares_flow_regions_at_every_row_count():
+    """A region per solve frame bucket and per encoder token bucket, each
+    captured at every row count a batch pads to, each stage's largest first
+    (then the vocoder's, one request each); no step, no eager fallback (a
+    call no region holds runs eagerly at its own shape). Their static inputs
+    are a full batch of the bucket, every frame or token valid until a call
+    writes its own mask or lengths."""
+    sub, _ = _s3_submodule(
+        fake=_FlowS3Gen(), solve_buckets=[64, 128], encoder_buckets=[32, 64], graph_rows=[1, 2, 4, 8],
+        vocoder_buckets=[(64, True)],
+    )
+    configs = sub.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32)
+    assert list(configs) == [
+        solve_region(128), solve_region(64), encoder_region(64), encoder_region(32), vocoder_region(64, True),
+    ]
+    for label, length in ((solve_region(128), 128), (encoder_region(32), 32)):
+        config = configs[label]
+        assert config.capture_batch_sizes == [1, 2, 4, 8] and config.seq_len == length
+        assert config.declare_step is None and not config.required and not config.eager_fallback
+    solve = configs[solve_region(128)].make_static_inputs(SimpleNamespace(bs=4))
+    assert {name: (tuple(t.shape), t.dtype) for name, t in solve.items()} == {
+        "mu": ((4, 80, 128), torch.float64), "mask": ((4, 1, 128), torch.float64), "spks": ((4, 80), torch.float64),
+        "cond": ((4, 80, 128), torch.float64), "noise": ((4, 80, 128), torch.float64),
+    }
+    assert solve["mask"].all()
+    encoder = configs[encoder_region(32)].make_static_inputs(SimpleNamespace(bs=2))
+    assert encoder["tokens"].shape == (2, 32) and encoder["tokens"].dtype == torch.long
+    assert encoder["lens"].tolist() == [32, 32]
+
+
+@pytest.mark.parametrize("variant,knobs,window", [
+    ("chatterbox", {}, 25 + 200 + 3), ("chatterbox_turbo", {}, 25 + 200 + 3 + 2), ("multilingual", {}, 228),
+    ("chatterbox", {"stream_chunk_tokens": 0}, 200), ("chatterbox", {"stream_context_tokens": 0}, 200 + 3),
+    ("chatterbox", {"stream_chunk_growth": 1.0}, 25 + 50 + 3),
+])
+def test_the_flow_regions_follow_the_deployment(variant, knobs, window):
+    """The solve's frame buckets (every 64) and the encoder's token buckets
+    (every 32, a frame bucket's tokens) reach the longest solve: a 10 s
+    reference's 250 prompt tokens and the longest window a chunk solves, its
+    context, the largest chunk and the look-ahead (Turbo's flush adds its
+    trailing silence, one token short). Unstreamed, an utterance of
+    ``stream_max_chunk_tokens``; with the whole history as context, a window
+    without it, past which a solve runs eagerly. 15 regions each on English."""
+    cfg = ChatterboxConfig.from_variant(variant)
+    for name, value in knobs.items():
+        setattr(cfg, name, value)
+    longest = max_reference_tokens(cfg) + window
+    assert max_reference_tokens(cfg) == 250 and flow_max_tokens(cfg) == longest
+    assert encoder_buckets(cfg) == list(range(32, -(-longest // 32) * 32 + 1, 32))
+    assert solve_buckets(cfg) == list(range(64, -(-2 * longest // 64) * 64 + 1, 64))
+    if not knobs:
+        assert len(encoder_buckets(cfg)) == len(solve_buckets(cfg)) == 15
+
+
+def test_a_batched_step_replays_the_flow_regions_and_matches_the_eager_node(monkeypatch):
+    """Three requests' chunks in one step of the S3Gen node a worker loads
+    with the solve's and the encoder's stages, one streamed and two final, of
+    different lengths: the encoder and the solve each replay the smallest
+    region that holds the batch padded to four rows, and every request's
+    audio is the eager node's. Requests asking for their own step count
+    solve eagerly, behind the encoder's replay."""
+    nodes = {}
+    for stages in (("solve", "encoder"), ()):
+        fake = _FlowS3Gen()
+        nodes[stages] = (*_start_s3gen(monkeypatch, _make_model(), fake, stages=stages), fake)
+    sub, regions, fake = nodes["solve", "encoder"]
+    # 15 buckets each on English, at every row count up to `s3gen_max_batch_size`
+    assert len(regions) == 30 and all(runner.can_run(8) and not runner.can_run(9) for runner in regions.values())
+    chunks = {0: (torch.arange(1, 41) * 7 % 500 + 1, True), 1: (torch.arange(60, 83), False),
+              2: (torch.arange(300, 309), True)}
+    for steps in (None, 4):
+        audio = {}
+        for stages, (node, runners, flow) in nodes.items():
+            prepared = {}
+            for rid, (tokens, final) in chunks.items():
+                node.stream.host_fields.open(rid)  # a fresh stream each round
+                info = _s3_info(rid=rid)
+                info.step_metadata = {} if steps is None else {"n_cfm_timesteps": steps}
+                prepared[rid] = node.prepare_inputs(
+                    "s3gen_chunk", info, {SPEECH_TOKENS: [tokens]}, is_final_stream_chunk=final,
+                )
+            flow.flow_calls.clear()
+            audio[stages] = _s3gen_step(node, prepared, runners)
+        # 4 built-in prompt tokens and 40 of the longest row: the 64-token bucket, its 128 frames
+        assert fake.flow_calls == [("encode", 4, 64), ("solve", 4 if steps is None else 3, 128, steps or 10)]
+        for rid in chunks:
+            assert torch.equal(audio["solve", "encoder"][rid], audio[()][rid])
+            assert audio[()][rid].abs().max() > 100, "not silence"
 
 
 # ---------------------------------------------------------------------------
