@@ -130,7 +130,7 @@ the stack M* runs on AMD Instinct MI300X (``gfx942``):
 - torchcodec 1.0.0 from PyTorch's CPU wheel index, which decodes video and compressed audio on
   the CPU, with FFmpeg's shared libraries. Any FFmpeg from 4 to 9 works if it has an AV1 decoder
   (``libdav1d`` or ``libaom``), since the repo's test video is AV1. The block takes FFmpeg 7 from
-  conda-forge.
+  conda-forge and leaves it the host's OpenSSL 3.
 
 You also need `uv <https://docs.astral.sh/uv/>`_, `rustup <https://rustup.rs/>`_ and a C/C++
 compiler. Run these from an empty directory. The first line names the host's ROCm 7.2
@@ -176,6 +176,8 @@ directory, so change it if yours is elsewhere. A host with one ROCm version also
    # FFmpeg 7's shared libraries for torchcodec, from conda-forge, with micromamba 2.10.0 (change it only after testing)
    curl -fsSL https://micro.mamba.pm/api/micromamba/linux-64/2.10.0 | tar -xj bin/micromamba
    MAMBA_ROOT_PREFIX=$PWD/mamba bin/micromamba create -q -y -p $PWD/ffmpeg --override-channels -c conda-forge 'ffmpeg=7'
+   # FFmpeg uses the host's OpenSSL 3, since conda-forge's on LD_LIBRARY_PATH stops the host's openssl from starting
+   rm ffmpeg/lib/libssl.so* ffmpeg/lib/libcrypto.so*
    export LD_LIBRARY_PATH=$PWD/ffmpeg/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
    python -c 'from mstar.model.media_limits import ffmpeg_unavailable as why; assert why() is None, why()'
 
@@ -195,6 +197,9 @@ compare the AMD kernels with PyTorch references:
 
    python -c "from mstar.platforms import current_platform; print(current_platform, current_platform.arch())"
    # RocmPlatform() gfx942
+   # the host's OpenSSL still works beside ffmpeg/lib: openssl fails to start if conda-forge's is back
+   openssl version
+   git ls-remote https://github.com/mstar-project/mstar HEAD >/dev/null
    python -m pytest test/rocm -q
 
 Whenever you change extras, pass the constraints and overrides files to ``uv pip install``
@@ -208,7 +213,11 @@ FlashInfer, AITER and the mixture-of-experts kernel find ``hipcc`` through ``ROC
 WAV, FLAC, OGG and MP3 uploads still decode through soundfile, but video inputs and other audio
 formats are refused. ``ffmpeg/lib`` also holds conda-forge's libstdc++ and zlib, which then
 load before the system's in every program in that shell, so set it in the shells that run M*
-rather than in a shell profile. If ``ulimit -n`` prints 1024, raise the open-file limit in
+rather than in a shell profile. The block deletes conda-forge's OpenSSL from it, because with it
+on ``LD_LIBRARY_PATH`` the system's ``openssl`` fails to start (on some hosts ``curl`` and
+``git`` over HTTPS too), and PyTorch Inductor, which runs ``openssl``, can't build CPU kernels. A
+later ``micromamba install`` or ``update`` in ``ffmpeg`` puts conda-forge's OpenSSL back, so
+delete it again after one; the ``openssl`` check fails until you do. If ``ulimit -n`` prints 1024, raise the open-file limit in
 those shells too, for example with ``ulimit -n 16384``, since Inductor's autotuning can run
 out of file descriptors at 1024.
 
