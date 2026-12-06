@@ -37,7 +37,7 @@ from mstar.conductor.routing import ReplicaRouter, RoutingHandle
 from mstar.conductor.workers import accelerator_type, deployment_workers
 from mstar.distributed.base import ShardingConfig
 from mstar.distributed.communication import GlobalParallelConfig, WorkerParallelGroups
-from mstar.distributed.utils import keep_bootstrap_sockets_on_loopback
+from mstar.distributed.loopback import keep_bootstrap_sockets_on_loopback
 from mstar.engine.resources import KVReqConfig, ResourceReqConfig
 from mstar.engine.resources.kv.config import (
     KVSpec,
