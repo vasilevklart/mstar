@@ -262,9 +262,10 @@ class Resource(ResidentHooks, ABC):
         bucket's in `AcceleratorGraphRunner`, its region's first shape's in `PiecewiseAcceleratorGraphRunner`),
         so an answer read off ``step`` holds for the whole config, and one that depends on the bucket reads ``spec``
         (`CGSlotSpec.max_row_tokens` bounds the rows a replay of it carries). A bucket some resource refuses is
-        warmed up and runs eagerly; a config whose every bucket is refused captures nothing. Answer from these and
-        the resource's configuration alone, never per-rank state, so every rank refuses the same buckets.
-        ``spec`` is None when the caller asks about the step alone."""
+        warmed up and runs eagerly, even every bucket of a config. Answer from these and the resource's
+        configuration alone, never per-rank state, so every rank refuses the same buckets. ``spec`` is None when
+        the runner asks about the step alone, first: refusing that drops the whole config, which then captures,
+        warms up and caps nothing."""
         return self.can_capture()
 
     @property

@@ -331,6 +331,57 @@ def test_a_bound_of_zero_leaves_decode_captured(on_platform, aiter_installed):
     assert captures(manager, batched(128))
 
 
+def test_a_bound_of_zero_keeps_the_prefill_configs_warmed_up_and_eager(on_platform, aiter_installed, caplog):
+    """Through the graph runner, a bound of 0 refuses every bucket of a text prefill config, one by one, while
+    the step alone is capturable. The config stays: its buckets are built and warmed up on the eager kernel, so
+    their eager peak is sized beside the graphs, and run eagerly, it still caps its walk's batch, and nothing is
+    logged as an error for a setting the deployment chose. Decode still captures."""
+    from unittest.mock import Mock
+
+    from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
+    from mstar.model.submodule_base import NodeInputs
+
+    on_platform(_Mi300x())
+    manager = build(device=torch.device("cuda"), max_captured_prefill_tokens=0)
+    configs = [
+        BatchedAcceleratorGraphConfig(
+            capture_graph_walk="decode", capture_batch_sizes=[1, 4],
+            single_request_inputs=NodeInputs(tensor_inputs={}, input_seq_len=1),
+        ),
+        PackedAcceleratorGraphConfig(
+            capture_graph_walk="prefill_text", capture_token_lengths=[64, 256], capture_batch_sizes=[1, 2],
+            make_node_input=lambda n: NodeInputs(tensor_inputs={}, input_seq_len=n),
+        ),
+    ]
+    submodule = SimpleNamespace(
+        get_accelerator_graph_configs=lambda *args: configs, compiled_entries_per_shape=1,
+        declare_step=Mock(return_value=SimpleNamespace(steps={BACKEND: LinearAttnStep()}, state={})),
+    )
+    step_runner = Mock()
+    step_runner.build_accelerator_graph_buffers.side_effect = (
+        lambda slots, max_bs, max_seq_len, node_name: manager.build_accelerator_graph_buffers(
+            slots, max_bs, max_seq_len,
+        )
+    )
+    runner = AcceleratorGraphRunner(
+        submodule_name="llm", submodule=submodule, resources={BACKEND: manager}, step_runner=step_runner,
+        device=torch.device("cpu"), autocast_dtype=None, joint_comm_group=SimpleNamespace(world_size=1),
+        num_slots=2, head_shards=1,
+    )
+    with caplog.at_level("INFO"):
+        specs = runner.prepare_for_capture()
+
+    prefill = {(bs, n) for bs in (1, 2) for n in (64, 256)}
+    assert {(spec.bs, spec.num_tokens) for spec in specs if spec.bucket.graph_walk == "prefill_text"} == prefill
+    assert {(bucket.bs, bucket.num_tokens) for bucket in runner._refused} == prefill
+    assert {(bucket.bs, bucket.num_tokens) for bucket in manager._eager_buckets} == prefill
+    assert not runner.dropped_buckets
+    assert runner.max_batch_size_for("prefill_text") == 2 and runner.max_batch_size_for("decode") == 4
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert not errors, errors
+    assert any("runs 4 of its 4 buckets eagerly" in r.getMessage() for r in caplog.records), caplog.text
+
+
 def test_the_bound_is_a_deployment_setting(on_platform, aiter_installed):
     on_platform(_Mi300x())
     pool = pool_spec()
