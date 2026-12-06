@@ -55,6 +55,30 @@ outright cannot leave workers behind holding GPU memory. The conductor watches t
 server the same way, so an API server that is killed outright takes the whole deployment
 down with it. SIGINT and SIGTERM shutdowns are unaffected.
 
+Compile pool
+------------
+
+Inductor compiles in a pool of worker processes, which it starts at a process's first
+compile: a sidecar process, which starts ``TORCHINDUCTOR_COMPILE_THREADS`` compile
+processes. By default it retires the pool after a minute without a compile, and starts a
+new one for the next compile. A worker of the new pool that starts while the old pool shuts
+down can wait forever, and once every worker of the new pool waits, so does the compile
+waiting on them (`pytorch/pytorch#200848
+<https://github.com/pytorch/pytorch/issues/200848>`_). Python 3.12.8 and 3.13.1 shortened
+that window but didn't close it, so on every Python each M* worker turns the retire off for
+every pool in its process before it loads its model, without changing any compile-cache key.
+
+A worker that compiles therefore keeps its pool's processes for its whole life, idle between
+compiles, with their host memory. Unset, ``TORCHINDUCTOR_COMPILE_THREADS`` is the smaller of
+32 and the number of CPUs the worker may use, so eight GPU workers on one host keep eight
+sidecars and up to 256 compile processes. Lowering it keeps fewer, and doesn't change any
+compile-cache key; with 1 there is no pool. With ``TORCHINDUCTOR_FX_COMPILE_MODE=subprocess``,
+Inductor compiles in a child process whose own pool still retires, and M* warns.
+
+One way to the hang remains, and it isn't new: when a compile process dies (killed for
+memory, or a crash), the sidecar starts a new pool at once, while the broken one may still be
+shutting down.
+
 Core design principles
 ----------------------
 
