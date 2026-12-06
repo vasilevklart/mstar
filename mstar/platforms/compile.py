@@ -1,11 +1,13 @@
-"""The platform's Inductor settings for one compiled callable, and a process-wide fix to
-Inductor's autotuning."""
+"""The platform's Inductor settings for one compiled callable, and process-wide fixes to
+Inductor's compile pool and its autotuning."""
 
 from __future__ import annotations
 
 import copy
 import functools
 import logging
+import platform
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -42,6 +44,47 @@ def with_inductor_overrides(
             return fn(*args, **kwargs)
 
     return forward
+
+
+# CPython before 3.12.8 (Ubuntu 24.04's 3.12.3 too) and 3.13.0 hang: a pool's weakref callback takes a lock (gh-125451)
+RETIRED_POOL_CAN_HANG = sys.version_info < (3, 12, 8) or (3, 13) <= sys.version_info < (3, 13, 1)
+
+
+def start_compile_pool() -> None:
+    """Where a retired compile pool can hang the next one, build Inductor's compile pool without
+    its idle retire, before the process's first compile.
+
+    Inductor's compile sidecar retires a pool that returned nothing for a minute with
+    ``shutdown(wait=False)``, and builds a new one for the next compile. Until the old workers
+    exit, the old pool's manager thread holds its shutdown lock. Before CPython 3.12.8 and 3.13.1,
+    a worker that frees the old pool (a GC that collects it, in a new worker that inherited it)
+    runs a callback that takes that lock, so a worker of the new pool forked in that window waits
+    on it forever, and so does the compile that gave it a job (pytorch/pytorch#200848).
+
+    The pool reads ``quiesce_async_compile_pool`` once, when it is built, so the setting is
+    patched only around the build: as a config value it is part of every graph's cache key. The
+    first caller builds the one pool, so this must run before anything compiles. It warns when the
+    pool still retires, which happens if one was built first or the setting is forced from the
+    environment.
+    """
+    if not RETIRED_POOL_CAN_HANG:
+        return
+    import torch._inductor.config as inductor_config
+    from torch._inductor.async_compile import AsyncCompile
+    from torch._inductor.compile_worker.subproc_pool import SubprocPool
+
+    with inductor_config.patch(quiesce_async_compile_pool=False):
+        AsyncCompile.warm_pool()
+    if not AsyncCompile.process_pool.cache_info().currsize:
+        return  # one compile thread: no pool
+    pool = AsyncCompile.process_pool()
+    if isinstance(pool, SubprocPool) and pool.timer is not None:
+        logger.warning(
+            "Inductor's compile pool retires after a minute without a compile, and on Python %s a "
+            "compile after that can hang (pytorch/pytorch#200848). Either something compiled before "
+            "the worker built its pool or TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL is set. Python "
+            "3.12.8 and later doesn't hang.", platform.python_version(),
+        )
 
 
 def _split_scan_minimum(meta: dict) -> int:
