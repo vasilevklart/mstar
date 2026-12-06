@@ -319,13 +319,13 @@ nothing at install time:
    # <extras>: the extras of the models you serve
    uv pip install --overrides rocm-overrides.txt -e ".[<extras>]"
    git clone --branch "v0.6.18+amd.2" https://github.com/ROCm/flashinfer.git amd-flashinfer
-   # the version override skips a slow walk over every git tag
-   SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER=0.6.18+amd.2 uv pip install ./amd-flashinfer
+   uv pip install ./amd-flashinfer
    python -c "import flashinfer.rocm"   # only the fork has this module
 
 Its kernels compile with ``hipcc`` on first use, into ``~/.cache/flashinfer``
 (``FLASHINFER_WORKSPACE_BASE`` moves it). The fork supports ``gfx942`` and ``gfx950`` GPUs
-only.
+only. Use the ``v0.6.18+amd.2`` tag: M* plans captured attention faster on it, and on
+another tag it falls back to FlashInfer's own planner with a warning.
 
 omnivoice (OmniVoice)
 ---------------------

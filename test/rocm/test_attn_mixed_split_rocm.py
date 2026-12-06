@@ -3,8 +3,8 @@
 `FlashInferMixedWrapper` plans the one-token rows on the decode wrapper and
 the prompt rows on the prefill wrapper, with the backend and decode
 tensor-core choice ``flashinfer_kwargs`` gives ROCm (fa2). Checked eagerly and
-as the engine runs it: planned at capture, captured, then replanned for other
-mixes and replayed.
+as the engine runs it: planned at capture, captured, then replanned directly
+for other mixes and replayed.
 
     pytest test/rocm/test_attn_mixed_split_rocm.py
 """
@@ -134,7 +134,7 @@ def test_eager_mixed_step_matches_fp32_attention():
     assert torch.equal(mixed.run(q, cache), out)
 
 
-def test_captured_mixed_step_replays_other_mixes():
+def test_captured_mixed_step_replays_other_mixes(monkeypatch):
     mixed = _mixed()
     cache = _cache(1)
     q_buf = torch.zeros(BUCKET_TOKENS, QO_HEADS, DIM, dtype=torch.bfloat16, device=DEV)
@@ -149,9 +149,23 @@ def test_captured_mixed_step_replays_other_mixes():
     with torch.cuda.graph(graph):
         out = mixed.run(q_buf, cache)
 
+    # each half replans on FlashInfer's planner directly (`_plan_direct`), around its plan(): on a
+    # build it wasn't checked against, it would fall back to plan() with only a warning
+    full_plans = []
+
+    def counted(half, plan):
+        def wrapped(*args, **kwargs):
+            full_plans.append(half)
+            return plan(*args, **kwargs)
+        return wrapped
+
+    for half in ("_prefill", "_decode"):
+        native = getattr(mixed, half).attn_wrapper
+        monkeypatch.setattr(native, "plan", counted(half, native.plan))
     for i, rows in enumerate(REPLAY_ROWS):
         plan = _layout(rows)
         mixed.plan(causal=True, dtype=torch.bfloat16, **plan)
+        assert not full_plans, f"{full_plans} replanned with FlashInfer's plan(), not directly"
         q = torch.randn(BUCKET_TOKENS, QO_HEADS, DIM, generator=torch.Generator(device=DEV).manual_seed(i),
                         device=DEV).to(torch.bfloat16)
         q_buf.copy_(q)
