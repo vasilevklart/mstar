@@ -663,9 +663,9 @@ MOE_ROW_KEYS = {"BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "GROUP_SIZE_M"}
 
 
 @pytest.mark.parametrize("path", sorted(TABLE_DIR.glob("*/*.json")), ids=lambda p: f"{p.parent.name}/{p.name}")
-def test_shipped_tables_are_well_formed(path):
+def test_shipped_tables_are_well_formed(path, monkeypatch):
     """Every table in the package parses, is filed under its op, keys its entries by that op's
-    shape, ends each with a '*' row, and holds configs the op's kernels take."""
+    shape, ends each with a '*' row, and holds configs the op's kernels take on its GPUs."""
     op = registry.get_op(path.parent.name)
     entries = parse_table(json.loads(path.read_text()), op.name, str(path))
     assert entries
@@ -674,14 +674,23 @@ def test_shipped_tables_are_well_formed(path):
         op.check_rows(entry.rows, entry.source)
         assert file_stem(entry.provenance["device"]) == path.stem or entry.provenance.get("arch") == path.stem
         if op.name == "moe_gemm":
+            from mstar import platforms
             from mstar.utils.fused_moe import kernels
 
+            # an AMD table's HIP options load where its GPUs read it, on ROCm
+            vendor = platforms.RocmPlatform if path.stem.startswith(("AMD_", "gfx")) else platforms.CudaPlatform
+            monkeypatch.setattr(platforms, "resolve_platform", vendor)
             kernels._entry_tiles(entry)
             for _, choice in entry.rows:
                 assert MOE_ROW_KEYS <= set(choice.config)
                 down = choice.config.get("down", {})
                 assert "BLOCK_SIZE_M" not in down
                 assert all(type(v) is int for k, v in {**choice.config, **down}.items() if k != "down")
+                # nothing a launch would misread, and no MFMA wider than a GEMM's tile
+                up_keys, down_keys = set(choice.config) - {"down"}, set(down)
+                assert up_keys | down_keys <= MOE_ROW_KEYS | {"num_warps", "num_stages", *kernels.HIP_OPTIONS}
+                for gemm in (choice.config, {**choice.config, **down}):
+                    assert gemm.get("matrix_instr_nonkdim", 0) <= min(gemm["BLOCK_SIZE_M"], gemm["BLOCK_SIZE_N"])
         if op.name == "moe_decode":
             pytest.importorskip("triton")
             from mstar.utils.fused_moe import decode
