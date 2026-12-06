@@ -79,7 +79,6 @@ from mstar.engine.state.analysis import host_field_holders, split_read_problems
 from mstar.engine.state.contract import Array
 from mstar.engine.state.state_op import bind_state_ops
 from mstar.graph.runtime.base import GraphRuntime
-from mstar.kernels.miopen_db import seed_user_db
 from mstar.model.base import keyed_labels
 from mstar.model.submodule_base import (
     EMPTY_INPUT_METADATA,
@@ -100,7 +99,6 @@ from mstar.model.submodule_base import (
     StopPolicy,
     engine_step,
 )
-from mstar.platforms import current_platform
 from mstar.platforms.compile import keep_split_scans_in_their_workspace, with_inductor_overrides
 from mstar.profile.worker import ExecTimings
 from mstar.utils import knobs
@@ -1156,8 +1154,6 @@ class Engine:
         return self._submodules[node_name].precision.autocast_dtype
 
     def warmup(self) -> None:
-        # before the engine's first forwards, all of which run below
-        self._seed_miopen()
         # before capture: a region inside a captured graph compiles in its warm-up
         self._compile_regions()
         ag_runners: dict[str, AcceleratorGraphRunner] = {}
@@ -1283,17 +1279,6 @@ class Engine:
                 f"resources keep {sum(deferred.values()) / 2**20:.0f} MiB of {self._device} for tensors they hold "
                 f"none of at load ({kept}), and it has {room / 2**20:.0f} MiB left after load; lower one of them "
                 "under the deployment's resources:, as a sized Value's max_bytes")
-
-    def _seed_miopen(self) -> None:
-        """On ROCm, add the shipped MIOpen find results for this GPU and MIOpen build to MIOpen's
-        user db, so that its find takes their picks instead of timing each new conv problem's
-        solvers (docs/mintlify/cold-start.mdx, compile-cache). Having no table to add warns only
-        when a node holds a torch conv layer."""
-        if self._device is None or self._device.type != "cuda" or not current_platform.is_rocm():
-            return
-        convs = any(isinstance(module, torch.nn.modules.conv._ConvNd)
-                    for mgmt in self._submodules.values() for module in mgmt.submodule.modules())
-        seed_user_db(self._device, warn_missing=convs)
 
     def _plan_captures(
         self, ag_runners: dict[str, AcceleratorGraphRunner],

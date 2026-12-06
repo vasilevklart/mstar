@@ -105,18 +105,9 @@ def _engine_default():
         torch.backends.cudnn.allow_tf32 = True
 
 
-@pytest.fixture(autouse=True)
-def _no_miopen_seeding(monkeypatch):
-    """On ROCm the engine seeds MIOpen's user db as its warm-up starts; no test here writes the
-    real one (the test of the seeding records the call instead)."""
-    monkeypatch.setattr(engine_module, "seed_user_db", lambda device, **kwargs: None)
-
-
 def _platform(monkeypatch, rocm: bool) -> None:
-    """Pin the platform ``cudnn_benchmark`` and the engine see, so a test holds on either build."""
-    platform = SimpleNamespace(is_rocm=lambda: rocm)
-    monkeypatch.setattr(fp32_precision, "current_platform", platform)
-    monkeypatch.setattr(engine_module, "current_platform", platform)
+    """Pin the platform ``cudnn_benchmark`` sees, so a test holds on either build."""
+    monkeypatch.setattr(fp32_precision, "current_platform", SimpleNamespace(is_rocm=lambda: rocm))
 
 
 def test_a_node_s_forward_runs_under_its_declared_precision():
@@ -515,41 +506,6 @@ def test_capture_cudnn_benchmark_searches_nothing_on_rocm(monkeypatch):
         {node: {"blocks": _Sizer(f"{node}/region")} for node in ("tuned", "plain")},
     )
     assert seen == [("tuned", False), ("tuned/region", False), ("plain", False), ("plain/region", False)]
-
-
-class _Conv(_Recorder):
-    def __init__(self):
-        super().__init__()
-        self.conv = torch.nn.Conv1d(1, 1, 3)
-
-
-@pytest.mark.parametrize("rocm, device, nodes, seeded", [
-    (True, "cuda", {"conv": _Conv, "plain": _Recorder}, [True]),
-    (True, "cuda", {"plain": _Recorder}, [False]),   # seeded too, but no table is no warning
-    (False, "cuda", {"conv": _Conv}, []),
-    (True, "cpu", {"conv": _Conv}, []),
-])
-def test_the_warmup_seeds_miopen_first_on_rocm(monkeypatch, rocm, device, nodes, seeded):
-    """On ROCm the engine adds the shipped MIOpen find results to MIOpen's user db before its
-    first forward, for every start (``mstar.kernels.miopen_db``); a missing table warns only
-    when a node holds a conv layer."""
-    seen: list = []
-
-    class _StopError(Exception):
-        """Raised by the warm-up's next stage, so nothing after it runs."""
-
-    def compile_regions():
-        seen.append("compile")
-        raise _StopError
-
-    _platform(monkeypatch, rocm=rocm)
-    monkeypatch.setattr(engine_module, "seed_user_db", lambda dev, warn_missing: seen.append((dev, warn_missing)))
-    engine = _engine({name: node() for name, node in nodes.items()})
-    monkeypatch.setattr(engine, "_device", torch.device(device))
-    monkeypatch.setattr(engine, "_compile_regions", compile_regions)
-    with pytest.raises(_StopError):
-        engine.warmup()
-    assert seen == [(torch.device(device), warn) for warn in seeded] + ["compile"]
 
 
 @pytest.mark.parametrize("fails", [False, True])

@@ -2233,7 +2233,8 @@ methods are:
    so on a deployment that sets ``gpu_memory_fraction`` the engine holds the
    allocator to that share while it sizes the node's captures, and the boot fails
    if the node's largest eager step does not fit in it beside what the worker
-   already holds. On ROCm the setting does nothing; the server startup guide's
+   already holds. On ROCm the setting leaves ``torch.backends.cudnn.benchmark``
+   off, and only the allocator cap applies; the server startup guide's
    compile-cache section says why.
 
 ``after_forward(outputs, request_infos, inputs, piecewise_runners=None)`` (optional)

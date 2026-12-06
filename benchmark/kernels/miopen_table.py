@@ -113,8 +113,9 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="miopen-table-") as scratch:
         db = args.db or Path(scratch)
         db.mkdir(parents=True, exist_ok=True)
-        if any(db.glob("*.ufdb.txt")):
-            sys.exit(f"{db} already holds a find-db; the table must come from cold starts only")
+        # a find-db would skip problems, and a tuned perf-db (*.udb.txt) would change the timings
+        if any(db.iterdir()):
+            sys.exit(f"{db} is not empty; the table must come from cold starts on an empty MIOpen db")
         for model in args.models:
             took = cold_start(model, db, args.port, args.timeout, shlex.split(args.serve_args))
             print(f"{model}: healthy in {took:.0f} s", flush=True)
