@@ -122,19 +122,46 @@ class S3Gen(nn.Module):
     def enable_graphs(
         self, rows: Sequence[int] = (1, 2, 4, 8), max_graphs: int = 64, *,
         stages: Sequence[str] = ("solve", "encoder", "vocoder"), token_bucket: int = 32,
+        vocoder_frame_bucket: int, vocoder_max_frames: int,
     ) -> "SolveGraphs | None":
         """Replay the flow solve (one graph per rows x frames x steps), the
-        token encoder (per rows x token bucket) and the vocoder (per exact
-        length) from CUDA graphs; ``stages`` picks which."""
+        token encoder (per rows x token bucket) and the vocoder (per frame
+        bucket, ``vocoder_bucket``, up to ``vocoder_max_frames``; bucket 0 =
+        per exact length) from CUDA graphs; ``stages`` picks which. The
+        vocoder's buckets are captured by ``warm_vocoder_graphs``, or on first
+        use until it runs."""
         self.solver = SolveGraphs(self.solve, rows=rows, max_graphs=max_graphs) if "solve" in stages else None
         self.encoder_graphs = (
             EncoderGraphs(self.flow_encoder, rows=rows, token_bucket=token_bucket, max_graphs=max_graphs)
             if "encoder" in stages else None
         )
+        hift = self.config.hift
         self.vocoder_graphs = (
-            VocoderGraphs(self.vocoder.spectrum, max_graphs=2 * max_graphs) if "vocoder" in stages else None
+            VocoderGraphs(
+                self.vocoder.spectrum, max_graphs=2 * max_graphs, frame_bucket=vocoder_frame_bucket,
+                max_frames=vocoder_max_frames, samples_per_frame=hift.upsample_factor, hop=hift.istft_hop_len,
+            )
+            if "vocoder" in stages else None
         )
         return self.solver
+
+    @torch.no_grad()
+    def warm_vocoder_graphs(self, cache_samples: int) -> int:
+        """Capture every vocoder bucket now (``VocoderGraphs.warmup``), with a
+        chunk's excitation cache ``cache_samples`` long and without (0: without
+        only). Returns how many graphs were captured."""
+        graphs = self.vocoder_graphs
+        if graphs is None or not graphs.buckets():
+            return 0
+        gen = torch.Generator(device=self.device).manual_seed(0)
+        mel = torch.randn(
+            1, self.config.hift.in_channels, graphs.max_frames, device=self.device, dtype=self.dtype, generator=gen,
+        )
+        noise = self.vocoder.draw_noise(mel, gen)
+        example = {"mel": mel, "phase": noise.phase, "harmonic": noise.harmonic}
+        if cache_samples:
+            example["cache"] = torch.zeros(1, 1, cache_samples, device=self.device, dtype=self.dtype)
+        return graphs.warmup(example)
 
     @property
     def device(self) -> torch.device:

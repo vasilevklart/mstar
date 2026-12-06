@@ -161,6 +161,7 @@ class ChatterboxModel(Model):
         s3gen_frame_bucket: int | None = None,
         s3gen_graphs: bool | None = None,
         s3gen_graph_stages: str | None = None,
+        s3gen_vocoder_frame_bucket: int | None = None,
         s3gen_estimator_dtype: str | None = None,
         t3_prefill_graphs: bool | None = None,
         s3gen_max_batch_size: int | None = None,
@@ -224,6 +225,12 @@ class ChatterboxModel(Model):
         if unknown := stages - {"solve", "encoder", "vocoder"}:
             raise ValueError(f"unknown s3gen_graph_stages {sorted(unknown)}; choose from solve, encoder, vocoder")
         self._graph_stages = tuple(sorted(stages))
+        if s3gen_vocoder_frame_bucket is not None:
+            from mstar.model.chatterbox.components.s3gen_graphs import vocoder_frame_step
+
+            self.config.s3gen_vocoder_frame_bucket = vocoder_frame_step(
+                _integer("s3gen_vocoder_frame_bucket", s3gen_vocoder_frame_bucket, low=0, high=1024),
+            )
         if s3gen_estimator_dtype is not None:
             self.config.s3gen_estimator_dtype = str(s3gen_estimator_dtype)
         if t3_prefill_graphs is not None:
@@ -891,16 +898,25 @@ class ChatterboxModel(Model):
             embedding=gen["embedding"].to(device),
         )
         if self.config.s3gen_graphs:
-            solver = s3gen.enable_graphs(
-                rows=_graph_rows(self.config.s3gen_max_batch_size), stages=self._graph_stages,
-                token_bucket=max(1, self.config.s3gen_frame_bucket // self.config.s3gen.token_mel_ratio),
-            )
-            if solver is not None and DeviceCapability.of(device).graph_backend is not None:
-                self._warm_solve_graphs(s3gen, solver, builtin.prompt_feat.shape[1])
+            solver = s3gen.enable_graphs(**self._s3gen_graph_options())
+            backend = DeviceCapability.of(device).graph_backend
+            if backend is not None:
+                if solver is not None:
+                    self._warm_solve_graphs(s3gen, solver, builtin.prompt_feat.shape[1])
+                self._warm_vocoder_graphs(s3gen, backend)
         return S3GenSubmodule(
             s3gen.eval(), self._s3_tokenizer(device), self.config,
             builtin_voice=builtin, watermarker=self._watermarker(device),
         )
+
+    def _s3gen_graph_options(self) -> dict[str, Any]:
+        """``S3Gen.enable_graphs``'s arguments, from the config."""
+        cfg = self.config
+        return {
+            "rows": _graph_rows(cfg.s3gen_max_batch_size), "stages": self._graph_stages,
+            "token_bucket": max(1, cfg.s3gen_frame_bucket // cfg.s3gen.token_mel_ratio),
+            "vocoder_frame_bucket": cfg.s3gen_vocoder_frame_bucket, "vocoder_max_frames": vocoder_max_frames(cfg),
+        }
 
     def _graph_warmup_frames(self, prompt_frames: int) -> list[int]:
         """Solve lengths (bucketed) the streaming chunks of the built-in voice
@@ -949,6 +965,26 @@ class ChatterboxModel(Model):
         captured = solver.warmup(frames, self.config.generation.n_cfm_timesteps, example)
         logger.info(
             "S3Gen: captured %d flow-solve graphs for %s frames x rows %s", captured, frames, list(solver.rows),
+        )
+
+    def _warm_vocoder_graphs(self, s3gen, backend) -> None:
+        """Every vocoder bucket, captured at load: their memory is taken before
+        the engine's capture plan reads what is free, and serving captures none.
+        Streamed chunks after the first carry the held-back excitation
+        (``S3GenSubmodule.cache_samples``); an unstreamed utterance never does,
+        so then the buckets are captured without it only."""
+        graphs = s3gen.vocoder_graphs
+        if graphs is None or not graphs.frame_bucket:
+            return
+        cfg = self.config
+        streamed = cfg.stream_chunk_tokens > 0
+        cache_samples = cfg.stream_mel_cache_frames * cfg.s3gen.hift.upsample_factor if streamed else 0
+        before = backend.memory_allocated()
+        captured = s3gen.warm_vocoder_graphs(cache_samples)
+        logger.info(
+            "S3Gen: captured %d vocoder graphs for %s frames, %s, %.0f MiB allocated",
+            captured, graphs.buckets(), "with and without a cache" if cache_samples else "without a cache",
+            (backend.memory_allocated() - before) / 2**20,
         )
 
     def _watermarker(self, device: str):
@@ -1013,6 +1049,18 @@ def _graph_rows(max_rows: int) -> tuple[int, ...]:
     if rows[-1] != max_rows:
         rows.append(int(max_rows))
     return tuple(rows)
+
+
+def vocoder_max_frames(cfg: ChatterboxConfig) -> int:
+    """The most mel frames a streamed chunk's vocoder call takes: the largest
+    chunk, with the look-ahead and trailing silence the last one adds, behind
+    the held-back frames (``S3GenSubmodule._plan_chunk``). A longer call runs
+    eagerly at its own length: an utterance that reaches S3Gen whole, as every
+    one does with ``stream_chunk_tokens=0``, and is longer than the largest
+    chunk."""
+    chunk = max(cfg.stream_max_chunk_tokens, cfg.stream_chunk_tokens, cfg.stream_first_chunk_tokens)
+    tokens = chunk + cfg.s3gen.encoder.pre_lookahead_len + cfg.trailing_silence_tokens
+    return cfg.s3gen.token_mel_ratio * tokens + cfg.stream_mel_cache_frames
 
 
 def _parse_dtype(name: str) -> torch.dtype:

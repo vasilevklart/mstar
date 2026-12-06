@@ -31,6 +31,19 @@ def _get_padding(kernel_size: int, dilation: int = 1) -> int:
     return int((kernel_size * dilation - dilation) / 2)
 
 
+def _valid_mask(length: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    """``[B, 1, L]`` mask of the positions of ``like`` (``[B, C, L]``) below each
+    row's ``length`` (``[B]``), in ``like``'s dtype. Multiplying a padded
+    activation by it puts back the zeros its exact-length twin is padded with,
+    so the next convolution sees what it would without the padding."""
+    positions = torch.arange(like.shape[-1], device=like.device)
+    return (positions[None, None, :] < length[:, None, None]).to(like.dtype)
+
+
+def _masked(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    return x if mask is None else x * mask
+
+
 class Snake(nn.Module):
     """``x + sin^2(alpha x) / alpha`` with one learned ``alpha`` per channel."""
 
@@ -59,11 +72,13 @@ class ResBlock(nn.Module):
         self.activations1 = nn.ModuleList([Snake(channels) for _ in dilations])
         self.activations2 = nn.ModuleList([Snake(channels) for _ in dilations])
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """``mask`` (``_valid_mask``) zeroes each conv's output past the valid length
+        of a right-padded ``x`` that is already zero there (Snake keeps 0 at 0)."""
         layers = zip(self.activations1, self.convs1, self.activations2, self.convs2, strict=True)
         for act1, conv1, act2, conv2 in layers:
-            xt = conv1(act1(x))
-            xt = conv2(act2(xt))
+            xt = _masked(conv1(act1(x)), mask)
+            xt = _masked(conv2(act2(xt)), mask)
             x = xt + x
         return x
 
@@ -81,9 +96,17 @@ class F0Predictor(nn.Module):
         self.condnet = nn.Sequential(*layers)
         self.classifier = nn.Linear(cond_channels, 1)
 
-    def forward(self, mel: torch.Tensor) -> torch.Tensor:
-        x = self.condnet(mel).transpose(1, 2)
-        return torch.abs(self.classifier(x).squeeze(-1))
+    def forward(self, mel: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """``mask`` (``_valid_mask``) as in ``ResBlock``, for a right-padded mel
+        already zero past its valid frames: their f0 is the unpadded mel's (ELU
+        keeps 0 at 0); past them a don't-care, which the source passes on to
+        samples nothing reads."""
+        x = mel
+        for layer in self.condnet:
+            x = layer(x)
+            if isinstance(layer, nn.Conv1d):
+                x = _masked(x, mask)
+        return torch.abs(self.classifier(x.transpose(1, 2)).squeeze(-1))
 
 
 @dataclass
@@ -210,10 +233,21 @@ class HiFTGenerator(nn.Module):
     def upsample_factor(self) -> int:
         return self.config.upsample_factor
 
-    def _stft(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _stft(self, x: torch.Tensor, length: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """The centred STFT of ``x`` (``[B, L]``). With ``length`` (``[B]``), of
+        ``x[:, :length]`` only, for an ``x`` right-padded past it: the centring
+        reflects at that length rather than at the padding, so every frame up to
+        ``length // hop`` is the exact-length transform's (frames past it are not)."""
+        n_fft, hop = self.config.istft_n_fft, self.config.istft_hop_len
+        if length is not None:
+            pad = n_fft // 2
+            # torch.stft(center=True)'s reflect padding, with the right edge at each row's length
+            t = torch.arange(-pad, x.shape[-1] + pad, device=x.device)[None, :]
+            end = length[:, None] - 1
+            index = torch.where(t > end, 2 * end - t, t.abs()).clamp(0, x.shape[-1] - 1)
+            x = x.gather(-1, index)
         spec = torch.stft(
-            x, self.config.istft_n_fft, self.config.istft_hop_len, self.config.istft_n_fft,
-            window=self.stft_window, return_complex=True,
+            x, n_fft, hop, n_fft, window=self.stft_window, center=length is None, return_complex=True,
         )
         spec = torch.view_as_real(spec)
         return spec[..., 0], spec[..., 1]
@@ -239,22 +273,45 @@ class HiFTGenerator(nn.Module):
         x = self._istft(magnitude, phase)
         return torch.clamp(x, -self.config.audio_limit, self.config.audio_limit)
 
-    def decode_spectrum(self, mel: torch.Tensor, source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """mel + excitation -> (magnitude, phase) of the output STFT; capturable."""
-        s_real, s_imag = self._stft(source.squeeze(1))
-        s_stft = torch.cat([s_real, s_imag], dim=1)
+    def decode_spectrum(
+        self, mel: torch.Tensor, source: torch.Tensor, frames: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """mel + excitation -> (magnitude, phase) of the output STFT; capturable.
 
-        x = self.conv_pre(mel)
+        ``frames`` (``[B]``, on the device) are the valid mel frames of a
+        right-padded mel and source (``frames * upsample_factor`` samples). The
+        padding is zeroed, and so is every conv output past its valid length, so
+        the first ``frames * prod(upsample_rates) + 1`` spectrum frames are what
+        the unpadded call gives (to float rounding): one graph serves every
+        length up to the padded one."""
+        hop = self.config.istft_hop_len
+        s_real, s_imag = self._stft(source.squeeze(1), None if frames is None else frames * self.upsample_factor)
+        s_stft = torch.cat([s_real, s_imag], dim=1)
+        # the exact call's spectrum ends after frames * upsample_factor // hop + 1 frames, and the
+        # strided source_downs read zero padding past it; the reflect gather put valid samples there
+        mask = None if frames is None else _valid_mask(frames * (self.upsample_factor // hop) + 1, s_stft)
+        s_stft = _masked(s_stft, mask)
+
+        mask = None if frames is None else _valid_mask(frames, mel)
+        x = _masked(self.conv_pre(_masked(mel, mask)), mask)
+        valid_len = frames
         for i in range(self.num_upsamples):
             x = F.leaky_relu(x, self.config.lrelu_slope)
             x = self.ups[i](x)
+            if valid_len is not None:
+                valid_len = valid_len * self.config.upsample_rates[i]
+                x = x * _valid_mask(valid_len, x)
             if i == self.num_upsamples - 1:
+                # one frame of left reflection: the zeros past the end move on by one
                 x = self.reflection_pad(x)
-            si = self.source_resblocks[i](self.source_downs[i](s_stft))
+                if valid_len is not None:
+                    valid_len = valid_len + 1
+            mask = None if valid_len is None else _valid_mask(valid_len, x)
+            si = self.source_resblocks[i](_masked(self.source_downs[i](s_stft), mask), mask)
             x = x + si
             xs = None
             for j in range(self.num_kernels):
-                out = self.resblocks[i * self.num_kernels + j](x)
+                out = self.resblocks[i * self.num_kernels + j](x, mask)
                 xs = out if xs is None else xs + out
             x = xs / self.num_kernels
 
@@ -295,17 +352,32 @@ class HiFTGenerator(nn.Module):
 
     def spectrum(
         self, mel: torch.Tensor, phase: torch.Tensor, harmonic: torch.Tensor, cache_source: torch.Tensor | None,
+        frames: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Everything but the inverse STFT: ``(magnitude, phase, source)`` from
-        the mel and the excitation draws; deterministic and graph-capturable."""
-        f0 = self.f0_predictor(mel)
+        the mel and the excitation draws; deterministic and graph-capturable.
+
+        ``frames`` (``[B]`` long, on the device): the valid frames of a
+        right-padded mel and ``harmonic`` (the padding any finite values).
+        The first ``frames * upsample_factor`` source samples and ``frames *
+        prod(upsample_rates) + 1`` spectrum frames are then the unpadded call's
+        (``decode_spectrum``), the rest don't-cares. Needs a causal source, no
+        sample of which depends on a later one, as ``HarmonicSource`` (its
+        phase a running sum) is; Step-Audio's ``SineGen2Source`` interpolates
+        its phase, so it is refused ``frames``."""
+        if frames is not None and not isinstance(self.m_source, HarmonicSource):
+            raise ValueError(f"{type(self.m_source).__name__} is not causal: spectrum can't take a padded mel")
+        mel_mask = None if frames is None else _valid_mask(frames, mel)
+        mel = _masked(mel, mel_mask)
+        f0 = self.f0_predictor(mel, mel_mask)
         source = F.interpolate(f0[:, None], scale_factor=float(self.upsample_factor), mode="nearest").transpose(1, 2)
         source = self.m_source(source, HiFTNoise(phase=phase, harmonic=harmonic)).transpose(1, 2)
         if cache_source is not None and cache_source.shape[-1] > 0:
             n = min(cache_source.shape[-1], source.shape[-1])
             head = cache_source[:, :, :n].to(source.dtype)
             source = torch.cat([head, source[:, :, n:]], dim=-1)
-        magnitude, out_phase = self.decode_spectrum(mel, source)
+        # the source past its valid samples is a don't-care: the STFT's gather reads none of it
+        magnitude, out_phase = self.decode_spectrum(mel, source, frames)
         return magnitude, out_phase, source
 
     def forward(self, mel: torch.Tensor, generator: torch.Generator | None = None) -> torch.Tensor:
