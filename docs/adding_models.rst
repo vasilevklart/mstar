@@ -1330,7 +1330,9 @@ The spec types are:
        Mamba-2 runs M*'s own Triton kernels under every backend. AITER's chunked prefill
        builds its schedule on the host, so ``GDNManager.can_capture_step`` refuses a prefill
        capture bucket larger than ``max_captured_prefill_tokens`` (512 by default), which
-       runs eagerly while the config's other buckets capture; smaller ones capture a
+       runs eagerly while the config's other buckets capture; smaller ones capture it on a
+       chunk schedule the bucket bounds (bf16 activations, K = V = 128 on gfx942/gfx950
+       with FlyDSL installed, and no more rows than the pool has slots), or else a
        sequential kernel whose cost grows with the longest row. A config whose every bucket
        is refused (``max_captured_prefill_tokens: 0`` refuses every prefill bucket) is not
        dropped as KDA's is: its buckets are still warmed up, so their eager peak is sized,
