@@ -47,7 +47,6 @@ Keep these directories on writable persistent storage. The conductor logs the re
 | Triton kernels | `<Inductor cache>/triton` | `TRITON_CACHE_DIR` |
 | FlashInfer JIT builds | `~/.cache/flashinfer` | `FLASHINFER_WORKSPACE_BASE` (default: home) |
 | Weights | `$XDG_CACHE_HOME/huggingface` | `HF_HOME` |
-| MIOpen convolution database and kernels (ROCm) | `~/.config/miopen` and `~/.cache/miopen` | `MIOPEN_USER_DB_PATH` and `MIOPEN_CUSTOM_CACHE_DIR` |
 | AITER and FlyDSL modules (ROCm) | AITER's package directory and `~/.aiter` | `AITER_JIT_DIR` and `FLYDSL_RUNTIME_CACHE_DIR` ([AITER's builds](/installation#aiter-cache)) |
 
 `XDG_CACHE_HOME` defaults to `~/.cache`. In a container with a persistent `/cache` mount, set the paths before starting the server:

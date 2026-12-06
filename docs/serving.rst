@@ -1065,8 +1065,8 @@ path and copy a warm cache in at job start.
 
 On ROCm, persist two more:
 
-- ``~/.config/miopen`` and ``~/.cache/miopen``: MIOpen's convolution database and kernels
-  (``MIOPEN_USER_DB_PATH`` and ``MIOPEN_CUSTOM_CACHE_DIR``)
+- MIOpen's convolution database and kernels: the directories ``MIOPEN_USER_DB_PATH`` and
+  ``MIOPEN_CUSTOM_CACHE_DIR`` name; set both, as the job script below does
 - AITER's package directory and ``~/.aiter``: AITER's and FlyDSL's modules (``AITER_JIT_DIR``
   and ``FLYDSL_RUNTIME_CACHE_DIR``, see :ref:`aiter-cache`)
 
