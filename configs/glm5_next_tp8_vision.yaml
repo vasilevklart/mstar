@@ -1,0 +1,33 @@
+model: "glm5_next"
+# GLM-5.3-Flash with image and video input on 8 GPUs: glm5_next_tp8.yaml plus
+# the vision tower, tested on 8x H200. Its comments cover the shared keys, and
+# glm5_next_tp2_vision.yaml's cover the vision ones.
+max_seq_len: 2048
+max_concurrent_requests: 64
+tp_allreduce: "flashinfer"
+tp_allreduce_max_kb: 32768
+tp_async_sched: true
+model_kwargs:
+  moe_quant_kernel: "auto"
+  mtp_num_draft_tokens: 0
+  prefill_graphs: true
+  vision: true
+  max_image_tokens: 1024
+  max_video_tokens: 1024
+resources:
+  kv_cache:
+    max_num_pages: 1025
+    page_size: 128
+  kda_state:
+    max_slots: 65
+node_groups:
+  # The ViT and projector, ~1.1 GB of bf16, beside rank 0's ~38 GB share of the
+  # LLM. Every GPU holds an LLM rank, so no placement keeps the tower off the
+  # TP group's path.
+  - node_names: [vision_encoder]
+    ranks: [0]
+    graph_walks: [prefill_vision]
+  - node_names: [LLM]
+    ranks: [0, 1, 2, 3, 4, 5, 6, 7]
+    tp_size: 8
+    graph_walks: [prefill, prefill_vision, decode]
