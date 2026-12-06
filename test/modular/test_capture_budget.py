@@ -420,8 +420,9 @@ def _fails_in_capture_end(x: torch.Tensor) -> torch.Tensor:
     _succeeds, _runs_out_of_memory,
     pytest.param(_fails_in_capture_end, marks=pytest.mark.skipif(
         current_platform.is_rocm(),
-        reason="HIP doesn't refuse the unjoined side stream at capture_end: the matmul on it never returns, "
-               "a hang in C that pytest-timeout can't stop")),
+        reason="the matmul on the side stream never returns, before capture_end could refuse the capture: "
+               "hipBLASLt reports 'operation not permitted when stream is capturing' (hipblaslt.cpp:147) and "
+               "blocks in the call, a hang in C that pytest-timeout can't stop; issue not filed yet")),
 ])
 def test_a_throwaway_capture_frees_its_memory_pass_or_fail(forward, monkeypatch):
     """torch releases a graph's pool only for a capture that ended. One that
@@ -494,8 +495,9 @@ def _sixteen_graphs():
 @pytest.mark.gpu_exclusive
 @pytest.mark.xfail(
     not current_platform.is_cuda(), strict=True, raises=UncountedExecutableMemoryError,
-    reason="sizing measures a graph's executable memory through libcuda and counts it only on CUDA "
-           "(`_capture_thrown_away`), so the capture plan leaves it out on ROCm: a plan gap, issue to file")
+    reason="`ExecutableMemory.measure` instantiates a graph through libcuda alone, so `_capture_thrown_away` "
+           "counts executable memory only where current_platform.is_cuda(): on ROCm the capture plan counts "
+           "none of it while the graphs take it outside their pool; issue not filed yet")
 def test_graphs_take_no_more_executable_memory_than_sizing_counts():
     """A graph's executable memory is outside the allocator, so no pool shows
     it. On Qwen3-Omni, 162 graphs held 724 MiB beyond their pools, and capture
