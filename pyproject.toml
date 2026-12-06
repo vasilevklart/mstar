@@ -94,7 +94,7 @@ qwen3 = [
 ]
 
 dev = [
-    "ruff<=0.16",
+    "ruff==0.16.0",  # CI's ruff (.github/workflows/ci.yml); test/ci checks they match
     "pytest>=9.0.3",
     "pytest-timeout",  # a per-test limit, so a stuck test is named rather than holding the suite
     "pydub",  # the OmniVoice silence trim's test oracle
@@ -455,7 +455,7 @@ glm = [
 ]
 
 all = [
-    "ruff",
+    "ruff==0.16.0",
     "pytest>=9.0.3",
     "soundfile",
     "silero-vad>=5.1",

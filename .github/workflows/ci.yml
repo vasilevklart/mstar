@@ -23,7 +23,9 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install ruff packaging pyyaml
+          # The ruff pyproject's dev extra pins (test/ci checks they match), so a ruff
+          # release can't fail every PR at once, and a local `ruff check .` agrees with CI.
+          pip install ruff==0.16.0 packaging pyyaml
       - name: Run Ruff
         # Use GitHub’s annotation format so lint errors show inline
         run: ruff check --output-format=github .

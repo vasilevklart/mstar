@@ -16,7 +16,8 @@ python -m pip install --upgrade pip
 
 case "$job" in
     lint)
-        python -m pip install ruff packaging pyyaml
+        # ci.yml's ruff pin (test/ci checks they match)
+        python -m pip install ruff==0.16.0 packaging pyyaml
         ;;
     cpu-smoke|dynamo)
         python -m pip install -r scripts/ci/cpu-torch.txt \
