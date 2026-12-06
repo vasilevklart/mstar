@@ -27,6 +27,7 @@ from test_kv_prefix_lease import _StubTransfer
 from test_kv_prefix_tp import WALKS, _ctx, _follow, _ingest, _send, _step, _tokens
 from test_startup_graph_validation import _qwen3_5
 
+from mstar import platforms
 from mstar.distributed import communication
 from mstar.distributed.communication import CommGroup, JointGroups, WorkerParallelGroups
 from mstar.engine import engine as engine_mod
@@ -34,7 +35,6 @@ from mstar.engine.accelerator_graph_config import BatchedAcceleratorGraphConfig
 from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
 from mstar.engine.engine import Engine
 from mstar.engine.precision import NodePrecision
-from mstar.engine.resources.attn import base as attn_base
 from mstar.engine.resources.attn import flashinfer as fi_mod
 from mstar.engine.resources.attn.base import AttentionManager
 from mstar.engine.resources.attn.config import (
@@ -74,6 +74,7 @@ from mstar.engine.resources.step import BucketKey, ResourceStep, Segment, SlotLe
 from mstar.model.base import declared_resources, deployment_setup, serving_resources
 from mstar.model.qwen3_5.config import GDN_STATE, KV_CACHE, LLM_SHARD
 from mstar.model.submodule_base import NodeInputs, engine_step, with_segment_steps
+from mstar.platforms import CudaPlatform
 from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.model import make_model
 
@@ -1792,6 +1793,18 @@ def test_a_placed_pool_plans_on_fa2_for_auto_from_sm100(monkeypatch):
     assert attn._wrapper_kv_kwargs["backend"] == attn._new_kwargs["backend"] == "fa2"
 
 
+class _Nvidia(CudaPlatform):
+    """A process on an NVIDIA GPU of ``capability`` (None: one reporting none), which AUTO and
+    FlashInfer's kernel choice ask about a ``cuda`` device; nothing here touches the device but the
+    check of its type, so no GPU is needed."""
+
+    def __init__(self, capability):
+        self._capability = capability
+
+    def cuda_capability(self, device=None):
+        return self._capability
+
+
 @pytest.mark.parametrize(("over_sp", "capability", "backend", "outcome"), [
     (True, (9, 0), "fa2", "warned"),
     (True, (9, 0), "auto", "quiet"),  # auto prefills on fa3 on SM90
@@ -1807,10 +1820,7 @@ def test_fa2_over_an_sp_placed_pool(monkeypatch, caplog, over_sp, capability, ba
     """One SP-placed server hung in an fa2 prefill, cause unknown: a warning wherever an SP-placed
     pool prefills on fa2, and a TP-placed pool doesn't care."""
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    # an NVIDIA GPU of this capability (AUTO asks the platform whether it is ROCm)
-    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability, is_rocm=lambda: False)
-    monkeypatch.setattr(fi_mod, "current_platform", platform)
-    monkeypatch.setattr(attn_base, "current_platform", platform)
+    monkeypatch.setattr(platforms, "resolve_platform", lambda: _Nvidia(capability))
     if over_sp:
         joint = JointGroups(tp_group=CommGroup.trivial(), sp_group=_group(0, P), instance=_group(0, P))
     else:
@@ -1832,10 +1842,7 @@ def test_fa2_over_an_sp_placed_pool_holds_for_a_windows_layers(
     node's lockstep steps: the same rule as the placed layers, naming the attention to change. A
     TP-placed pool's window doesn't care."""
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    # an NVIDIA GPU of this capability (AUTO asks the platform whether it is ROCm)
-    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability, is_rocm=lambda: False)
-    monkeypatch.setattr(fi_mod, "current_platform", platform)
-    monkeypatch.setattr(attn_base, "current_platform", platform)
+    monkeypatch.setattr(platforms, "resolve_platform", lambda: _Nvidia(capability))
     if over_sp:
         joint = JointGroups(tp_group=CommGroup.trivial(), sp_group=_group(0, P), instance=_group(0, P))
     else:

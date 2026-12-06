@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from mstar import platforms
 from mstar.engine.resources import (
     AttentionStep,
     BucketKey,
@@ -37,6 +38,7 @@ from mstar.kernels.table import find_entries
 from mstar.model.components.diffusion.attention import dit_entry
 from mstar.model.components.diffusion.denoise_loop import DenoiseLoopSubmodule
 from mstar.model.submodule_base import NodeInputs
+from mstar.platforms import CudaPlatform
 
 GPU = torch.device("cuda", 0)  # a stand-in: nothing here touches it
 B300 = DeviceKey("NVIDIA B300 SXM6 AC", "sm_103")
@@ -46,15 +48,10 @@ H100 = DeviceKey("NVIDIA H100 80GB HBM3", "sm_90")
 DIT_GEOMETRIES = ((24, 128), (30, 128), (32, 128))
 
 
-class _FakeCuda:
-    def is_cuda(self):
-        return True
-
-
 @pytest.fixture
 def gpu(monkeypatch):
-    """Point the table lookups at a stand-in GPU; call with the device key."""
-    monkeypatch.setattr(kernels_module, "current_platform", _FakeCuda())
+    """Point the table lookups at a stand-in NVIDIA GPU; call with the device key."""
+    monkeypatch.setattr(platforms, "resolve_platform", CudaPlatform)
     monkeypatch.setattr(torch.backends.cudnn, "is_available", lambda: True)
     monkeypatch.setattr(kernels_module, "_flashinfer_unavailable", lambda target: None)
     reset_lookups()

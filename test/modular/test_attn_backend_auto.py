@@ -2,9 +2,10 @@
 
 ``AUTO`` resolves to FlashInfer on NVIDIA, Intel and CPU processes, the old
 default. On ROCm it resolves to AITER, or to AMD's FlashInfer build where AITER
-is unsafe or missing. A backend named in a spec or YAML is built as named.
-Builds use the CPU device since the managers allocate nothing until their
-first plan.
+is unsafe or missing, for a GPU device; a CPU device resolves as on the CPU on
+any host. A backend named in a spec or YAML is built as named. Builds use the
+CPU device, or a GPU device as a stand-in on ROCm, since the managers allocate
+nothing until their first plan.
 """
 
 import dataclasses
@@ -68,6 +69,8 @@ from mstar.engine.resources.step import BucketKey, SlotLease
 from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform
 
 CPU = torch.device("cpu")
+# a stand-in: nothing here touches it, and a ROCm process's AUTO picks its kernels for a GPU device only
+GPU = torch.device("cuda", 0)
 
 
 @pytest.fixture(autouse=True)
@@ -91,9 +94,9 @@ def ring_config() -> RingKVConfig:
     )
 
 
-def kv_info(kv_config) -> EngineResourceInfo:
+def kv_info(kv_config, device: torch.device = CPU) -> EngineResourceInfo:
     kv_spec = KVSpec(resource_key="kv", nodes={"node"}, config=kv_config)
-    return EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16, dependencies={"kv": kv_spec})
+    return EngineResourceInfo(device=device, compute_dtype=torch.bfloat16, dependencies={"kv": kv_spec})
 
 
 def attention_spec(**config) -> AttentionSpec:
@@ -338,7 +341,8 @@ def test_yaml_rejects_an_unknown_backend():
 
 @pytest.fixture
 def rocm(monkeypatch):
-    """A ROCm process whose AITER and FlashInfer-ROCm installs each import or not."""
+    """A ROCm process whose AITER and FlashInfer-ROCm installs each import or not. Its tests
+    attend on ``GPU``: a CPU device resolves as on the CPU whatever the host."""
 
     def setup(aiter: bool = True, flashinfer: bool = True, varlen: bool = True):
         monkeypatch.setattr(platforms, "resolve_platform", RocmPlatform)
@@ -368,15 +372,15 @@ def paged(page_size: int, num_qo_heads: int = 4, num_kv_heads: int = 2) -> Paged
 @pytest.mark.parametrize("page_size", [128, 256, 96])
 def test_rocm_auto_is_aiter_where_it_masks_page_tails(rocm, page_size):
     rocm()
-    assert resolve_attn_backend(AttnBackend.AUTO, CPU, page_size) is AttnBackend.AITER
+    assert resolve_attn_backend(AttnBackend.AUTO, GPU, page_size) is AttnBackend.AITER
 
 
 @pytest.mark.parametrize("page_size", [16, 32, 64])
 def test_rocm_auto_prefers_flashinfer_where_aiter_reads_page_tails_unmasked(rocm, page_size):
     rocm()
-    assert resolve_attn_backend(AttnBackend.AUTO, CPU, page_size) is AttnBackend.FLASHINFER
+    assert resolve_attn_backend(AttnBackend.AUTO, GPU, page_size) is AttnBackend.FLASHINFER
     rocm(aiter=False)
-    assert resolve_attn_backend(AttnBackend.AUTO, CPU, page_size) is AttnBackend.FLASHINFER
+    assert resolve_attn_backend(AttnBackend.AUTO, GPU, page_size) is AttnBackend.FLASHINFER
 
 
 @pytest.mark.parametrize("page_size", [16, 32, 64])
@@ -387,30 +391,30 @@ def test_rocm_auto_at_a_page_aiter_reads_unmasked_needs_amds_flashinfer(rocm, pa
     cosyvoice3 ship page_size 64). A config naming ``aiter`` still builds."""
     rocm(flashinfer=False)
     with pytest.raises(RuntimeError, match=rf"page_size {page_size}.*amd-flashinfer.*page_size: 128"):
-        resolve_attn_backend(AttnBackend.AUTO, CPU, page_size)
+        resolve_attn_backend(AttnBackend.AUTO, GPU, page_size)
     with pytest.raises(RuntimeError, match="amd-flashinfer.*page_size: 128"):
-        AttentionManager.build(attention_spec(), kv_info(paged(page_size)))
-    assert resolve_attn_backend(AttnBackend.AITER, CPU, page_size) is AttnBackend.AITER
-    manager = AttentionManager.build(attention_spec(backend=AttnBackend.AITER), kv_info(paged(page_size)))
+        AttentionManager.build(attention_spec(), kv_info(paged(page_size), GPU))
+    assert resolve_attn_backend(AttnBackend.AITER, GPU, page_size) is AttnBackend.AITER
+    manager = AttentionManager.build(attention_spec(backend=AttnBackend.AITER), kv_info(paged(page_size), GPU))
     assert type(manager) is AiterPagedAttentionManager
 
 
 def test_rocm_auto_without_aiter_is_flashinfer(rocm):
     rocm(aiter=False)
-    assert resolve_attn_backend(AttnBackend.AUTO, CPU, 128) is AttnBackend.FLASHINFER
+    assert resolve_attn_backend(AttnBackend.AUTO, GPU, 128) is AttnBackend.FLASHINFER
 
 
 def test_rocm_auto_with_neither_is_a_startup_error(rocm):
     rocm(aiter=False, flashinfer=False)
     with pytest.raises(RuntimeError, match="amd-aiter.*amd-flashinfer"):
-        resolve_attn_backend(AttnBackend.AUTO, CPU, 128)
+        resolve_attn_backend(AttnBackend.AUTO, GPU, 128)
 
 
 def test_an_explicit_backend_is_kept_on_rocm(rocm):
     rocm(aiter=False, flashinfer=False)
     for backend in AttnBackend:
         if backend is not AttnBackend.AUTO:
-            assert resolve_attn_backend(backend, CPU, 128) is backend
+            assert resolve_attn_backend(backend, GPU, 128) is backend
 
 
 def test_cuda_never_asks_for_the_rocm_kernels(monkeypatch):
@@ -422,11 +426,40 @@ def test_cuda_never_asks_for_the_rocm_kernels(monkeypatch):
     monkeypatch.setattr(rocm_attn, "aiter_paged_unavailable_reason", unexpected_import)
     monkeypatch.setattr(rocm_attn, "flashinfer_rocm_unavailable_reason", unexpected_import)
     monkeypatch.setattr(rocm_ragged, "aiter_varlen_unavailable_reason", unexpected_import)
-    assert resolve_attn_backend(AttnBackend.AUTO, CPU, 64) is AttnBackend.FLASHINFER
-    assert resolve_ragged_attn_backend(RaggedAttnBackend.AUTO, CPU) is RaggedAttnBackend.FLASHINFER
-    assert flashinfer_kwargs(paged(128), "auto") == {"backend": "auto", "decode_tensor_cores": True}
+    assert resolve_attn_backend(AttnBackend.AUTO, GPU, 64) is AttnBackend.FLASHINFER
+    assert resolve_ragged_attn_backend(RaggedAttnBackend.AUTO, GPU) is RaggedAttnBackend.FLASHINFER
+    assert flashinfer_kwargs(paged(128), "auto", GPU) == {"backend": "auto", "decode_tensor_cores": True}
     # the spec's decode kernel choice passes through on CUDA
-    assert flashinfer_kwargs(paged(128), "auto", False)["decode_tensor_cores"] is False
+    assert flashinfer_kwargs(paged(128), "auto", GPU, False)["decode_tensor_cores"] is False
+
+
+@pytest.mark.parametrize("platform", [RocmPlatform, CudaPlatform], ids=["rocm", "cuda"])
+def test_a_cpu_device_resolves_as_on_the_cpu_on_any_host(monkeypatch, caplog, platform):
+    """A GPU host's kernels don't take CPU tensors (an MI300X's AITER refuses them), so AUTO for a
+    CPU device is FlashInfer on any host, as on the CPU, without asking for a ROCm kernel library:
+    for what AITER can't serve too, and FlashInfer keeps the spec's arguments."""
+    monkeypatch.setattr(platforms, "resolve_platform", platform)
+
+    def unexpected_import():
+        raise AssertionError("a CPU device's backend asked for a ROCm kernel library")
+
+    monkeypatch.setattr(rocm_attn, "aiter_paged_unavailable_reason", unexpected_import)
+    monkeypatch.setattr(rocm_attn, "flashinfer_rocm_unavailable_reason", unexpected_import)
+    monkeypatch.setattr(rocm_ragged, "aiter_varlen_unavailable_reason", unexpected_import)
+    for page_size in (64, 128):
+        assert resolve_attn_backend(AttnBackend.AUTO, CPU, page_size) is AttnBackend.FLASHINFER
+    assert resolve_attn_backend(AttnBackend.AUTO, CPU, 128, flashinfer_for="a sliding window") is AttnBackend.FLASHINFER
+    assert resolve_ragged_attn_backend(RaggedAttnBackend.AUTO, CPU) is RaggedAttnBackend.FLASHINFER
+    assert flashinfer_kwargs(paged(128), "auto", CPU, False) == {"backend": "auto", "decode_tensor_cores": False}
+    with caplog.at_level(logging.INFO, logger="mstar.engine.resources.attn.base"):
+        paged_manager = AttentionManager.build(attention_spec(sm_scale=0.1), kv_info(paged(128)))
+    assert type(paged_manager) is FlashInferManager and paged_manager._wrapper_kv_kwargs["backend"] == "auto"
+    assert "on ROCm" not in caplog.text, "AUTO for a CPU device took ROCm's case"
+    assert type(CrossAttentionManager.build(cross_spec(), kv_info(paged(128)))) is FlashInferCrossManager
+    ragged = RaggedAttentionSpec(resource_key="ragged", nodes={"node"}, config=ragged_config())
+    assert type(build_resource(ragged, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))) is (
+        FlashInferRaggedManager
+    )
 
 
 @pytest.mark.parametrize(
@@ -434,29 +467,29 @@ def test_cuda_never_asks_for_the_rocm_kernels(monkeypatch):
 )
 def test_flashinfer_on_rocm_is_fa2_without_tensor_cores_where_it_dispatches(rocm, heads, tensor_cores):
     rocm()
-    kwargs = flashinfer_kwargs(paged(128, *heads), "auto")
+    kwargs = flashinfer_kwargs(paged(128, *heads), "auto", GPU)
     assert kwargs == {"backend": "fa2", "decode_tensor_cores": tensor_cores}
     # a backend the deployment named is kept
-    assert flashinfer_kwargs(paged(128, *heads), "aiter")["backend"] == "aiter"
+    assert flashinfer_kwargs(paged(128, *heads), "aiter", GPU)["backend"] == "aiter"
 
 
 def test_flashinfer_on_rocm_without_the_amd_build_names_the_alternatives(rocm):
     rocm(flashinfer=False)
     with pytest.raises(RuntimeError, match="'aiter' or 'auto'"):
-        AttentionManager.build(attention_spec(backend=AttnBackend.FLASHINFER), kv_info(paged(128)))
+        AttentionManager.build(attention_spec(backend=AttnBackend.FLASHINFER), kv_info(paged(128), GPU))
 
 
 def test_rocm_builds_aiter_for_paged_and_cross_attention(rocm):
     rocm()
-    manager = AttentionManager.build(attention_spec(), kv_info(paged(128)))
+    manager = AttentionManager.build(attention_spec(), kv_info(paged(128), GPU))
     assert type(manager) is AiterPagedAttentionManager
-    cross = CrossAttentionManager.build(cross_spec(), kv_info(paged(128)))
+    cross = CrossAttentionManager.build(cross_spec(), kv_info(paged(128), GPU))
     assert type(cross) is AiterCrossManager
 
 
 def test_rocm_flashinfer_manager_is_pinned_to_fa2(rocm):
     rocm()
-    manager = AttentionManager.build(attention_spec(), kv_info(paged(64)))
+    manager = AttentionManager.build(attention_spec(), kv_info(paged(64), GPU))
     assert type(manager) is FlashInferManager
     assert manager._wrapper_kv_kwargs["backend"] == "fa2"
     assert manager._decode_tensor_cores is False
@@ -474,7 +507,7 @@ def test_aiters_non_causal_fallback_takes_flashinfers_rocm_arguments(rocm, monke
         return flashinfer_kwargs(kv_config, backend, *args)
 
     monkeypatch.setattr(rocm_attn, "flashinfer_kwargs", recorded)
-    manager = AttentionManager.build(attention_spec(), kv_info(paged(128, *heads)))
+    manager = AttentionManager.build(attention_spec(), kv_info(paged(128, *heads), GPU))
     assert type(manager) is AiterPagedAttentionManager
     fallback = manager._noncausal_fallback()
     assert type(fallback) is FlashInferManager and asked == ["auto"]
@@ -487,7 +520,7 @@ def test_rocm_flashinfer_splits_a_combined_walk_with_its_decode_kernel_choice(ro
     scheduler's caps, whose decode half takes the same tensor-core choice as a
     decode step."""
     rocm()
-    info = dataclasses.replace(kv_info(paged(64)), max_rows_in_combined={"prefill": 2, "decode": None})
+    info = dataclasses.replace(kv_info(paged(64), GPU), max_rows_in_combined={"prefill": 2, "decode": None})
     split = CombinedSplit("mixed", prefill_walks=("prefill",))
     manager = AttentionManager.build(attention_spec(splits=(split,)), info)
     assert type(manager) is FlashInferManager
@@ -502,14 +535,14 @@ def test_rocm_flashinfer_splits_a_combined_walk_with_its_decode_kernel_choice(ro
 def test_aiter_builds_for_a_split_walk(rocm):
     rocm()
     split = CombinedSplit("mixed", prefill_walks=("prefill",))
-    manager = AttentionManager.build(attention_spec(splits=(split,)), kv_info(paged(128)))
+    manager = AttentionManager.build(attention_spec(splits=(split,)), kv_info(paged(128), GPU))
     assert type(manager) is AiterPagedAttentionManager
 
 
 def test_aiter_is_refused_off_rocm(monkeypatch):
     monkeypatch.setattr(platforms, "resolve_platform", CudaPlatform)
     with pytest.raises(RuntimeError, match="runs on AMD GPUs"):
-        AttentionManager.build(attention_spec(backend=AttnBackend.AITER), kv_info(paged(128)))
+        AttentionManager.build(attention_spec(backend=AttnBackend.AITER), kv_info(paged(128), GPU))
 
 
 def test_aiter_refuses_what_its_kernel_was_not_checked_for(rocm):
@@ -518,9 +551,9 @@ def test_aiter_refuses_what_its_kernel_was_not_checked_for(rocm):
         num_layers=1, num_kv_heads=2, head_dim=512, max_seq_len=64, max_num_pages=4, page_size=128,
     )
     with pytest.raises(ValueError, match="head_dim 512"):
-        AttentionManager.build(attention_spec(backend=AttnBackend.AITER), kv_info(big))
+        AttentionManager.build(attention_spec(backend=AttnBackend.AITER), kv_info(big, GPU))
     info = EngineResourceInfo(
-        device=CPU, compute_dtype=torch.float32,
+        device=GPU, compute_dtype=torch.float32,
         dependencies={"kv": KVSpec(resource_key="kv", nodes={"node"}, config=paged(128))},
     )
     with pytest.raises(ValueError, match="KV dtype"):
@@ -533,13 +566,13 @@ def test_aiter_refuses_what_its_kernel_was_not_checked_for(rocm):
 )
 def test_rocm_ragged_auto(rocm, varlen, flashinfer, expected):
     rocm(varlen=varlen, flashinfer=flashinfer)
-    assert resolve_ragged_attn_backend(RaggedAttnBackend.AUTO, CPU) is expected
+    assert resolve_ragged_attn_backend(RaggedAttnBackend.AUTO, GPU) is expected
 
 
 def test_rocm_ragged_with_neither_is_a_startup_error(rocm):
     rocm(varlen=False, flashinfer=False)
     with pytest.raises(RuntimeError, match="No ragged attention backend"):
-        resolve_ragged_attn_backend(RaggedAttnBackend.AUTO, CPU)
+        resolve_ragged_attn_backend(RaggedAttnBackend.AUTO, GPU)
 
 
 @pytest.mark.parametrize(
@@ -549,7 +582,7 @@ def test_rocm_ragged_with_neither_is_a_startup_error(rocm):
 def test_rocm_ragged_builds_aiter(rocm, spec_class, manager_class):
     rocm()
     spec = spec_class(resource_key="ragged", nodes={"node"}, config=ragged_config())
-    manager = build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
+    manager = build_resource(spec, EngineResourceInfo(device=GPU, compute_dtype=torch.bfloat16))
     assert type(manager) is manager_class
 
 
@@ -580,7 +613,7 @@ def test_rocm_ragged_managers_are_drop_ins_for_flashinfers(rocm, spec_class, man
     def build(backend):
         spec = spec_class(resource_key="ragged", nodes={"node"}, config=ragged_config(backend=backend))
         apply_yaml_overrides([spec], {"resources": {"ragged": {"max_segments_per_request": 3}}})
-        return build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
+        return build_resource(spec, EngineResourceInfo(device=GPU, compute_dtype=torch.bfloat16))
 
     flashinfer, rocm_default = build(RaggedAttnBackend.FLASHINFER), build(RaggedAttnBackend.AUTO)
     assert type(rocm_default) is manager_class
@@ -595,16 +628,16 @@ def test_rocm_ragged_managers_are_drop_ins_for_flashinfers(rocm, spec_class, man
 
 
 def shard_info(splits: bool, sp: int = 1, **dependencies) -> EngineResourceInfo:
-    """A node at ``sp`` SP ranks whose sequence shard ``seq`` may split its steps over them, or runs
-    them copied. ``SeqShardSpec.splits`` is True on a node storing KV by head at any SP size, so the
-    node's steps split only at more than one rank, as the engine's ``splitting`` reads it."""
+    """A node on ``GPU`` at ``sp`` SP ranks whose sequence shard ``seq`` may split its steps over
+    them, or runs them copied. ``SeqShardSpec.splits`` is True on a node storing KV by head at any SP
+    size, so the node's steps split only at more than one rank, as the engine's ``splitting`` reads it."""
     seq = SeqShardSpec("seq", {"node"}, ("main",), 0)
     seq.splits = splits
     joint = types.SimpleNamespace(
         tp_group=types.SimpleNamespace(world_size=1), sp_group=types.SimpleNamespace(world_size=sp),
     )
     return EngineResourceInfo(
-        device=CPU, compute_dtype=torch.bfloat16, joint_comm_group=joint, dependencies={"seq": seq, **dependencies},
+        device=GPU, compute_dtype=torch.bfloat16, joint_comm_group=joint, dependencies={"seq": seq, **dependencies},
     )
 
 
@@ -650,7 +683,7 @@ def test_rocm_key_prefix_auto_is_dense(rocm, monkeypatch):
     _clear_fa3_caches()
     try:
         spec = RaggedKeyPrefixAttentionSpec(resource_key="ragged", nodes={"node"}, config=ragged_config())
-        manager = build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
+        manager = build_resource(spec, EngineResourceInfo(device=GPU, compute_dtype=torch.bfloat16))
     finally:
         _clear_fa3_caches()
     assert type(manager) is DenseRaggedKeyPrefixManager
@@ -673,13 +706,13 @@ def test_rocm_paged_auto_is_flashinfer_where_aiter_cant_serve(rocm):
         info = shard_info(splits, sp, kv=kv_info(plain).dependencies["kv"])
         assert aiter_paged_refusal(spec, plain, info) == expected, (splits, sp)
     # each reason picks FlashInfer, and none does off ROCm's AUTO
-    assert resolve_attn_backend(AttnBackend.AUTO, CPU, 128, flashinfer_for="an sm_scale") is AttnBackend.FLASHINFER
-    assert resolve_attn_backend(AttnBackend.AITER, CPU, 128, flashinfer_for="an sm_scale") is AttnBackend.AITER
+    assert resolve_attn_backend(AttnBackend.AUTO, GPU, 128, flashinfer_for="an sm_scale") is AttnBackend.FLASHINFER
+    assert resolve_attn_backend(AttnBackend.AITER, GPU, 128, flashinfer_for="an sm_scale") is AttnBackend.AITER
     # built: an sm_scale reaches FlashInfer, which reads it, instead of AITER's refusal
-    manager = AttentionManager.build(attention_spec(sm_scale=0.1), kv_info(plain))
+    manager = AttentionManager.build(attention_spec(sm_scale=0.1), kv_info(plain, GPU))
     assert type(manager) is FlashInferManager and manager._sm_scale == 0.1
     with pytest.raises(ValueError, match="ignores sm_scale"):
-        AttentionManager.build(attention_spec(backend=AttnBackend.AITER, sm_scale=0.1), kv_info(plain))
+        AttentionManager.build(attention_spec(backend=AttnBackend.AITER, sm_scale=0.1), kv_info(plain, GPU))
 
 
 @pytest.mark.parametrize(("sp", "manager_class"), [(1, AiterPagedAttentionManager), (2, FlashInferManager)])
@@ -705,14 +738,14 @@ def test_rocm_auto_names_amds_flashinfer_where_it_needs_it(rocm, case):
     'aiter' or 'auto' that a config naming 'flashinfer' gets (`flashinfer_kwargs`)."""
     rocm(flashinfer=False)
     plain = paged(128)
-    spec, info = attention_spec(), kv_info(plain)
+    spec, info = attention_spec(), kv_info(plain, GPU)
     if case == "a sliding window":
         # past max_seq_len, so the pool keeps no window and the build reaches the kernel's arguments
         spec = attention_spec(sliding_window=2048)
     elif case == "an sm_scale":
         spec = attention_spec(sm_scale=0.1)
     elif case == "a context-parallel pool":
-        info = kv_info(dataclasses.replace(plain, context_parallel=True))
+        info = kv_info(dataclasses.replace(plain, context_parallel=True), GPU)
     else:
         spec.shard_key = "seq"
         info = shard_info(True, 2, kv=info.dependencies["kv"])
@@ -762,7 +795,7 @@ def test_rocm_paged_and_cross_managers_declare_what_flashinfers_do(rocm, kind):
     build = AttentionManager.build if kind == "paged" else CrossAttentionManager.build
     spec = attention_spec if kind == "paged" else cross_spec
     aiter, flashinfer = (
-        build(spec(backend=b), kv_info(paged(128))) for b in (AttnBackend.AUTO, AttnBackend.FLASHINFER)
+        build(spec(backend=b), kv_info(paged(128), GPU)) for b in (AttnBackend.AUTO, AttnBackend.FLASHINFER)
     )
     assert type(aiter) is (AiterPagedAttentionManager if kind == "paged" else AiterCrossManager)
     expected, got = capability_flags(flashinfer), capability_flags(aiter)
@@ -794,12 +827,12 @@ def test_rocm_block_causal_auto_builds_flashinfer(rocm):
     spec = RaggedBlockCausalAttentionSpec(
         resource_key="ragged", nodes={"node"}, config=ragged_config(), block_size=4,
     )
-    manager = build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
+    manager = build_resource(spec, EngineResourceInfo(device=GPU, compute_dtype=torch.bfloat16))
     assert type(manager) is FlashInferRaggedBlockCausalManager
 
 
 def test_rocm_auto_with_a_window_builds_flashinfer(rocm):
     """AITER's kernel reads no windowed pool, so AUTO resolves once to FlashInfer."""
     rocm()
-    manager = AttentionManager.build(attention_spec(sliding_window=2048), kv_info(paged(128)))
+    manager = AttentionManager.build(attention_spec(sliding_window=2048), kv_info(paged(128), GPU))
     assert type(manager) is FlashInferManager

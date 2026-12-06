@@ -42,7 +42,7 @@ from mstar.engine.resources.sequence_shard import (
     ring,
     ulysses,
 )
-from mstar.platforms import current_platform
+from mstar.platforms import current_platform, platform_of
 
 if TYPE_CHECKING:
     from mstar.engine.resources.context_parallel import (
@@ -69,7 +69,8 @@ def resolve_attn_backend(
 ) -> AttnBackend:
     """The concrete backend for ``backend`` on ``device``.
 
-    ``AUTO`` becomes the platform's default. A backend named in the spec or
+    ``AUTO`` becomes the default of the device's platform (``platform_of``), so
+    FlashInfer for a CPU device on any host. A backend named in the spec or
     YAML is returned as is. On ROCm, ``page_size`` (the paged cache's, if there
     is one) decides between AITER and FlashInfer (see ``_rocm_paged_backend``),
     and ``flashinfer_for`` names what of the attention AITER's manager can't
@@ -78,7 +79,7 @@ def resolve_attn_backend(
     """
     if backend is not AttnBackend.AUTO:
         return backend
-    if current_platform.is_rocm():
+    if platform_of(device).is_rocm():
         if flashinfer_for is None:
             return _rocm_paged_backend(page_size)
         from mstar.engine.resources.attn import aiter as rocm
@@ -155,9 +156,12 @@ def _rocm_paged_backend(page_size: int | None) -> AttnBackend:
     )
 
 
-def flashinfer_kwargs(kv_config: KVConfig, backend: str, decode_tensor_cores: bool = True) -> dict:
-    """The FlashInfer managers' platform arguments for a spec naming ``backend``
-    and ``decode_tensor_cores`` (``AttentionConfig``'s choice of decode kernel).
+def flashinfer_kwargs(
+    kv_config: KVConfig, backend: str, device: torch.device, decode_tensor_cores: bool = True,
+) -> dict:
+    """The FlashInfer managers' platform arguments on ``device`` for a spec naming
+    ``backend`` and ``decode_tensor_cores`` (``AttentionConfig``'s choice of decode
+    kernel).
 
     On ROCm only AMD's FlashInfer build runs. Its ``auto`` can't use an AITER
     kernel at page 128 (it falls back to fa2 after a failed attempt, or gathers
@@ -165,7 +169,7 @@ def flashinfer_kwargs(kv_config: KVConfig, backend: str, decode_tensor_cores: bo
     tensor cores, the faster path on ROCm, for the GQA groups that kernel
     dispatches, whatever the spec asked for.
     """
-    if not current_platform.is_rocm():
+    if not platform_of(device).is_rocm():
         return {"backend": backend, "decode_tensor_cores": decode_tensor_cores}
     from mstar.engine.resources.attn import aiter as rocm
 
@@ -362,7 +366,7 @@ class AttentionManager(AttentionResource):
         # AUTO on ROCm picks by the cache's page size and by what AITER can't serve, once, so a
         # declared window or scale resolves to FlashInfer before `_refuse_unread` reads it
         flashinfer_for = None
-        if spec.config.backend is AttnBackend.AUTO and current_platform.is_rocm():
+        if spec.config.backend is AttnBackend.AUTO and platform_of(info.device).is_rocm():
             flashinfer_for = aiter_paged_refusal(spec, kv_config, info)
             if flashinfer_for is not None:
                 logger.info(
@@ -466,7 +470,9 @@ class AttentionManager(AttentionResource):
             # `aiter_paged_refusal` case a named 'dense' gets this far with) lands on FlashInfer
             backend = resolve_attn_backend(
                 AttnBackend.AUTO, info.device, kv_config.tokens_per_page,
-                flashinfer_for=aiter_paged_refusal(spec, kv_config, info) if current_platform.is_rocm() else None,
+                flashinfer_for=(
+                    aiter_paged_refusal(spec, kv_config, info) if platform_of(info.device).is_rocm() else None
+                ),
             )
             _warn_dense_fallback(reason, backend)
 
@@ -496,7 +502,7 @@ class AttentionManager(AttentionResource):
                 layers=spec.config.layers,
                 sm_scale=spec.config.sm_scale,
                 **flashinfer_kwargs(
-                    kv_config, flashinfer_backend, spec.config.decode_tensor_cores,
+                    kv_config, flashinfer_backend, info.device, spec.config.decode_tensor_cores,
                 ),
             )
 

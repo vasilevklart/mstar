@@ -23,13 +23,13 @@ import torch
 from mstar.engine.resources.attn.ragged.wrappers import padded_head_dim
 from mstar.kernels import Choice, Impl, KernelOp, Target, Tolerance, register
 from mstar.kernels.table import Rows
-from mstar.platforms import current_platform
+from mstar.platforms import platform_of
 
 logger = logging.getLogger(__name__)
 
 
 def _flashinfer_unavailable(target: Target) -> str | None:
-    if target.device.type != "cuda" or not current_platform.is_cuda():
+    if not platform_of(target.device).is_cuda():
         return "FlashInfer's ragged prefill needs an NVIDIA GPU"
     try:
         import flashinfer  # noqa: F401
@@ -39,7 +39,7 @@ def _flashinfer_unavailable(target: Target) -> str | None:
 
 
 def _cudnn_unavailable(target: Target) -> str | None:
-    if target.device.type != "cuda" or not current_platform.is_cuda():
+    if not platform_of(target.device).is_cuda():
         return "torch's cuDNN attention needs an NVIDIA GPU"
     if not torch.backends.cudnn.is_available():
         return "torch has no cuDNN"

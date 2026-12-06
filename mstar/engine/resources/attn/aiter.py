@@ -438,7 +438,7 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
             self._fallback = FlashInferManager(
                 kv_cache=self._kv_cache_name, device=self._device,
                 dtype=self._dtype, kv_config=self._kv_config,
-                **flashinfer_kwargs(self._kv_config, "auto"),
+                **flashinfer_kwargs(self._kv_config, "auto", self._device),
             )
         return self._fallback
 

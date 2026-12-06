@@ -15,7 +15,7 @@ from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.plan import KVPlanOutput, KVPlanOutputs
 from mstar.engine.resources.step import StepContext
-from mstar.platforms import current_platform
+from mstar.platforms import current_platform, platform_of
 
 logger = logging.getLogger(__name__)
 
@@ -104,10 +104,9 @@ def _warn_dense_fallback(reason: str, fallback: AttnBackend) -> None:
 @functools.cache
 def _flashinfer_ragged_unavailable_reason(device: torch.device | None = None) -> str | None:
     """why the dense pass cannot run on FlashInfer's ragged prefill on ``device``"""
-    if device is not None and torch.device(device).type != "cuda":
-        return f"FlashInfer needs a CUDA device, not {torch.device(device).type}"
-    if current_platform.is_rocm():
-        return "FlashInfer is not built for ROCm"
+    platform = platform_of(device)
+    if not platform.is_cuda():
+        return f"FlashInfer's ragged prefill needs an NVIDIA GPU, not {platform.name}"
     try:
         import flashinfer  # noqa: F401
     except Exception as exc:  # noqa: BLE001

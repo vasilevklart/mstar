@@ -94,7 +94,7 @@ class CrossAttentionManager(AttentionResource):
                 dtype=dtype,
                 kv_config=kv_config,
                 **flashinfer_kwargs(
-                    kv_config, spec.config.flashinfer_backend, spec.config.decode_tensor_cores,
+                    kv_config, spec.config.flashinfer_backend, info.device, spec.config.decode_tensor_cores,
                 ),
             )
         if backend == AttnBackend.AITER:

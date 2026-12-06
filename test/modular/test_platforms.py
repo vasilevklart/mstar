@@ -49,6 +49,15 @@ def test_current_platform_follows_resolution(resolve):
     assert repr(current_platform) == "CpuPlatform()"
 
 
+@pytest.mark.parametrize("hip", [None, "7.0"], ids=["cuda", "rocm"])
+def test_a_cpu_device_is_on_the_cpu_platform_on_a_gpu_host(resolve, hip):
+    host = resolve(cuda=True, hip=hip)
+    for device in (torch.device("cpu"), "cpu"):
+        assert platforms.platform_of(device).is_cpu()
+    for device in (torch.device("cuda", 0), "cuda", None):
+        assert platforms.platform_of(device).name == host.name
+
+
 def test_resolving_caches_the_platform():
     platforms.resolve_platform()
     assert platforms.resolve_platform.cache_info().currsize == 1

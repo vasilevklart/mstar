@@ -45,7 +45,7 @@ from mstar.engine.resources.sequence_shard import (
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext
 from mstar.kernels.registry import describe_rows
 from mstar.kernels.table import Choice, Rows
-from mstar.platforms import current_platform
+from mstar.platforms import platform_of
 
 logger = logging.getLogger(__name__)
 
@@ -53,14 +53,14 @@ logger = logging.getLogger(__name__)
 def resolve_ragged_attn_backend(
     backend: RaggedAttnBackend, device: torch.device,
 ) -> RaggedAttnBackend:
-    """Ragged counterpart of ``attn.base.resolve_attn_backend``. ``AUTO`` is
-    FlashInfer's manager; for self-attention, the ``ragged_attention`` kernel
-    table then picks the kernel it runs (``kernels``). On ROCm, ``AUTO`` is
-    AITER's varlen flash attention, or AMD's FlashInfer build if AITER is
-    missing."""
+    """Ragged counterpart of ``attn.base.resolve_attn_backend``, by the device's
+    platform as there. ``AUTO`` is FlashInfer's manager; for self-attention, the
+    ``ragged_attention`` kernel table then picks the kernel it runs (``kernels``).
+    On ROCm, ``AUTO`` is AITER's varlen flash attention, or AMD's FlashInfer
+    build if AITER is missing."""
     if backend is not RaggedAttnBackend.AUTO:
         return backend
-    if current_platform.is_rocm():
+    if platform_of(device).is_rocm():
         from mstar.engine.resources.attn import aiter as rocm
         from mstar.engine.resources.attn.ragged import aiter as rocm_ragged
 

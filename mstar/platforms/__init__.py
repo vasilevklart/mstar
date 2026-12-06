@@ -5,7 +5,9 @@
 branches on hardware asks it rather than reading ``torch.version.hip``, the
 device type, or a raw compute capability. Which kernel to run stays the
 choice of the resource that runs it; the platform only says what the
-hardware is.
+hardware is. Code that picks a kernel for a given device asks
+``platform_of(device)``, which is the CPU platform for a CPU device on any
+host.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ __all__ = [
     "XpuPlatform",
     "apply_process_env_defaults",
     "current_platform",
+    "platform_of",
     "resolve_platform",
 ]
 
@@ -63,6 +66,21 @@ class _CurrentPlatform:
 
 
 current_platform = cast(Platform, _CurrentPlatform())
+
+_CPU = CpuPlatform()
+
+
+def platform_of(device: torch.device | str | None = None) -> Platform:
+    """The platform whose kernels run on ``device``: the CPU platform for a CPU
+    device, ``current_platform`` for any other, and for None (the current GPU).
+
+    A process on a GPU host can still attend over CPU tensors, as the tests that
+    drive the GPU resources on the CPU do, and the host's kernels don't take
+    them: an MI300X's AITER refuses a CPU tensor.
+    """
+    if device is not None and torch.device(device).type == "cpu":
+        return _CPU
+    return current_platform
 
 
 def _built_for() -> Platform:

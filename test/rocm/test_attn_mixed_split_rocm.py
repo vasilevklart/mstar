@@ -104,7 +104,7 @@ def _mixed():
         num_layers=1, num_kv_heads=KV_HEADS, head_dim=DIM, num_qo_heads=QO_HEADS,
         max_seq_len=2048, max_num_pages=NUM_PAGES, page_size=PAGE,
     )
-    platform = flashinfer_kwargs(kv, "auto")
+    platform = flashinfer_kwargs(kv, "auto", DEV)
     return FlashInferMixedWrapper(
         decode_workspace=Workspace(torch.empty(WS, dtype=torch.uint8, device=DEV), "decode"),
         prefill_workspace=Workspace(torch.empty(WS, dtype=torch.uint8, device=DEV), "prefill"),
