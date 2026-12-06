@@ -278,9 +278,8 @@ class Resource(ResidentHooks, ABC):
         resource whose answer for one bucket depends on the others: each slot and lean twin, of configs it may still
         drop. ``step_tokens`` gives the most tokens the scheduler gives a step that replays a bucket's capture
         (`replayed_step_tokens`), None where the runner knows no bound. Each runner gives its own buckets as it
-        prepares (the engine prepares node by node, each node's whole-forward runner before its piecewise ones), so
-        when a runner asks, the resource has seen that runner's buckets and those of every runner prepared before
-        it."""
+        prepares, before it asks about any of them; an answer about a bucket that reads what that bucket's runner
+        gave holds whatever order the runners prepare in."""
 
     @property
     def deferred_bytes(self) -> int:
