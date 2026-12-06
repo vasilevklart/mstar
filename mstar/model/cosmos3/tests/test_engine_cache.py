@@ -25,6 +25,7 @@ from types import SimpleNamespace
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -673,9 +674,8 @@ def _check_engine_psnr(num_frames, tag):
         return
     try:
         cm = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"])
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped {tag} engine cache parity: FlashInfer unavailable: {exc})")
-        return
+    except ImportError as exc:
+        pytest.skip(f"{tag} engine cache parity: FlashInfer unavailable: {exc}")
     lat = _run_cache_once(
         ctx["model"], ctx["dit"], cm, ctx["init"], ctx["cond"], ctx["uncond"], ctx["device"], num_frames,
     )
@@ -711,9 +711,9 @@ def _check_dense_fa3(num_frames, tag):
                     ctx["device"], num_frames,
                 )
         lat_paged, lat_dense = lat["flashinfer"], lat["dense_gen"]
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped {tag} dense-FA3 parity: FA3/FlashInfer unavailable: {exc})")
-        return
+    except ImportError as exc:
+        # only a missing kernel library skips: anything else the run raises is a failure
+        pytest.skip(f"{tag} dense-FA3 parity: FA3/FlashInfer unavailable: {exc}")
     shape = ctx["lat_fused"].shape
     img_fused = ctx["mpipe"]._decode(ctx["lat_fused"]).squeeze().float().cpu()
     img_paged = ctx["mpipe"]._decode(lat_paged.reshape(shape)).squeeze().float().cpu()
@@ -907,9 +907,8 @@ def test_cross_request_batch_matches_individual() -> None:
         for i, _rid in enumerate(rids):
             cm = _engine_resources(model, ["r0"], device, dtype)
             bs1.append(_dec(_run_cache_once(model, dit, cm, init, conds[i], unconds[i], device, 1)))
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped cross-request batch parity: FlashInfer unavailable: {exc})")
-        return
+    except ImportError as exc:
+        pytest.skip(f"cross-request batch parity: FlashInfer unavailable: {exc}")
 
     shared = _engine_resources(model, rids, device, dtype, max_num_pages=256)
     bat = _run_batched(model, dit, shared, init, conds, unconds, device, rids)
@@ -1079,9 +1078,8 @@ def test_windowed_kv_engine_release_and_psnr() -> None:
     with _backend(ctx["model"], "flashinfer"):
         try:
             resources = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"], configs={"r0": config})
-        except Exception as exc:  # noqa: BLE001
-            print(f"  (skipped windowed-kv engine parity: FlashInfer unavailable: {exc})")
-            return
+        except ImportError as exc:
+            pytest.skip(f"windowed-kv engine parity: FlashInfer unavailable: {exc}")
         kv = resources[KV_CACHE]
         free0 = kv._arena.num_free
         wins = _run_windowed_kv_served(
@@ -1142,9 +1140,8 @@ def test_windowed_kv_dense_matches_paged() -> None:
                     ctx["model"], ctx["dit"], resources, ctx["md"], ctx["cond"], ctx["uncond"], ctx["device"],
                 )
             resources[KV_CACHE].remove_request("r0")
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped windowed-kv dense-vs-paged: FA3/FlashInfer unavailable: {exc})")
-        return
+    except ImportError as exc:
+        pytest.skip(f"windowed-kv dense-vs-paged: FA3/FlashInfer unavailable: {exc}")
     psnrs = []
     for paged, dense in zip(outs["flashinfer"], outs["dense_gen"], strict=True):
         img_p = ctx["mpipe"]._decode(paged).squeeze().float().cpu()
@@ -1203,7 +1200,7 @@ def _run_accelerator_graph_denoise(ctx):
         autocast_dtype=model.get_node_precision("dit").autocast_dtype,
         joint_comm_group=groups, num_slots=1, head_shards=groups.world_size,
     )
-    cg_runner.warmup_and_capture()
+    cg_runner.warmup_and_capture(None)  # no plan: every bucket
     assert cg_runner.any_graphs, "no CUDA graph captured for cosmos3 image_gen"
 
     fwd.graph_walk = "image_gen"
@@ -1237,9 +1234,8 @@ def test_accelerator_graph_matches_eager() -> None:
         return
     try:
         lat_graph = _run_accelerator_graph_denoise(ctx)
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped cuda-graph parity: FlashInfer/capture unavailable: {exc})")
-        return
+    except ImportError as exc:
+        pytest.skip(f"cuda-graph parity: FlashInfer unavailable: {exc}")
     img_fused = ctx["mpipe"]._decode(ctx["lat_fused"]).squeeze().float().cpu()
     img_graph = ctx["mpipe"]._decode(lat_graph.reshape(ctx["lat_fused"].shape)).squeeze().float().cpu()
     mse = (img_fused - img_graph).pow(2).mean().item()
@@ -1269,6 +1265,8 @@ def _main() -> None:
         try:
             fn()
             print(f"PASS  {name}")
+        except pytest.skip.Exception as exc:
+            print(f"SKIP  {name}: {exc}")
         except Exception as exc:  # noqa: BLE001
             failures.append((name, exc))
             print(f"FAIL  {name}: {exc!r}")
