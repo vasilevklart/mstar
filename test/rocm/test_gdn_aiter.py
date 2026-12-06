@@ -127,10 +127,12 @@ def build(geometry=GQA, state_dtype=torch.float32, *, max_slots=MAX_SLOTS, **con
 
 
 def plan_step(pool, manager, rows, *, walk, lease=None, capture=False, padding=(),
-              padding_span=0):
+              padding_span=0, resume=False):
     """``rows`` are (rid, span) for real requests; ``padding`` the rids a
     replay pads with, at the span `pad_inputs` gives them: 0 in a packed
-    prefill bucket, the template's 1 in a decode bucket."""
+    prefill bucket, the template's 1 in a decode bucket. Each row is ingested
+    as a new request, which drops a slot the pool holds for it, unless
+    ``resume``: then a row the pool holds keeps its slot and state."""
     real = [rid for rid, _ in rows]
     ctx = StepContext(
         request_ids=real, graph_walk=walk, slot=0, capture=capture, slot_lease=lease,
@@ -144,7 +146,8 @@ def plan_step(pool, manager, rows, *, walk, lease=None, capture=False, padding=(
     rstep = RecurrentStep(segments=segments)
     if not capture:
         for rid in real:
-            pool.ingest_request(rid)
+            if not (resume and rid in pool._slots):
+                pool.ingest_request(rid)
     assert pool.admit(rstep, ctx).ok
     ctx.plan_results[POOL] = pool.plan(rstep, ctx)
     manager.plan(LinearAttnStep(segments=segments), ctx)
@@ -250,7 +253,7 @@ def test_eager_prefill_matches_the_reference(geometry, state_dtype):
     w = weights(geometry)
     rows = [("r0", 37), ("r1", 1), ("r2", 130), ("r3", 64)]
     for step in range(2):
-        rstep, ctx = plan_step(pool, manager, rows, walk="prefill")
+        rstep, ctx = plan_step(pool, manager, rows, walk="prefill", resume=True)
         assert isinstance(manager.current_plan()._kernel, AiterChunkedPrefill)
         x = inputs(sum(s for _, s in rows), geometry, seed=step)
         state = pool.block("state", 0)
@@ -447,7 +450,7 @@ def test_captured_decode_replays_with_slot_reuse(flydsl):
     torch.cuda.synchronize()
 
     state = pool.block("state", 0)
-    # each request's prefill leaves a state; decode carries it
+    # each request's prefill leaves a state; decode carries it from step to step
     live: list[str] = []
     for step, rows in enumerate([["a", "b"], ["a", "b", "c", "d"], ["d", "e"], ["e", "f", "a"]]):
         for rid in rows:
@@ -460,7 +463,7 @@ def test_captured_decode_replays_with_slot_reuse(flydsl):
                 live.remove(rid)
         rstep, ctx = plan_step(
             pool, manager, [(rid, 1) for rid in rows], walk="decode", lease=lease,
-            padding=dummies[len(rows):], padding_span=1,
+            padding=dummies[len(rows):], padding_span=1, resume=True,
         )
         slots = slots_of(pool, rows)
         for rid, slot in zip(rows, slots, strict=True):
@@ -486,9 +489,10 @@ def test_captured_decode_replays_with_slot_reuse(flydsl):
 @pytest.mark.parametrize("bucket", [False, True], ids=["eager", "bucket"])
 def test_a_split_walks_mixed_step_matches_the_reference(bucket):
     """Decode rows that carry a state beside fresh prompts, in one step of a
-    split walk: the decode kernel takes the one-token rows, the prefill kernel
-    the prompts. Each row matches the reference and no other slot moves. The
-    bucket variant pads rows and tokens as a replay would."""
+    split walk: the decode kernel takes the leading one-token row, the prefill
+    kernel the prompts and the one-token rows behind one. Each row matches the
+    reference and no other slot moves. The bucket variant pads rows and tokens
+    as a replay would."""
     split = CombinedSplit("mixed", prefill_walks=("prefill",))
     pool, manager = build(splits=(split,))
     w = weights()
@@ -506,8 +510,11 @@ def test_a_split_walks_mixed_step_matches_the_reference(bucket):
         padding, width = tuple(f"__cg_{i}" for i in range(8 - len(rows))), 64
         for rid in padding:
             pool.ingest_request(rid)
-    plan_step(pool, manager, rows, walk="mixed", lease=lease, padding=padding)
+    plan_step(pool, manager, rows, walk="mixed", lease=lease, padding=padding, resume=True)
     assert isinstance(manager.current_plan(), GDNMixedWrapper)
+    # the decode rows kept their slots and states: the decode kernel takes the leading one, the prefill kernel
+    # continues the two behind a prompt from theirs
+    assert int(manager.current_plan()._idx["dec_mask"].sum()) == 1
     x = inputs(real, seed=8)
     xin = {n: torch.cat((t, torch.full_like(t[:width - real], 1e4))) for n, t in x.items()}
     state = pool.block("state", 0)
