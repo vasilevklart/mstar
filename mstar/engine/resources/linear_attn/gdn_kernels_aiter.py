@@ -223,6 +223,20 @@ class AiterGDNKernels(GDNKernels):
                 "the 'aiter' linear attention backend needs AMD's aiter "
                 "package, which is not installed"
             )
+        if not _installed("flydsl"):
+            # The eager prefill asks AITER for FlyDSL's prepare, and AITER
+            # imports flydsl to find out whether it serves, in any build mode.
+            # A default (not Triton-only) amd-aiter build also lists flydsl as
+            # a dependency, and in 0.1.25 imports it as aiter loads
+            # (aiter/__init__.py's topk_select). Say so here, not at the first
+            # kernel.
+            raise ImportError(
+                "the 'aiter' linear attention backend needs FlyDSL (the flydsl "
+                "package): its prefill asks AITER for FlyDSL's prepare, which "
+                "imports flydsl in any AITER build, and a default amd-aiter "
+                "build requires it. Install the flydsl release your amd-aiter "
+                "pins (0.3.4.1 for 0.1.25)"
+            )
         if not has_sink:
             # The chunked kernel addresses the pool with every row's slot
             # unguarded, so a padding row needs a real one to land on.
@@ -293,8 +307,6 @@ class AiterGDNKernels(GDNKernels):
             return f"its prepare and hidden-state stages take K=V=128, got K={k} V={v}"
         if device.type != "cuda" or current_platform.arch(device) not in _FLYDSL_ARCHS:
             return "its prepare stage is built for gfx942 and gfx950 only"
-        if not _installed("flydsl"):
-            return "flydsl is not installed"
         if (shadow := _shadowing_aiter()) is not None:
             return (
                 f"the aiter Python imports ({shadow}) is not the installed amd-aiter's, so the kernels that run "
@@ -336,8 +348,6 @@ class AiterGDNKernels(GDNKernels):
             return f"K={k} V={v} does not tile its {state_dtype} state"
         if device.type != "cuda" or current_platform.arch(device) not in _FLYDSL_ARCHS:
             return "it is built for gfx942 and gfx950 only"
-        if not _installed("flydsl"):
-            return "flydsl is not installed"
         return None
 
     # Kernel objects

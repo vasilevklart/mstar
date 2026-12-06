@@ -781,7 +781,8 @@ auto``): FlyDSL decode and a chunked prefill, captured on a chunk schedule fixed
 bucket for every text-prefill and mixed bucket up to the step budget (2048 tokens by
 default, so the model's 2176-8192 rungs, which no text step fills, stay eager) and for a
 vision bucket no longer than that. While chunking is on, the 4096-token vision buckets
-run eagerly: capturing them lengthens a cold start and serves text no faster. Where the
+run eagerly: capturing them lengthens a cold start and serves text no faster. These kernels
+need FlyDSL, which AITER's GDN prefill imports; without it the model fails at load. Where the
 chunked stages don't serve a bucket (other head dims, fp16 activations, an AITER release
 other than 0.1.25, which its schedule was checked against, a GPU where AITER's own check
 declines FlyDSL's prepare, or more rows than ``gdn_state`` has slots), it captures a

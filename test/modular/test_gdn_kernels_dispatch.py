@@ -281,6 +281,16 @@ def test_aiter_without_aiter_fails_at_build(on_platform, monkeypatch):
         build(device=torch.device("cuda"))
 
 
+def test_aiter_without_flydsl_fails_at_build(on_platform, monkeypatch):
+    """The eager prefill asks AITER for FlyDSL's prepare, which imports flydsl
+    in any AITER build (and a default amd-aiter build requires it), so without
+    it the backend says so at load rather than on its first kernel."""
+    on_platform(_Mi300x())
+    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: name != "flydsl")
+    with pytest.raises(ImportError, match="needs FlyDSL"):
+        build(device=torch.device("cuda"))
+
+
 # --- decode kernel choice --------------------------------------------------------
 
 
@@ -295,13 +305,10 @@ def test_flydsl_decode_is_refused_off_its_fixed_scale(on_platform, aiter_install
     assert type(manager._get_wrapper("main", is_decode=True)._kernel) is AiterSequentialDecode
 
 
-def test_flydsl_decode_needs_flydsl_and_its_architectures(on_platform, monkeypatch):
+def test_flydsl_decode_needs_its_architectures(on_platform, aiter_installed):
     cuda = torch.device("cuda")
-    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: name != "flydsl")
     on_platform(_Mi300x())
-    assert not build(device=cuda)._kernels.flydsl_decode
-
-    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: True)
+    assert build(device=cuda)._kernels.flydsl_decode
 
     class _Mi210(RocmPlatform):
         def arch(self, device=None):
@@ -652,10 +659,10 @@ def test_fp16_or_unknown_activations_capture_the_sequential_kernel(
 
 
 def test_a_captured_bucket_takes_the_sequential_kernel_where_the_chunked_stages_dont_serve(
-    on_platform, aiter_installed, monkeypatch,
+    on_platform, aiter_installed,
 ):
     """The bounded schedule is checked against FlyDSL's prepare and the HIP
-    hidden-state stage: K = V = 128 on gfx942/gfx950, with flydsl."""
+    hidden-state stage: K = V = 128 on gfx942/gfx950."""
     cuda = torch.device("cuda")
     on_platform(_Mi300x())
     assert build(device=cuda)._kernels.chunked_capture
@@ -665,14 +672,10 @@ def test_a_captured_bucket_takes_the_sequential_kernel_where_the_chunked_stages_
     captured = manager._get_wrapper("main", False, lease=lease("prefill_text", 1, 64))
     assert type(captured._kernel) is AiterSequentialPrefill
 
-    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: name != "flydsl")
-    assert not build(device=cuda)._kernels.chunked_capture
-
     class _Mi210(RocmPlatform):
         def arch(self, device=None):
             return "gfx90a"
 
-    monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: True)
     on_platform(_Mi210())
     assert not build(device=cuda)._kernels.chunked_capture
 

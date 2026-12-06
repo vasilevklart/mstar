@@ -546,8 +546,8 @@ def test_a_long_chunked_prefill_bucket_replays_layouts_it_never_saw(bucket):
 
 def test_where_the_chunked_stages_dont_serve_a_captured_bucket_runs_the_sequential_kernel():
     """On a GPU production keeps off the chunked kernel (one without FlyDSL's
-    prepare build, or without flydsl), the bucket it picks warms up, captures
-    and replays."""
+    prepare build, or another AITER release), the bucket it picks warms up,
+    captures and replays."""
     if chunked_unsupported() is None:
         pytest.skip("the chunked stages serve this GPU")
     pool, manager = build()
