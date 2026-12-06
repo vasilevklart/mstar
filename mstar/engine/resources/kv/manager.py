@@ -3179,39 +3179,18 @@ class KVManager(AttentionResource):
             )
             if delta == 0:
                 return
-            stream.stored_len = max(0, stream.stored_len + delta)
+            stored = max(0, stream.stored_len + delta)
+            # The next write lands where the length ends, so no other owner may read a page from there on. Only the
+            # prefix index seals pages, and a verifying array keys no label (`_kv_label_problems`).
+            assert delta > 0 or not self._arena.any_sealed(
+                stream.page_indices[stored // self.config.tokens_per_page:]
+            ), f"KV {self.name}: {rid}/{label} rewound into a sealed page"
+            stream.stored_len = stored
             stream.generation += 1
             # the read-only plans no longer describe the stream
             self._touch_plan_cache(rid)
-            if delta < 0:
-                self._drop_sealed_tail(rid, label, stream)
             if _DEBUG_ASSERTS:
                 self.assert_pages_conserved()
-
-    def _drop_sealed_tail(self, rid: str, label: str, stream: CacheStream) -> None:
-        """After a rewind the next write must not land on a sealed page other owners
-        still read: the pages from the write position on leave through `_release`, and
-        the one the length ends inside is replaced by a copy."""
-        page_size = self.config.tokens_per_page
-        first = stream.stored_len // page_size
-        tail = stream.page_indices[first:]
-        if not self._arena.any_sealed(tail):
-            return
-        keep: list[int] = []
-        if stream.stored_len % page_size:
-            keep = self._arena.acquire(1)
-            if keep is None:
-                raise RuntimeError(
-                    f"KV {self.name}: no free page to copy the sealed page "
-                    f"{rid}/{label} rewound into"
-                )
-            self.kv_cache.copy_pages(tail[:1], keep)
-        del stream.page_indices[first:]
-        stream.page_indices.extend(keep)
-        self._release(rid, stream, tail)
-        # its keys and cursor name pages this stream no longer holds
-        stream.chain = None
-        self._recount(rid)
 
     def commit(self, step: KVStep, ctx: StepContext):
         streams = self._streams
@@ -3259,18 +3238,12 @@ class KVManager(AttentionResource):
                 stream.step_in_flight = False
                 span = segment.span * repeats
                 if step.commit and span > 0:
-                    # an offload beat the mark (claimed before this step's
-                    # admit). the host copy predates the span, so writing the
-                    # length here would be lost on reload
-                    if stream.offloaded:
-                        logger.warning(
-                            "KV %s: dropping %d committed tokens for %s label "
-                            "%s; the stream was offloaded mid-step",
-                            self.name, span,
-                            segment.request_id, segment.label,
-                        )
-                        self._readonly_epoch += 1
-                        continue
+                    # a host copy taken mid-step would predate the span, and the reload would lose it; but an offload
+                    # claims no stream a step is admitted on, and admit takes no offloaded one (`_claim_for_offload`)
+                    assert not stream.offloaded, (
+                        f"KV {self.name}: a step commits {span} tokens to {segment.request_id}/{segment.label}, which "
+                        "was offloaded mid-step"
+                    )
                     stream.stored_len += span
                     if stream.converted and self._world_size > 1 and stream.chain is not None:
                         # Above one rank a hit is stamped at commit, which every rank runs in step order,

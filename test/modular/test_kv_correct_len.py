@@ -118,67 +118,33 @@ def test_refused_between_admit_and_commit():
     assert _stream(mgr).stored_len == 4
 
 
-def test_a_rewind_across_a_sealed_page_drops_it():
+@pytest.mark.parametrize(("span", "back"), [(12, -8), (8, -2)], ids=["to-its-start", "inside-it"])
+def test_a_rewind_into_a_sealed_page_is_refused_before_the_length_moves(span, back):
+    """The next write would land on a page the prefix index shares, which no verifying array's pool has
+    (`_kv_label_problems` refuses its keys)."""
     mgr = _make_manager()
-    _step(mgr, 12)  # three full pages
+    _step(mgr, span)
     pages = list(_stream(mgr).page_indices)
     mgr._arena.retain(pages[1:2])  # a second owner reads page 1
     mgr._arena.seal(pages[1:2])
-    free = mgr._arena.num_free
 
-    mgr.correct_len("r", "main", -8)  # back to 4, the end of page 0
+    with pytest.raises(AssertionError, match="rewound into a sealed page"):
+        mgr.correct_len("r", "main", back)
 
-    assert _stream(mgr).page_indices == pages[:1]
-    assert mgr._arena.owners(pages[1]) == 1, "the other owner keeps its page"
-    assert mgr._arena.num_free == free + 1, "the unsealed page 2 is freed with it"
-    view = _step(mgr, 1)
-    assert view.page_idxs[0] == pages[0]
-    assert view.page_idxs[1] not in pages, "the next write landed on a sealed page"
+    assert (_stream(mgr).stored_len, _stream(mgr).page_indices) == (span, pages)
 
 
-def test_a_rewind_ending_inside_a_sealed_page_keeps_a_copy():
+def test_a_commit_to_a_stream_offloaded_mid_step_is_refused():
+    """An offload claims no stream a step is admitted on, and a host copy taken under the step would predate it."""
     mgr = _make_manager()
-    _step(mgr, 8)
-    pages = list(_stream(mgr).page_indices)
-    mgr.layer_view(0)[pages[1]].fill_(7.0)
-    mgr._arena.retain(pages[1:])
-    mgr._arena.seal(pages[1:])
+    _step(mgr, 4)
+    step = KVStep(segments=(Segment("r", "main", 2),))
+    assert mgr.admit(step, _ctx()).ok
+    mgr.plan(step, _ctx())
+    _stream(mgr).offloaded = True
 
-    mgr.correct_len("r", "main", -2)  # back to 6, inside page 1
-
-    copy = _stream(mgr).page_indices[1]
-    assert copy != pages[1] and not mgr._arena.is_sealed(copy)
-    assert mgr.layer_view(0)[copy].eq(7.0).all(), "the kept rows were not copied"
-    assert mgr._arena.owners(pages[1]) == 1
-    assert _stream(mgr).stored_len == 6
-
-
-def test_a_reserved_rewind_over_a_lent_sealed_page_keeps_the_counts():
-    """A rewind over a sealed page held as lent drops the lent mark with it, and the pool's
-    count of unused allotted pages follows."""
-    from test_kv_prefix_lease import NODE, WALK, _layout
-
-    from mstar.engine.resources import StepRunner
-    from mstar.engine.resources.kv.config import KVReqConfig
-
-    mgr = _make_manager()
-    mgr.ingest_request("r", KVReqConfig(kv_layout=_layout(12)))
-    runner = StepRunner({"kv": mgr}, node_resources={NODE: ["kv"]})
-    runner.admit_waiting(lambda rid, node: None)
-    assert runner.admit_retrieve("r", NODE, WALK, None).ready and "r" in mgr._allotments
-    _step(mgr, 12)  # three full pages
-    pages = list(_stream(mgr).page_indices)
-    mgr._arena.retain(pages[1:2])  # a second owner reads page 1
-    mgr._arena.seal(pages[1:2])
-    _stream(mgr).lent.add(pages[1])
-    mgr._recount("r")
-    mgr._arena.release(pages[1:2])  # the second owner leaves; "r" still lends the page
-
-    mgr.correct_len("r", "main", -8)  # back to 4, the end of page 0
-
-    assert _stream(mgr).page_indices == pages[:1]
-    assert not _stream(mgr).lent, "the stream still counts a page it gave up as lent"
-    mgr.assert_pages_conserved()
+    with pytest.raises(AssertionError, match="offloaded mid-step"):
+        mgr.commit(step, _ctx())
 
 
 def test_a_rewind_above_the_sealed_pages_keeps_them():

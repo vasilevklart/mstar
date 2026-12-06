@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, overload
 import torch
 
 from mstar.engine.resources.sampler.utils import FUSED_DRAW_MAX_VOCAB, FusedDrawArgs
-from mstar.engine.resources.step import Segment, StepHandle
+from mstar.engine.resources.step import PIECEWISE_WALK, Segment, StepHandle
 from mstar.engine.state.contract import (
     EMPTY,
     Array,
@@ -171,7 +171,13 @@ class ArrayHandle(StepHandle):
         # before the replay's return, since a captured step's writes reach this on a replay
         if declared.host:
             self._check_host_writes(declared, step.ctx)
-        self.verify.begin(declared, self._segments, step.ctx)
+        if declared.verify and step.ctx.graph_walk == PIECEWISE_WALK:
+            # captured, its settle would write a count table no step's commit reads
+            raise self._refusal("a piecewise region's step verifies, and a region runs inside the node's step, whose "
+                                "own verify run settles and commits its block; verify in that step")
+        # the verify run is the open step's while a region's step runs inside it (`begin_region`)
+        if self._outer is None:
+            self.verify.begin(declared, self._segments, step.ctx)
         if step.ctx.replays:
             return
         self._check_step(declared, self._segments, step.ctx)
@@ -183,7 +189,8 @@ class ArrayHandle(StepHandle):
             if self._keep and declared.eager_add:
                 self._check_covered(declared, step.ctx)
             return
-        self.verify.end(step.ctx)
+        if self._outer is None:
+            self.verify.end(step.ctx)
         if not self._keep:
             return
         only_scratch = self._scratch - self._kept
@@ -229,7 +236,9 @@ class ArrayHandle(StepHandle):
                 (segment.request_id, segment.label)
                 for segment in segments_of(step.state[self.name], step) if segment.span
             )
-        self.verify.commit(step.ctx)
+        # a region's replay inside the open step leaves the verify run to that step's own commit
+        if step is self._step:
+            self.verify.commit(step.ctx)
 
     def end_step(self, step) -> None:
         self._open = False
