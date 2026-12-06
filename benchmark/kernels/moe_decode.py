@@ -97,7 +97,7 @@ class MoeDecodeSweep:
         ``"*"`` row; per-pair winners past that bucket are reported and dropped. Every row carries
         the built-in router config, which this sweep doesn't time."""
         router = dict(self.builtin.router)
-        chosen = [(b, Choice(c.impl, {**c.config, "router": router})) for b, c in chosen]
+        chosen = [(b, replace(c, config={**c.config, "router": router})) for b, c in chosen]  # pins kept
         first = next((i for i, (_, c) in enumerate(chosen) if c.config["path"] == "grouped"), None)
         if first is None:
             raise ValueError(f"the grouped kernels won none of buckets {[b for b, _ in chosen]}, so the "

@@ -75,6 +75,8 @@ def test_rows_name_their_implementation_and_star_sorts_last():
     (_table("op", _entry(rows={"1": {"x": 1}})), "naming its 'impl'"),
     (_table("op", _entry(rows={"1": {"impl": "fast", "config": [1]}})), "'config' must be an object"),
     (_table("op", _entry(rows={"1": {"impl": "fast", "tiles": {}}})), "unknown keys"),
+    (_table("op", _entry(rows={"1": {"impl": "fast", "pinned": True}})), "'pinned' must say why"),
+    (_table("op", _entry(rows={"1": {"impl": "fast", "pinned": " "}})), "'pinned' must say why"),
     (_table("op", _entry(backend="triton")), "unknown keys"),
     (_table("op", _entry(shape={"N": "8"})), "integers"),
     (_table("op", _entry(dtype="bf17")), "torch dtype"),
@@ -127,6 +129,19 @@ def test_write_entry_replaces_its_shape_and_keeps_the_rest(tmp_path):
     assert entries[0].rows[1] == (None, Choice("big"))
     # one line per row, so a re-sweep diffs bucket by bucket
     assert sum('"2": {"impl"' in line for line in path.read_text().splitlines()) == 2
+
+
+def test_a_pinned_row_keeps_its_reason_outside_its_config_through_a_write(tmp_path):
+    """The reason is the row's: the implementation's config never carries it, and a rewritten
+    table keeps it."""
+    why = "served slower than it timed"
+    (entry,) = parse_table(_table("op", _entry(rows={
+        "1": {"impl": "fast", "config": {"x": 1}, "pinned": why}, "*": {"impl": "big"}})), "op", "t")
+    assert [(c.pinned, None if c.config is None else dict(c.config)) for _, c in entry.rows] == [(why, {"x": 1}),
+                                                                                              (None, None)]
+    path = tmp_path / "op" / "Test_GPU.json"
+    write_entry(path, entry)
+    assert parse_table(json.loads(path.read_text()), "op", str(path))[0].rows == entry.rows
 
 
 # --- ops and their rows --------------------------------------------------------------------------
@@ -248,6 +263,21 @@ def test_a_bucket_keeps_its_current_row_unless_the_best_beats_it_by_min_gain():
     # what runs now failed the reference check, so the best replaces it whatever min_gain says
     assert pick_row(result(math.nan, 20.0), 10.0)[0] == Choice("big")
     assert pick_row(result(math.nan, math.nan), 0.02) is None
+
+
+def test_a_pinned_row_keeps_its_bucket_unless_it_fails_the_reference_check():
+    """However much faster the best candidate times. A pinned row that fails the check is
+    replaced like any other."""
+    from benchmark.kernels.sweep import BucketResult, pick_row
+
+    pinned = Choice("fast", {"x": 1}, "served slower than it timed")
+
+    def result(current_us):
+        return BucketResult(bucket=4, current=pinned, current_us=current_us, default_us=9.0,
+                            best=Choice("big"), best_us=1.0)
+
+    assert pick_row(result(10.0), 0.02) == (pinned, 10.0)
+    assert pick_row(result(math.nan), 0.02) == (Choice("big"), 1.0)
 
 
 def test_winners_become_rows_ending_with_star():
@@ -450,12 +480,59 @@ def fake_moe_gemm_sweep(on_gpu, monkeypatch):
     monkeypatch.setattr(sweep_mod, "_sweeper", lambda op: Sweep)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
-    def run(name="Test GPU", arch=False):
+    def run(name="Test GPU", arch=False, fresh=False):
         monkeypatch.setattr(sweep_mod, "device_key", lambda device: DeviceKey(name, "gfx942"))
         return sweep_mod.sweep("moe_gemm", MOE_SHAPE, torch.bfloat16, [256, 512], quick=True, note=None,
-                               out_dir=on_gpu / "out", report=[], min_gain=0.02, arch=arch)
+                               out_dir=on_gpu / "out", report=[], min_gain=0.02, fresh=fresh, arch=arch)
 
     return run, on_gpu / "out" / "moe_gemm"
+
+
+def _written(out):
+    path = out / "Test_GPU.json"
+    (entry,) = parse_table(json.loads(path.read_text()), "moe_gemm", str(path))
+    return entry, [(key, dict(c.config), c.pinned) for key, c in entry.rows]
+
+
+def test_a_re_sweep_writes_a_pinned_row_back_pinned(fake_moe_gemm_sweep, on_gpu, capsys):
+    """The sweep reads what runs now from the table and keeps a pinned row however much faster
+    the best candidate times; the other buckets take the best."""
+    run, out = fake_moe_gemm_sweep
+    why = "served slower than it timed"
+    _write(on_gpu, "moe_gemm", "Test_GPU", _table("moe_gemm", _entry(shape=MOE_SHAPE, rows={
+        "256": {"impl": "triton", "config": PREFILL_TILE},
+        "*": {"impl": "triton", "config": PREFILL_TILE, "pinned": why}})))
+    assert run()
+    assert f"(pinned: {why})" in capsys.readouterr().out
+    assert _written(out)[1] == [(256, FASTER_TILE, None), (None, PREFILL_TILE, why)]
+
+
+def test_a_re_sweep_keeps_the_counts_a_pinned_row_takes(fake_moe_gemm_sweep, on_gpu):
+    """A pinned row keyed between two of the sweep's buckets keeps its key: swept at only the
+    buckets, its counts would go to the rows around it. The recorded command still names the
+    buckets asked for, which with the table pick the pinned key again."""
+    run, out = fake_moe_gemm_sweep
+    why = "served slower than it timed"
+    _write(on_gpu, "moe_gemm", "Test_GPU", _table("moe_gemm", _entry(shape=MOE_SHAPE, rows={
+        "256": {"impl": "triton", "config": PREFILL_TILE},
+        "384": {"impl": "triton", "config": PREFILL_TILE, "pinned": why},
+        "*": {"impl": "triton", "config": PREFILL_TILE}})))
+    assert run()
+    entry, rows = _written(out)
+    assert rows == [(256, FASTER_TILE, None), (384, PREFILL_TILE, why), (None, FASTER_TILE, None)]
+    assert entry.provenance["harness"].endswith(" --buckets 256,512 --quick")
+
+
+def test_a_fresh_sweep_reads_no_pins_and_its_command_says_fresh(fake_moe_gemm_sweep, on_gpu):
+    """Re-running the recorded command must sweep the way this entry was swept: a fresh one
+    starts from the built-in config again."""
+    run, out = fake_moe_gemm_sweep
+    _write(on_gpu, "moe_gemm", "Test_GPU", _table("moe_gemm", _entry(shape=MOE_SHAPE, rows={
+        "*": {"impl": "triton", "config": PREFILL_TILE, "pinned": "served slower than it timed"}})))
+    assert run(fresh=True)
+    entry, rows = _written(out)
+    assert rows == [(None, FASTER_TILE, None)]
+    assert entry.provenance["harness"].endswith(" --buckets 256,512 --quick --fresh")
 
 
 def test_the_sweep_files_no_table_under_libdrms_name_for_an_amd_gpu_it_cant_name(fake_moe_gemm_sweep):

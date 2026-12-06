@@ -29,13 +29,18 @@ gets faster on a GPU without a change to model code.
    outside its implementation's tolerance of the reference output is dropped before it is timed,
    so it is never written, and neither is a current row that fails the same check. A bucket
    keeps its current row unless the best candidate beats it by `--min-gain` (2%), so re-sweeping
-   a GPU rewrites only rows that measurably improve. `--fresh` decides from scratch, against the
-   built-in config. Before writing, the sweep checks the entry the way the kernel's lookup does,
-   so it never writes one a server would refuse.
+   a GPU rewrites only rows that measurably improve. A row marked `"pinned": "<why>"` keeps its
+   bucket whatever the timings, as long as it passes the reference check: for a choice the
+   sweep's own timing gets wrong, such as a prefill tile that served slower than it timed. Its
+   key is swept as a bucket too, so it keeps the counts it takes, and the sweep still prints the
+   best candidate beside it. `--fresh` decides from scratch, against the built-in config, so it
+   reads no pins either. Before writing, the sweep checks the entry the way the kernel's lookup
+   does, so it never writes one a server would refuse.
 
 3. Serve with `MSTAR_KERNEL_TABLES=~/kernel-tables` and A/B it against the same build without
    (see `.claude/skills/benchmarking`). Then `--write` puts the entry into the package's table,
-   with the GPU, date, versions, commit and command it came from, to commit with the numbers.
+   with the GPU, date, versions, commit and command it came from (with the flags that chose its
+   rows: `--buckets`, `--quick`, `--fresh`, `--min-gain`), to commit with the numbers.
 
 `--list` prints every op and the shapes each table file covers.
 

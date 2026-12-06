@@ -33,8 +33,9 @@ architecture's, and takes the first entry for its dtype and shape.
 Each row names an implementation of the op and, optionally, its config; what a config holds is the
 implementation's business. Rows are keyed by the op's bucket (a token count): a row takes the
 counts up to its key, and the ``"*"`` row, always last, every count above the others (or every
-count, for an op without a bucket). An optional ``measured`` object, keyed like the rows, records
-what the sweep timed, in microseconds per call.
+count, for an op without a bucket). A row may also be ``"pinned"``, with the reason, which a sweep
+keeps whatever its timings say. An optional ``measured`` object, keyed like the rows, records what
+the sweep timed, in microseconds per call.
 """
 
 from __future__ import annotations
@@ -146,13 +147,17 @@ def device_key(device: torch.device | int | None = None) -> DeviceKey | None:
 
 @dataclass(frozen=True)
 class Choice:
-    """One row: the implementation that runs and its config (None: the implementation's own)."""
+    """One row: the implementation that runs and its config (None: the implementation's own).
+    ``pinned`` says why a sweep must keep the row whatever its timings (see the sweep's
+    ``pick_row``); a lookup ignores it."""
 
     impl: str
     config: Mapping[str, Any] | None = None
+    pinned: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {"impl": self.impl, **({"config": dict(self.config)} if self.config is not None else {})}
+        return {"impl": self.impl, **({"config": dict(self.config)} if self.config is not None else {}),
+                **({"pinned": self.pinned} if self.pinned is not None else {})}
 
     def describe(self) -> str:
         return self.impl if self.config is None else f"{self.impl} {json.dumps(dict(self.config))}"
@@ -224,14 +229,17 @@ def _parse_rows(raw: Any, where: str) -> Rows:
     for bucket, row in _keyed(raw, where, "rows"):
         if not isinstance(row, Mapping) or not isinstance(row.get("impl"), str) or not row["impl"]:
             raise ValueError(f"{where}: row {_bucket_key(bucket)!r} must be an object naming its 'impl'")
-        unknown = set(row) - {"impl", "config"}
+        unknown = set(row) - {"impl", "config", "pinned"}
         if unknown:
             raise ValueError(f"{where}: row {_bucket_key(bucket)!r} has unknown keys {sorted(unknown)}")
         config = row.get("config")
         if config is not None and not isinstance(config, Mapping):
             raise ValueError(f"{where}: row {_bucket_key(bucket)!r}'s 'config' must be an object")
+        pinned = row.get("pinned")
+        if pinned is not None and not (isinstance(pinned, str) and pinned.strip()):
+            raise ValueError(f"{where}: row {_bucket_key(bucket)!r}'s 'pinned' must say why")
         # shared by every lookup: read-only
-        rows.append((bucket, Choice(row["impl"], None if config is None else MappingProxyType(dict(config)))))
+        rows.append((bucket, Choice(row["impl"], None if config is None else MappingProxyType(dict(config)), pinned)))
     return tuple(rows)
 
 
