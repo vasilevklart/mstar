@@ -1835,10 +1835,10 @@ Chatterbox notes
   concurrency 1 is unchanged, and WER held (1.22% -> 1.08%). Without MPS the
   split measured the same as one worker.
 - S3Gen runs from CUDA graphs by default (``s3gen_graphs``): the flow solve
-  (one graph per rows x frames x steps; the estimator's hundreds of tiny
-  kernels per Euler step make the eager solve launch-bound, 170 ms vs 45 ms
-  for one row on an H100), the token encoder (per rows x token bucket) and
-  the HiFT vocoder up to its output spectrum (its excitation noise drawn
+  (one graph per rows x frame bucket at the default step count; the
+  estimator's hundreds of tiny kernels per Euler step make the eager solve
+  launch-bound, 170 ms vs 45 ms for one row on an H100), the token encoder
+  (per rows x token bucket) and the HiFT vocoder up to its output spectrum (its excitation noise drawn
   outside the graph in the reference's order; the inverse STFT runs eagerly
   since ``torch.istft`` synchronises). The vocoder pads each chunk's mel to
   a multiple of ``s3gen_vocoder_frame_bucket`` (64) frames and masks each
@@ -1857,16 +1857,29 @@ Chatterbox notes
   whose first chunk is shorter, and 7 unstreamed; about twice as many at
   half the step, each warmed up and captured at startup. Calls step by a
   token's 2 frames, so the finest step is 2, one region per length a call
-  can take; a finer one is refused. The engine's capture plan sizes and captures them with the
-  node's other graphs; a call replays the smallest captured region that
-  holds it, or runs eagerly at its own length when none does (past the
-  longest bucket, or every bucket that would hold it left out for memory).
-  Rows
-  are padded to the powers of two up to ``s3gen_max_batch_size`` (8) and
-  frames to ``s3gen_frame_bucket`` (64); the built-in voice's flow-solve
-  shapes are captured at startup, other solve and encoder shapes on first
-  use; ``s3gen_graph_stages`` (default ``solve,encoder,vocoder``) picks the
-  stages. The flow estimator runs in
+  can take; a finer one is refused. The flow solve and the token encoder
+  are the node's regions too, each captured at every row count a batch is
+  padded to (the powers of two up to ``s3gen_max_batch_size``, 8): a solve
+  region per multiple of ``s3gen_frame_bucket`` (64 frames; finer than a
+  token's 2 frames is refused, as the vocoder's step) and an encoder region
+  per multiple of its 32 tokens, up to the longest solve a deployment makes,
+  a 10 s reference's 250 prompt tokens and the longest window a chunk
+  solves (its context, the largest chunk and the look-ahead, 228 tokens on
+  English; unstreamed, an utterance of ``stream_max_chunk_tokens``): 15
+  buckets each, 120 graphs at the four row counts. On an H200 they take
+  about 2 GB of graph memory and add 45 s to English's startup (12 s to
+  Turbo's), where solve shapes used to be captured on first use while
+  serving; c8 throughput went from 26-29 to 34-35 audio-s/s on English and
+  from 60-63 to 64-66 on Turbo. They run the default step
+  count; a request asking for its own ``n_cfm_timesteps`` solves eagerly, as
+  does a solve with the whole history as context
+  (``stream_context_tokens: 0``) once it outgrows them. The engine's capture
+  plan sizes and captures every region with the node's other graphs; a call
+  replays the smallest captured region that holds it at its row count, or
+  runs eagerly at its own shape when none does (past the longest bucket,
+  more rows than captured, or every bucket that would hold it left out for
+  memory). ``s3gen_graph_stages`` (default ``solve,encoder,vocoder``) picks
+  the stages. The flow estimator runs in
   ``s3gen_estimator_dtype`` float16 by default with the Euler state in
   float32 (within 0.02-0.15 of the float32 log-mel; ``bfloat16`` is as fast
   and further off; ``float32`` is the reference path, bit-exact with the
