@@ -522,10 +522,23 @@ class GDNManager(LinearAttnManager):
 
         An answer about a bucket reads its own runner's bound (None where that
         runner has no split walk's bucket), whatever order the runners prepare
-        or ask in. A bucket two runners give takes the later one's, as
-        `build_accelerator_graph_buffers` keeps one eager set for them."""
+        or ask in. Two runners may not give the same bucket: its bound, its
+        place in the eager set and its capture wrappers are kept by bucket,
+        not by runner, so one runner's answer would choose the other's kernel.
+        No model shares a GDN resource that way (Qwen3.5's is its LLM node's
+        alone, captured whole); such a layout fails here, at load."""
         # deferred: the config module imports the resources package
         from mstar.engine.accelerator_graph_config import held_rung
+
+        # each runner gives its buckets once, as it prepares (`cleanup` forgets them)
+        shared = {spec.bucket for spec in specs} & self._split_walk_tokens.keys()
+        if shared:
+            raise ValueError(
+                f"two capture runners share this GDN resource and both capture {sorted(map(str, shared))[:3]}: "
+                "GDN keeps a bucket's capture answer, eager set and wrappers by bucket, not by runner, so "
+                "one runner would replay the kernel the other's answer chose. Give the runners' captures "
+                "their own walks or key (additional_key_info)"
+            )
 
         walks = {walk for split in self._splits.values() for walk in (split.combined_walk, *split.prefill_walks)}
         # (capture, batch size) -> one of its buckets, for the step bound, and its rungs, each
