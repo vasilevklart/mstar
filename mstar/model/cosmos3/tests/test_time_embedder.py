@@ -8,7 +8,7 @@ about half of the launches). Both nodes now declare one policy, which the engine
 
 import torch
 
-from mstar.engine.precision import apply_precision
+from mstar.engine.precision import apply_loaded_precision, apply_precision
 from mstar.model.cosmos3.components.transformer import Cosmos3OmniTransformer, TimestepEmbedder
 from mstar.model.cosmos3.cosmos3_model import DIT_NODE, REASONER_NODE, TRANSFORMER_PRECISION, Cosmos3Model
 from mstar.model.cosmos3.submodules import Cosmos3ReasonerSubmodule
@@ -52,6 +52,22 @@ def test_a_dit_loaded_outside_the_engine_takes_its_nodes_policy():
     model.config = _tiny_edge_config()
     transformer = model.get_submodule(DIT_NODE).transformer
     assert _embedder_dtypes(transformer) == {torch.float32}
+    assert {p.dtype for name, p in transformer.named_parameters() if not name.startswith("time_embedder.")} == {
+        torch.bfloat16
+    }
+
+
+def test_a_reasoner_loaded_first_builds_the_shared_transformer_at_its_own_path():
+    # the reasoner's policy names the embedder under model.transformer; built at the dit's path, its glob
+    # matched nothing and the embedder came out bf16, for the reasoner and for the dit that reuses it, and the
+    # engine's check after the load refused the reasoner
+    model = Cosmos3Model(model_path_hf="unused", skip_weight_loading=True)
+    model.config = _tiny_edge_config()
+    reasoner = model.get_submodule(REASONER_NODE)
+    transformer = reasoner.model.transformer
+    assert _embedder_dtypes(transformer) == {torch.float32}
+    apply_loaded_precision(reasoner, model.get_node_precision(REASONER_NODE))
+    assert model.get_submodule(DIT_NODE).transformer is transformer
     assert {p.dtype for name, p in transformer.named_parameters() if not name.startswith("time_embedder.")} == {
         torch.bfloat16
     }

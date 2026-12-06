@@ -194,6 +194,9 @@ REASONER_MIXED_SPLIT = CombinedSplit(
     MIXED, prefill_walks=(constants.REASONER_PREFILL_WALK, constants.REASONER_PREFILL_VISION_WALK),
 )
 REASONER_NODE = "reasoner"
+# Where the two nodes that share the transformer hold it: their policies' globs
+# are rooted there, so whichever node loads first builds it at its own path.
+TRANSFORMER_PATH = {DIT_NODE: "transformer", REASONER_NODE: "model.transformer"}
 
 # every request key the model reads; the Cosmos3 adapters map onto these names
 _REQUEST_KWARGS = frozenset({
@@ -1950,10 +1953,8 @@ class Cosmos3Model(Model):
         built. The decode VAEs keep the cuDNN-gated dtype
         ``Cosmos3VAEDecoderSubmodule`` casts them to.
         """
-        if node_name == DIT_NODE:
-            return _under("transformer", TRANSFORMER_PRECISION)
-        if node_name == REASONER_NODE:
-            return _under("model.transformer", TRANSFORMER_PRECISION)
+        if node_name in TRANSFORMER_PATH:
+            return _under(TRANSFORMER_PATH[node_name], TRANSFORMER_PRECISION)
         if node_name == VISION_ENCODER_NODE:
             # the tower is built bf16 and runs so, norms included: autocast's
             # fp32 norm outputs cost ~18% of its block loop for the same rounding
@@ -1982,7 +1983,7 @@ class Cosmos3Model(Model):
     def _create_submodule(self, node_name: str, device: str, precision: NodePrecision, tp_group=None):
         if node_name == DIT_NODE:
             return Cosmos3DiTSubmodule(
-                transformer=self._build_transformer(device, precision, tp_group=tp_group),
+                transformer=self._build_transformer(device, precision, TRANSFORMER_PATH[node_name], tp_group=tp_group),
                 config=self.config,
                 scheduler=self._build_scheduler(),
                 # Chained windows re-encode the frames they continue from: the
@@ -2023,7 +2024,7 @@ class Cosmos3Model(Model):
             # The same transformer instance as the DiT node (built once, cached
             # below): one copy of the text weights, shared kv/attn resources.
             return Cosmos3ReasonerSubmodule(
-                transformer=self._build_transformer(device, precision, tp_group=tp_group),
+                transformer=self._build_transformer(device, precision, TRANSFORMER_PATH[node_name], tp_group=tp_group),
                 config=self.config,
                 encoders=(self._vision_encoder(),),
             )
@@ -2051,14 +2052,16 @@ class Cosmos3Model(Model):
             return diffusers.UniPCMultistepScheduler
         raise ValueError(f"Unsupported Cosmos3 scheduler class {name!r}")
 
-    def _build_transformer(self, device: str, precision: NodePrecision, tp_group=None):
+    def _build_transformer(self, device: str, precision: NodePrecision, at: str, tp_group=None):
         # Built once per process: the DiT and the reasoner nodes share it.
         if self._transformer is not None:
             return self._transformer
-        self._transformer = self._build_transformer_uncached(device, precision, tp_group=tp_group)
+        self._transformer = self._build_transformer_uncached(device, precision, at, tp_group=tp_group)
         return self._transformer
 
-    def _build_transformer_uncached(self, device: str, precision: NodePrecision, tp_group=None):
+    def _build_transformer_uncached(self, device: str, precision: NodePrecision, at: str, tp_group=None):
+        """``at`` is the transformer's path in the node that builds it, where that
+        node's policy roots its globs."""
         from mstar.model.cosmos3.components.transformer import Cosmos3OmniTransformer
         from mstar.model.cosmos3.loader import load_transformer_weights
 
@@ -2075,7 +2078,7 @@ class Cosmos3Model(Model):
         # orpheus / higgs_audio builders.
         with torch.device("meta"):
             model = Cosmos3OmniTransformer(self.config, comm_group=tp_group)
-        model = materialize(model, precision, device, at="transformer")
+        model = materialize(model, precision, device, at=at)
         if self.skip_weight_loading:
             return model
 
