@@ -440,8 +440,8 @@ def test_unset_the_chunked_kernel_captures_the_buckets_a_text_step_fills(on_plat
     graph runner reports them before asking (`note_capture_buckets`). Those
     buckets capture, and so does every vision bucket up to it. Longer ones run
     eagerly: the model's text rungs past 2048, which no step fills, and the
-    4096-token vision buckets, a whole media prompt each (on Qwen3.5-35B-A3B
-    those three added 36-103 s to a cold start). A set bound replaces it."""
+    4096-token vision buckets, a whole media prompt each, which lengthen a cold
+    start when captured. A set bound replaces it."""
     on_platform(_Mi300x())
     vision_4096 = {("prefill_vision", bs, 4096) for bs in (1, 2, 4)}
     # on qwen3_5_9b.yaml's ladders, and on the model's own, every text bucket to 2048 and no 4096 vision bucket
