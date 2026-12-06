@@ -13,6 +13,7 @@ against what the request's other files use, whether finished or still loading.
 import errno
 import os
 import struct
+import sys
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -189,7 +190,10 @@ def check_file_counts(counts: dict[str, int], model_limits: dict[str, int]) -> N
 
 
 def ffmpeg_unavailable() -> str | None:
-    """Why torchcodec can't decode in this process, or None if it can."""
+    """Why torchcodec can't decode in this process, or None if it can. Where it
+    can't (ROCm, whose install leaves it out, or no FFmpeg shared libraries),
+    the loaders decode video and the audio libsndfile can't read with PyAV
+    (:func:`pyav`), which bundles its own FFmpeg."""
     try:
         import torchcodec
         import torchcodec.decoders  # noqa: F401
@@ -203,6 +207,21 @@ def ffmpeg_unavailable() -> str | None:
     return None
 
 
+def pyav():
+    """The ``av`` module, which decodes where torchcodec can't
+    (:func:`ffmpeg_unavailable`). Without it that is the server's error, not
+    the upload's: an ImportError, which :func:`decoding_upload` passes on."""
+    try:
+        import av
+    except ImportError as exc:
+        raise ImportError(
+            f"decoding this upload needs torchcodec with FFmpeg or PyAV (pip install 'av>=19'); "
+            f"torchcodec: {ffmpeg_unavailable()}",
+            name="av",
+        ) from exc
+    return av
+
+
 class UndecodableMediaError(ValueError):
     """A request file its decoder refused: the client's error, a 400."""
 
@@ -210,23 +229,33 @@ class UndecodableMediaError(ValueError):
 def _out_of_memory(exc: BaseException) -> bool:
     # torch's CPU allocator raises a plain RuntimeError; it and FFmpeg put
     # ENOMEM's text in the message
-    return isinstance(exc, torch.OutOfMemoryError) or os.strerror(errno.ENOMEM) in str(exc)
+    return (isinstance(exc, (torch.OutOfMemoryError, MemoryError))
+            or os.strerror(errno.ENOMEM) in str(exc))
+
+
+def _pyav_error(exc: BaseException) -> bool:
+    # only PyAV raises its error classes, so av.error is loaded when one is
+    error = sys.modules.get("av.error")
+    return error is not None and isinstance(exc, error.FFmpegError)
 
 
 @contextmanager
-def decoding_upload(filepath: str, what: str, *, ffmpeg: bool = False):
+def decoding_upload(filepath: str, what: str):
     """Around a loader's decode call: the decoder refusing ``filepath`` is the
     client's error, raised as :class:`UndecodableMediaError`.
 
-    Decoders raise RuntimeError (torchvision, torchcodec, libsndfile) or
-    OSError (Pillow) for a file they can't read, but also for the server's own
-    faults, which are re-raised: a failed allocation, an upload our cleanup
-    removed and, with ``ffmpeg``, a torchcodec that has no FFmpeg.
+    Decoders raise RuntimeError (torchvision, torchcodec, libsndfile), OSError
+    (Pillow) or PyAV's FFmpegError for a file they can't read, but also for
+    the server's own faults, which are re-raised: a failed allocation and an
+    upload our cleanup removed. A decoder that isn't installed raises
+    ImportError, which passes through as the server's.
     """
     try:
         yield
-    except (RuntimeError, OSError) as exc:
-        if _out_of_memory(exc) or not os.path.exists(filepath) or (ffmpeg and ffmpeg_unavailable()):
+    except Exception as exc:
+        if not isinstance(exc, (RuntimeError, OSError)) and not _pyav_error(exc):
+            raise
+        if _out_of_memory(exc) or not os.path.exists(filepath):
             raise
         # the decoder's message can name the server path
         raise UndecodableMediaError(
@@ -258,19 +287,19 @@ _MIN_SAMPLE_BITS = 4
 def probe_audio_seconds(filepath: str) -> float | None:
     """The duration an audio file's header declares, or None when it declares
     none (a sample count of 0 or libsndfile's "unknown" value) or neither
-    soundfile nor torchcodec can read it."""
+    soundfile nor FFmpeg (torchcodec, else PyAV) can read it."""
     try:
         import soundfile
 
         info = soundfile.info(filepath)
         if 0 < info.frames < UNKNOWN_FRAMES and info.samplerate:
             return info.frames / info.samplerate
-    except Exception:  # noqa: BLE001, S110 -- not a libsndfile container: try torchcodec
+    except Exception:  # noqa: BLE001, S110 -- not a libsndfile container: try FFmpeg
         pass
     try:
-        from torchcodec.decoders import AudioDecoder
+        from mstar.api_server.media_io import ffmpeg_audio_header
 
-        seconds = AudioDecoder(filepath).metadata.duration_seconds_from_header
+        seconds = ffmpeg_audio_header(filepath).seconds
         if seconds:
             return float(seconds)
     except Exception:  # noqa: BLE001, S110 -- unreadable: the model's loader reports it

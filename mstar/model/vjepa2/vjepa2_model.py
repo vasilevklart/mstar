@@ -49,6 +49,7 @@ from mstar.graph.base import (
     TensorPointerInfo,
 )
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
+from mstar.model import media_limits
 from mstar.model.base import (
     KVLabel,
     Model,
@@ -57,7 +58,7 @@ from mstar.model.base import (
     WalkStep,
     video_metadata_dict,
 )
-from mstar.model.components.video_decode import decode_frames_at
+from mstar.model.components.video_decode import decode_frames_at, pyav_metadata
 from mstar.model.media_limits import VideoBudget, decoding_upload, video_decode_threads
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.vjepa2.components.ac_predictor import VisionTransformerPredictorAC
@@ -627,19 +628,26 @@ class VJepa2Model(Model):
         request's only media-budget check: the decode in ``process_prompt``
         runs outside ``RequestMediaBudget.file()`` and charges nothing.
         """
-        from torchcodec.decoders import VideoDecoder
-
         target_frames = self.config.frames_per_clip
-        with decoding_upload(filepath, "the video", ffmpeg=True):
-            decoder = VideoDecoder(filepath, num_ffmpeg_threads=video_decode_threads())
+        if media_limits.ffmpeg_unavailable():
+            # torchcodec can't load: PyAV's pass over the packets, which decode_frames_at follows
+            with decoding_upload(filepath, "the video"):
+                pyav_meta = pyav_metadata(filepath)
+            metadata_obj, decoder, total = None, None, pyav_meta["num_frames"]
+        else:
+            from torchcodec.decoders import VideoDecoder
 
-        metadata_obj = getattr(decoder, "metadata", None)
-        total = None
-        if metadata_obj is not None:
-            total = getattr(metadata_obj, "num_frames", None)
-        if total is None:
-            total = len(decoder)
-        total = int(total)
+            pyav_meta = None
+            with decoding_upload(filepath, "the video"):
+                decoder = VideoDecoder(filepath, num_ffmpeg_threads=video_decode_threads())
+
+            metadata_obj = getattr(decoder, "metadata", None)
+            total = None
+            if metadata_obj is not None:
+                total = getattr(metadata_obj, "num_frames", None)
+            if total is None:
+                total = len(decoder)
+            total = int(total)
 
         # ``frames_per_clip`` is an architectural config (also feeds
         # ``grid_depth`` for the predictor's attention mask) and must stay
@@ -652,15 +660,20 @@ class VJepa2Model(Model):
         step = total / target_frames
         indices = torch.arange(0, total, step).to(torch.int64)[:target_frames].tolist()
 
-        height = getattr(metadata_obj, "height", None)
-        width = getattr(metadata_obj, "width", None)
+        if pyav_meta is not None:
+            height, width = pyav_meta["height"], pyav_meta["width"]
+        else:
+            height = getattr(metadata_obj, "height", None)
+            width = getattr(metadata_obj, "width", None)
         if not (height and width):
+            if decoder is None:
+                raise ValueError("the video's header gives no frame size")
             height, width = decoder[indices[0]].shape[-2:]
         # charged for every sampled frame, though a rollout decodes fewer
         VideoBudget().add(height, width, len(indices))
 
         try:
-            metadata = video_metadata_dict(metadata_obj) if metadata_obj is not None else {}
+            metadata = video_metadata_dict(metadata_obj) if metadata_obj is not None else dict(pyav_meta or {})
         except TypeError:
             metadata = {}
         metadata["sampled_indices"] = indices

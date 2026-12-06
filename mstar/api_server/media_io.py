@@ -33,12 +33,16 @@ import threading
 import time
 import wave
 from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import quote, urljoin, urlparse, urlsplit
 from uuid import uuid4
 
 import numpy as np
 
 from mstar.utils.threads import Thread
+
+if TYPE_CHECKING:
+    import torch
 
 # MIME (top-level type or full type) -> file extension used when persisting.
 _MIME_TO_EXT: dict[str, str] = {
@@ -241,7 +245,8 @@ def check_ref_audio(path: str, decoder: str) -> None:
     ``decoder`` is the library that ``load_audio`` uses: ``"soundfile"``,
     ``"torchcodec"``, or ``"soundfile+torchcodec"`` for a loader that tries
     libsndfile first and FFmpeg for what it cannot open, as
-    ``Model.load_audio`` does. torchcodec decodes the clip, not just its
+    ``Model.load_audio`` does; "torchcodec" means FFmpeg, through PyAV where
+    torchcodec can't decode. FFmpeg decodes the clip, not just its
     header: some FFmpeg builds parse a container header (MAT4, MAT5) they
     cannot decode. A clip whose header rate is below
     ``MIN_REF_AUDIO_SAMPLE_RATE``, or whose header duration is over
@@ -251,7 +256,7 @@ def check_ref_audio(path: str, decoder: str) -> None:
     """
     try:
         if decoder == "torchcodec":
-            _check_ref_audio_torchcodec(path)
+            _check_ref_audio_ffmpeg(path)
         elif decoder == "soundfile":
             _check_ref_audio_soundfile(path)
         else:
@@ -260,30 +265,30 @@ def check_ref_audio(path: str, decoder: str) -> None:
             except RefAudioTooLongError:
                 raise
             except Exception:  # noqa: BLE001 — not a libsndfile container; the loader tries FFmpeg
-                _check_ref_audio_torchcodec(path)
+                _check_ref_audio_ffmpeg(path)
     except RefAudioTooLongError:
         Path(path).unlink(missing_ok=True)
         raise
     except Exception as exc:  # noqa: BLE001 — not loadable here, so the model cannot load it either
         Path(path).unlink(missing_ok=True)
+        if isinstance(exc, ImportError) and exc.name == "av":
+            raise  # neither torchcodec nor PyAV here (media_limits.pyav): the server's error, not the clip's
         raise ValueError(
             f"ref_audio must be audio the model can decode, at {MIN_REF_AUDIO_SAMPLE_RATE} Hz or more"
         ) from exc
 
 
-def _check_ref_audio_torchcodec(path: str) -> None:
-    from torchcodec.decoders import AudioDecoder
-
-    header = AudioDecoder(path).metadata
+def _check_ref_audio_ffmpeg(path: str) -> None:
+    header = ffmpeg_audio_header(path)
     _require_ref_audio_rate(header.sample_rate)
-    _require_ref_audio_seconds(header.duration_seconds_from_header)
+    _require_ref_audio_seconds(header.seconds)
     with _ref_audio_decodes:
         # Mono at a fixed rate: a small compressed upload can declare many
         # channels at a high rate, and decoding it natively takes gigabytes.
         # The model's own loader caps the same decode, so the two measure the
         # clip alike.
         try:
-            samples = torchcodec_samples_capped(
+            samples = ffmpeg_samples_capped(
                 path, MAX_REF_AUDIO_SECONDS, sample_rate=_REF_AUDIO_PROBE_RATE, num_channels=1,
             )
         except AudioTooLongError:
@@ -776,6 +781,128 @@ def torchcodec_samples_capped(path: str, max_seconds: float = MAX_AUDIO_SECONDS,
     if played > max_seconds or samples.data.shape[-1] > max_seconds * rate:
         raise AudioTooLongError(max_seconds)
     return samples
+
+
+def decode_ffmpeg_capped(path: str, sample_rate: int, max_seconds: float = MAX_AUDIO_SECONDS):
+    """:func:`decode_torchcodec_capped` where torchcodec decodes, else the same
+    decode through PyAV (:func:`pyav_samples_capped`)."""
+    from mstar.model.media_limits import ffmpeg_unavailable
+
+    if ffmpeg_unavailable():
+        return pyav_samples_capped(path, max_seconds, sample_rate=sample_rate, num_channels=1).data[0]
+    return decode_torchcodec_capped(path, sample_rate, max_seconds)
+
+
+def ffmpeg_samples_capped(path: str, max_seconds: float = MAX_AUDIO_SECONDS, **decoder_args):
+    """:func:`torchcodec_samples_capped` where torchcodec decodes, else
+    :func:`pyav_samples_capped`."""
+    from mstar.model.media_limits import ffmpeg_unavailable
+
+    if ffmpeg_unavailable():
+        return pyav_samples_capped(path, max_seconds, **decoder_args)
+    return torchcodec_samples_capped(path, max_seconds, **decoder_args)
+
+
+class PyAVSamples(NamedTuple):
+    """What the loaders read of torchcodec's ``AudioSamples``."""
+
+    data: torch.Tensor  # float32 [channels, samples]
+    pts_seconds: float
+    duration_seconds: float
+    sample_rate: int
+
+
+def pyav_samples_capped(
+    path: str, max_seconds: float = MAX_AUDIO_SECONDS, sample_rate: int | None = None,
+    num_channels: int | None = None,
+) -> PyAVSamples:
+    """:func:`torchcodec_samples_capped` through PyAV, for where torchcodec can't
+    decode: the first audio stream from its first frame as float32, resampled
+    and mixed to ``sample_rate`` and ``num_channels`` when given, by FFmpeg's
+    swresample as torchcodec's are. Refused with :class:`AudioTooLongError`, and
+    the decode stopped, once it holds more than ``max_seconds`` of samples or a
+    frame starts past that. Unlike torchcodec it trims an AAC stream's end
+    padding (at most one 1024-sample frame) as the container asks."""
+    import torch
+
+    from mstar.model.media_limits import pyav
+
+    av = pyav()
+    with av.open(path) as container:
+        if not container.streams.audio:
+            raise RuntimeError("no audio stream")
+        stream = container.streams.audio[0]
+        rate = sample_rate or stream.rate
+        if not rate:
+            raise RuntimeError("the audio stream declares no sample rate")
+        layout = None if num_channels is None else {1: "mono", 2: "stereo"}.get(num_channels, f"{num_channels}c")
+        limit = int(max_seconds * rate)
+        chunks, count, start = [], 0, None
+        resampler, source = None, None
+        for frame in container.decode(stream):
+            if start is None:
+                start = frame.time or 0.0
+            elif frame.time is not None and frame.time - start > max_seconds:
+                raise AudioTooLongError(max_seconds)
+            # PyAV's resampler is set up from its first frame and refuses frames
+            # that differ, so a stream that changes format, layout or rate midway
+            # gets a new one
+            if (frame.format.name, frame.layout.name, frame.sample_rate) != source:
+                if resampler is not None:
+                    chunks += [out.to_ndarray() for out in resampler.resample(None)]
+                source = (frame.format.name, frame.layout.name, frame.sample_rate)
+                resampler = av.AudioResampler(format="fltp", layout=layout, rate=rate)
+            for out in resampler.resample(frame):
+                chunks.append(out.to_ndarray())
+                count += chunks[-1].shape[1]
+            if count > limit:
+                raise AudioTooLongError(max_seconds)
+        if resampler is not None:
+            chunks += [out.to_ndarray() for out in resampler.resample(None)]
+        channels = num_channels or stream.codec_context.channels
+        if len({c.shape[0] for c in chunks}) > 1:
+            raise RuntimeError("the audio stream changes its channel count; ask for a fixed num_channels")
+    data = np.concatenate(chunks, axis=1) if chunks else np.zeros((channels, 0), dtype=np.float32)
+    if data.shape[1] > limit:
+        raise AudioTooLongError(max_seconds)
+    return PyAVSamples(torch.from_numpy(data), start or 0.0, data.shape[1] / rate, rate)
+
+
+class AudioHeader(NamedTuple):
+    """An audio stream's rate and length as its container declares them; None
+    for what it leaves out."""
+
+    sample_rate: int | None
+    seconds: float | None
+
+
+def ffmpeg_audio_header(path: str) -> AudioHeader:
+    """The first audio stream's header through FFmpeg, without decoding:
+    torchcodec's ``sample_rate`` and ``duration_seconds_from_header`` where it
+    loads, else :func:`pyav_audio_header`."""
+    from mstar.model.media_limits import ffmpeg_unavailable
+
+    if ffmpeg_unavailable():
+        return pyav_audio_header(path)
+    from torchcodec.decoders import AudioDecoder
+
+    meta = AudioDecoder(path).metadata
+    return AudioHeader(meta.sample_rate, meta.duration_seconds_from_header)
+
+
+def pyav_audio_header(path: str) -> AudioHeader:
+    """The first audio stream's sample rate and the length its header declares
+    (None where it declares none, as a WebM's Opus track does), which torchcodec
+    reports as ``sample_rate`` and ``duration_seconds_from_header``; read by
+    PyAV without decoding."""
+    from mstar.model.media_limits import pyav
+
+    with pyav().open(path) as container:
+        if not container.streams.audio:
+            raise RuntimeError("no audio stream")
+        stream = container.streams.audio[0]
+        seconds = float(stream.duration * stream.time_base) if stream.duration and stream.time_base else None
+        return AudioHeader(stream.rate or None, seconds)
 
 
 def decode_audio(path: str, sample_rate: int = 16000, max_seconds: float = MAX_AUDIO_SECONDS):

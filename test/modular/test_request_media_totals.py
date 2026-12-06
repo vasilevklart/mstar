@@ -241,7 +241,9 @@ def test_a_header_with_no_sample_count_is_not_a_duration(monkeypatch, frames):
 
     fake = types.SimpleNamespace(info=lambda _path: types.SimpleNamespace(frames=frames, samplerate=RATE))
     monkeypatch.setitem(sys.modules, "soundfile", fake)
-    monkeypatch.setitem(sys.modules, "torchcodec", None)  # import fails: no second opinion
+    # neither FFmpeg decoder imports: no second opinion
+    monkeypatch.setitem(sys.modules, "torchcodec", None)
+    monkeypatch.setitem(sys.modules, "av", None)
     assert probe_audio_seconds("clip.flac") is None
 
 

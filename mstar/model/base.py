@@ -351,6 +351,18 @@ def video_metadata_dict(metadata_obj) -> dict:
     return {k: float(v) if isinstance(v, Fraction) else v for k, v in asdict(metadata_obj).items()}
 
 
+def load_video_pyav(filepath: str, device: str) -> "TensorAndMetadata":
+    """What :meth:`Model.load_video` returns, decoded with PyAV: every frame,
+    ``[T, C, H, W]`` in [0, 1], under the request's ``VideoBudget``, and the
+    metadata torchcodec's exact mode reports (``video_decode.pyav_metadata``)."""
+    from mstar.model.components.video_decode import pyav_frames, pyav_metadata
+
+    with decoding_upload(filepath, "the video"):
+        metadata = pyav_metadata(filepath)
+        video = pyav_frames(filepath, budget=VideoBudget())
+    return TensorAndMetadata(data=video.to(device).float().div_(255.0), metadata=metadata)
+
+
 _wg_id_counter = itertools.count(1 << 20)
 
 
@@ -1174,8 +1186,9 @@ class Model(ABC):
     def load_audio(self, filepath: str, device: str) -> TensorAndMetadata:
         # libsndfile first, so WAV, FLAC, OGG and MP3 do not depend on the
         # FFmpeg build torchcodec happens to load (some base images ship a
-        # video-only one); torchcodec for the other containers. When FFmpeg
-        # loads, an upload neither decodes is the client's error (400).
+        # video-only one); torchcodec for the other containers, or PyAV where
+        # torchcodec can't load. An upload none of them decodes is the
+        # client's error (400).
         from mstar.model.components.audio_features import load_speech_file
 
         rate = self.AUDIO_INPUT_RATE
@@ -1183,11 +1196,18 @@ class Model(ABC):
         return TensorAndMetadata(data=audio, metadata=dict(sample_rate=rate, num_channels=1))
 
     def load_video(self, filepath: str, device: str):
+        """Every frame, ``[T, C, H, W]`` in [0, 1], and torchcodec's metadata;
+        PyAV decodes the same frames where torchcodec can't load
+        (``media_limits.ffmpeg_unavailable``)."""
+        from mstar.model import media_limits
+
+        if media_limits.ffmpeg_unavailable():
+            return load_video_pyav(filepath, device)
         from torchcodec.decoders import VideoDecoder
 
         budget = VideoBudget()
         frames = []
-        with decoding_upload(filepath, "the video", ffmpeg=True):
+        with decoding_upload(filepath, "the video"):
             decoder = VideoDecoder(filepath, device=device, num_ffmpeg_threads=video_decode_threads())
             for frame in decoder:
                 budget.add(*frame.shape[-2:])

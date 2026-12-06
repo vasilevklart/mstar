@@ -336,6 +336,7 @@ def test_wav_reader_takes_float_and_24_bit_files(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "soundfile", None)
     monkeypatch.setitem(sys.modules, "torchcodec", None)
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", None)
+    monkeypatch.setitem(sys.modules, "av", None)  # PyAV, which decodes where torchcodec can't
     x = np.array([0.0, 0.5, -0.25, 1.0, -1.0], dtype=np.float32)
     path = tmp_path / "f32.wav"
     path.write_bytes(_riff(3, 1, 16000, 32, x.astype("<f4").tobytes()))
@@ -864,6 +865,7 @@ def route(tiny_model, tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "soundfile", None)
     monkeypatch.setitem(sys.modules, "torchcodec", None)
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", None)
+    monkeypatch.setitem(sys.modules, "av", None)  # nor PyAV, where torchcodec can't load
     from mstar.api_server.openai.router import router
 
     app = FastAPI()

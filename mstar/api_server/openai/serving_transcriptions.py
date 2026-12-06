@@ -174,6 +174,12 @@ def audio_duration_seconds(path: str) -> float | None:
     except Exception:  # noqa: BLE001 — try the FFmpeg decoder
         pass
     try:
+        from mstar.model.media_limits import ffmpeg_unavailable
+
+        if ffmpeg_unavailable():
+            from mstar.api_server.media_io import pyav_audio_header
+
+            return pyav_audio_header(path).seconds
         from torchcodec.decoders import AudioDecoder
 
         meta = AudioDecoder(path).metadata

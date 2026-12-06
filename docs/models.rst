@@ -509,7 +509,8 @@ FastConformer ASR (``canary``, ``canary_qwen``, ``parakeet``, ``nemotron_asr``) 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - Install with ``.[asr]``. Uploads that libsndfile can't read (M4A, WebM) are decoded by
-  torchcodec, which needs FFmpeg.
+  torchcodec where it loads (it needs FFmpeg's shared libraries), and by PyAV
+  (``av>=19``, installed separately) where it doesn't, as on AMD GPUs.
 - One GPU per deployment: both nodes share a rank, and there is no tensor parallelism.
 - All four run the FastConformer encoder ``nemotron_duplex`` streams
   (``mstar/model/components/fastconformer.py``), over the whole clip. Canary, Parakeet and
@@ -664,10 +665,12 @@ the order they were written::
     mstar serve qwen3_5_4b --gpus 0
 
 Video follows transformers' ``Qwen3VLProcessor`` exactly: frames are decoded
-with torchcodec on the host (FFmpeg's shared libraries must be installed;
-without them a video request gets a 400, as there is no fallback decoder),
-sampled at the checkpoint's ``video_preprocessor_config.json`` rate (2 fps,
-4 to 768 frames for the released checkpoints), resized within its pixel
+on the host, with torchcodec where it loads (it needs FFmpeg's shared
+libraries) and with PyAV (``av>=19``, installed separately) where it doesn't, as
+on AMD GPUs (the same frames, counted the same way: ``qwen3_5/video.py``);
+without either a video request fails with an error naming both. They are sampled at the checkpoint's
+``video_preprocessor_config.json`` rate (2 fps, 4 to 768 frames for the
+released checkpoints), resized within its pixel
 budget, and paired into temporal groups of two frames. Each group is preceded
 by a ``<t seconds>`` timestamp in the prompt and placed in MRoPE like a
 one-frame image. The prompt layout is the one transformers uses from 5.10
@@ -1862,8 +1865,9 @@ Chatterbox notes
   attention has no float32 kernels, and fp32 token parity is checked by the
   CPU tests in ``test/chatterbox``).
 - Reference clips are decoded with ``soundfile`` (WAV/FLAC/OGG/MP3 through
-  the bundled libsndfile); other codecs fall back to ``torchcodec``, which
-  needs FFmpeg's shared libraries on the node.
+  the bundled libsndfile); other codecs fall back to ``torchcodec`` where it
+  loads (it needs FFmpeg's shared libraries), and to PyAV (``av>=19``,
+  installed separately) where it doesn't.
 - Keep each request short, a sentence or two. Text longer than 512 tokens is
   rejected, but quality drops well before that, as it does in the reference
   package: on three-sentence inputs (600-720 characters) Turbo often drops or
@@ -1912,8 +1916,9 @@ Cosmos3 environment requirements
   ``model_kwargs.attention_backend: flashinfer`` in the config YAML selects the
   paged backend explicitly.
 - Video-input requests (video-to-video, action inverse-dynamics) decode the
-  conditioning clip with ``torchcodec``; environments without it reject those
-  requests at preprocessing (other modes are unaffected).
+  conditioning clip with ``torchcodec`` where FFmpeg's shared libraries are
+  installed, and with PyAV (``av``, in the ``cosmos3`` extra) otherwise or when
+  torchcodec refuses the file.
 - Generated video containers are written with ``torchcodec``'s ``VideoEncoder``
   when available (torchcodec >= 0.9), otherwise directly with PyAV (``av``,
   ``video_encode.encode_mp4``), whose wheel bundles FFmpeg with libx264; that also

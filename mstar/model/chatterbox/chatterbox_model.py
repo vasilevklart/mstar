@@ -577,9 +577,10 @@ class ChatterboxModel(Model):
 
         libsndfile (bundled with ``soundfile``) covers WAV/FLAC/OGG/MP3 without
         any system library; torchcodec needs FFmpeg's shared libraries, which
-        the nodes may not have, so it is only the fallback for other codecs.
+        the nodes may not have, so it is only the fallback for other codecs
+        (PyAV where torchcodec can't load).
         """
-        from mstar.api_server.media_io import AudioRefusedError, decode_torchcodec_capped, read_soundfile_capped
+        from mstar.api_server.media_io import AudioRefusedError, decode_ffmpeg_capped, read_soundfile_capped
 
         try:
             data, sr = read_soundfile_capped(filepath)
@@ -587,9 +588,9 @@ class ChatterboxModel(Model):
         except AudioRefusedError:
             raise
         except Exception as exc:  # noqa: BLE001 - any decode failure falls through
-            logger.debug("soundfile could not decode %s (%s); trying torchcodec", filepath, exc)
-            with decoding_upload(filepath, "the reference audio", ffmpeg=True):
-                return decode_torchcodec_capped(filepath, S3GEN_SR).float()
+            logger.debug("soundfile could not decode %s (%s); trying FFmpeg", filepath, exc)
+            with decoding_upload(filepath, "the reference audio"):
+                return decode_ffmpeg_capped(filepath, S3GEN_SR).float()
         if wav.numel() == 0:
             # before the resampler, which cannot reshape an empty clip
             raise ValueError("Reference audio is empty")

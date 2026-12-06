@@ -48,8 +48,9 @@ def sample_video(path: str, video_processor) -> SampledVideo:
     (``seek_mode="exact"``), indices from the processor's own
     ``sample_frames`` (``fps`` per second, clamped to ``[min_frames,
     max_frames]``), and only those frames decoded. Not on the GPU: NVDEC's
-    colour conversion need not match FFmpeg's, and there is no fallback
-    decoder for the same reason.
+    colour conversion need not match FFmpeg's. Where torchcodec can't load,
+    PyAV decodes the same frames, sampled from the same metadata
+    (`_load_video_pyav`).
     """
     # transformers' loader fetches URLs itself; the API server has already
     # resolved every attachment to a local file
@@ -59,11 +60,8 @@ def sample_video(path: str, video_processor) -> SampledVideo:
         from transformers.video_utils import load_video
     except ImportError as exc:
         raise RuntimeError(f"Qwen3.5 video input needs transformers: {exc}") from exc
-    if reason := ffmpeg_unavailable():
-        raise RuntimeError(
-            "Qwen3.5 video input needs torchcodec with FFmpeg, the decoder "
-            f"transformers uses; {reason}"
-        )
+    if ffmpeg_unavailable():
+        load_video = _load_video_pyav
 
     from mstar.model.base import video_metadata_dict
 
@@ -83,6 +81,28 @@ def sample_video(path: str, video_processor) -> SampledVideo:
     with decoding_upload(path, "the video"):
         frames, metadata = load_video(path, backend="torchcodec", sample_indices_fn=sampler)
     return SampledVideo(frames, video_metadata_dict(metadata))
+
+
+def _load_video_pyav(path: str, backend: str, sample_indices_fn):
+    """transformers' torchcodec reader (``read_video_torchcodec``) with PyAV
+    decoding: the ``VideoMetadata`` built from what torchcodec's exact mode
+    reports, the indices the sampler picks from it, and those frames
+    (``video_decode.pyav_frames``). transformers' own ``pyav`` backend reads
+    the frame count from the header, which a WebM leaves out."""
+    from transformers.video_utils import VideoMetadata
+
+    from mstar.model.components.video_decode import pyav_frames, pyav_metadata
+
+    del backend
+    meta = pyav_metadata(path)
+    metadata = VideoMetadata(
+        total_num_frames=meta["num_frames"], fps=meta["average_fps"], duration=meta["duration_seconds"],
+        video_backend="pyav", height=meta["height"], width=meta["width"],
+    )
+    indices = sample_indices_fn(metadata=metadata)
+    frames = pyav_frames(path, [int(i) for i in indices])
+    metadata.frames_indices = indices
+    return frames, metadata
 
 
 def group_timestamps(

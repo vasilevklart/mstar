@@ -327,6 +327,11 @@ Its kernels compile with ``hipcc`` on first use, into ``~/.cache/flashinfer``
 (``FLASHINFER_WORKSPACE_BASE`` moves it). The fork supports ``gfx942`` and ``gfx950`` GPUs
 only.
 
+torchcodec has no ROCm build, so on AMD GPUs video input and the audio uploads libsndfile
+can't read (M4A, WebM) decode through PyAV instead: ``uv pip install "av>=19"`` if your
+extras don't include it. M* picks PyAV wherever torchcodec doesn't load
+(``media_limits.ffmpeg_unavailable``).
+
 omnivoice (OmniVoice)
 ---------------------
 

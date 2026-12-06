@@ -54,7 +54,7 @@ For a first request on one GPU, start with Qwen3.5-0.8B. The 27B checkpoints sha
    "configs": [{"file": "qwen3_8b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU."}]}
 ]} />
 
-A request's prompt and output together can use up to the `max_position_embeddings` in the checkpoint's `config.json`: 262144 on the Qwen3.5 and Qwen3.8 checkpoints, and 40960 on Qwen3-8B. Every Qwen3.5 and Qwen3.8 config warms the vision path before it accepts requests. To send video, install FFmpeg's shared libraries so TorchCodec can decode it.
+A request's prompt and output together can use up to the `max_position_embeddings` in the checkpoint's `config.json`: 262144 on the Qwen3.5 and Qwen3.8 checkpoints, and 40960 on Qwen3-8B. Every Qwen3.5 and Qwen3.8 config warms the vision path before it accepts requests. Video decodes through TorchCodec where it loads (it needs FFmpeg's shared libraries), and through PyAV (`av>=19`, installed separately) where it doesn't, as on AMD GPUs.
 
 ## Send a request {#request}
 
@@ -162,7 +162,7 @@ Deployment knobs in the YAML:
 
 - Qwen3.5 MoE checkpoints are not supported, and Qwen3 serves only the 8B.
 - Qwen3 refuses rope scaling, sliding windows and attention biases at startup rather than ignoring them.
-- A video request without torchcodec and FFmpeg's shared libraries gets a 400, since there is no fallback decoder.
+- With neither TorchCodec (and FFmpeg's shared libraries) nor PyAV installed, a video request fails with an error naming both.
 - The MTP head is not loaded.
 - Qwen3.8-27B's chat template options `reasoning_effort` and `preserve_thinking` are not forwarded. Every request gets the template's defaults, and one that sends either is logged as ignoring it.
 - Prefix caching is off when the LLM spans more than one GPU, as in the TP2 and TP4 configs.

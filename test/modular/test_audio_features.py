@@ -260,13 +260,13 @@ def test_irfft_as_a_matmul_is_torch_irfft(n):
     assert (got - exact).abs().max() <= fp32_fft + 1e-7 * exact.abs().max()
 
 
-@pytest.mark.parametrize("ffmpeg, error", [
-    ("import fails", RuntimeError),  # older torchcodec without FFmpeg
-    ("no libraries", RuntimeError),  # newer torchcodec without FFmpeg
-    ("loaded", ValueError),
-    ("no version", ValueError),  # older torchcodec that imports
+@pytest.mark.parametrize("ffmpeg", [
+    "import fails",  # older torchcodec without FFmpeg: PyAV decodes
+    "no libraries",  # newer torchcodec without FFmpeg: PyAV decodes
+    "loaded",
+    "no version",  # older torchcodec that imports
 ])
-def test_a_decode_failure_blames_the_upload_only_where_ffmpeg_loads(monkeypatch, tmp_path, ffmpeg, error):
+def test_a_decode_failure_is_the_uploads_error_whichever_decoder_ran(monkeypatch, tmp_path, ffmpeg):
     import sys
     import types
 
@@ -284,12 +284,11 @@ def test_a_decode_failure_blames_the_upload_only_where_ffmpeg_loads(monkeypatch,
     monkeypatch.setattr(audio_features, "_decode", refuse)
     upload = tmp_path / "x.m4a"
     upload.write_bytes(b"")
-    with pytest.raises(error):
+    with pytest.raises(ValueError):
         load_speech_file(str(upload), 16_000, 10.0)
 
 
 def test_load_speech_file_blames_the_upload_only_for_decoding(monkeypatch, tmp_path):
-    from mstar.model import media_limits
     from mstar.model.components import audio_features
 
     def raises(exc):
@@ -301,7 +300,6 @@ def test_load_speech_file_blames_the_upload_only_for_decoding(monkeypatch, tmp_p
     upload.write_bytes(b"")
     path = str(upload)
     # the decoders ran and refused the file: the client's error
-    monkeypatch.setattr(media_limits, "ffmpeg_unavailable", lambda: None)
     monkeypatch.setattr(audio_features, "_decode", raises(RuntimeError("Invalid data found")))
     with pytest.raises(ValueError):
         load_speech_file(path, 16_000, 10.0)
@@ -313,9 +311,5 @@ def test_load_speech_file_blames_the_upload_only_for_decoding(monkeypatch, tmp_p
     # it decoded, and resampling failed: the server's too
     monkeypatch.setattr(audio_features, "_decode", lambda *args: (torch.zeros(4800), 48_000))
     monkeypatch.setattr(audio_features, "_resample", raises(RuntimeError("can't allocate memory")))
-    with pytest.raises(RuntimeError):
-        load_speech_file(path, 16_000, 10.0)
-    monkeypatch.setattr(media_limits, "ffmpeg_unavailable", lambda: "it failed to load")
-    monkeypatch.setattr(audio_features, "_decode", raises(RuntimeError("Could not load libtorchcodec")))
     with pytest.raises(RuntimeError):
         load_speech_file(path, 16_000, 10.0)

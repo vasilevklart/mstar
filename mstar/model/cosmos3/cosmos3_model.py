@@ -150,7 +150,7 @@ from mstar.model.cosmos3.submodules import (
     sound_frames,
 )
 from mstar.model.keys import MIXED, VISION_ATTN
-from mstar.model.media_limits import UndecodableMediaError, VideoBudget
+from mstar.model.media_limits import UndecodableMediaError
 from mstar.model.multimodal import (
     MEDIA_LAYOUT,
     TEXT,
@@ -1273,37 +1273,21 @@ class Cosmos3Model(Model):
         """Decode a conditioning / reasoner video to ``[T, C, H, W]`` in [0, 1].
 
         torchcodec (the base implementation) needs system FFmpeg shared
-        libraries; where they are absent or refuse the file, PyAV — which
-        ships its own — decodes the same frames. The metadata carries the
-        frame rate under ``average_fps`` either way (the reasoner's frame
-        sampling and timestamps read it)."""
-        from mstar.model.base import TensorAndMetadata
+        libraries; where they are absent the base decodes with PyAV, which
+        ships its own, and where torchcodec refuses the file PyAV tries it too.
+        The metadata carries the frame rate under ``average_fps`` either way
+        (the reasoner's frame sampling and timestamps read it)."""
+        from mstar.model import media_limits
+        from mstar.model.base import load_video_pyav
 
         try:
             return super().load_video(filepath, device)
-        except (ImportError, RuntimeError, OSError, UndecodableMediaError) as exc:
+        except (RuntimeError, OSError, UndecodableMediaError) as exc:
+            if media_limits.ffmpeg_unavailable():
+                raise  # PyAV refused it already
             reason = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
             logger.warning("torchcodec video decode failed (%s); decoding %s with PyAV.", reason, filepath)
-        import av
-
-        budget = VideoBudget()
-        frames = []
-        with av.open(filepath) as container:
-            stream = container.streams.video[0]
-            rate = stream.average_rate or stream.guessed_rate or stream.base_rate
-            fps = float(rate) if rate else None
-            for frame in container.decode(stream):
-                budget.add(frame.height, frame.width)
-                frames.append(torch.from_numpy(frame.to_ndarray(format="rgb24")).permute(2, 0, 1))
-        if not frames:
-            raise ValueError(f"no video frames decoded from {filepath}")
-        video = torch.stack(frames).to(device).float().div_(255.0)
-        metadata = {
-            "num_frames": len(frames), "average_fps": fps,
-            "duration_seconds": (len(frames) / fps) if fps else None,
-            "height": int(video.shape[-2]), "width": int(video.shape[-1]),
-        }
-        return TensorAndMetadata(data=video, metadata=metadata)
+        return load_video_pyav(filepath, device)
 
     def postprocess(self, output: torch.Tensor, modality: str, request_kwargs: dict | None = None) -> bytes:
         if modality == "text":

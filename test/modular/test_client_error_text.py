@@ -406,17 +406,20 @@ def test_a_transcription_whose_decode_fails_in_the_frontend_answers_with_an_erro
 ):
     """A header longer than the model's window makes the frontend decode the
     upload (``WindowPlanner.prepare``). When that decode fails with an
-    unexpected error, here the FFmpeg fallback naming the saved upload as
-    torchcodec does, the client gets an error id and the upload is deleted."""
+    unexpected error, here the FFmpeg fallback running out of memory and naming
+    the saved upload as torchcodec does, the client gets an error id and the
+    upload is deleted."""
+    import errno
+
     from mstar.api_server import media_io
 
     seen = []
 
     def ffmpeg_fails(path, *args, **kwargs):
         seen.append(path)
-        raise RuntimeError(f"Could not open input file: {path} ({SECRET})")
+        raise RuntimeError(f"Could not open input file: {path} ({SECRET}): {os.strerror(errno.ENOMEM)}")
 
-    monkeypatch.setattr(media_io, "decode_torchcodec_capped", ffmpeg_fails)
+    monkeypatch.setattr(media_io, "decode_ffmpeg_capped", ffmpeg_fails)
     response = _openai_client(monkeypatch, "whisper_large", tmp_path).post(
         "/v1/audio/transcriptions", files={"file": ("lecture.flac", _corrupt_flac(40))},
     )

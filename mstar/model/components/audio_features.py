@@ -450,15 +450,16 @@ def check_nemo_preprocessor(preprocessor: dict[str, Any], **model_settings: Any)
 
 def _decode(path: str, sample_rate: int, max_seconds: float) -> tuple[torch.Tensor, int]:
     """The waveform and its rate: libsndfile at the file's own rate, else
-    FFmpeg, which decodes straight to ``sample_rate``."""
-    from mstar.api_server.media_io import AudioRefusedError, decode_torchcodec_capped, read_soundfile_capped
+    FFmpeg (torchcodec, or PyAV where torchcodec can't load), which decodes
+    straight to ``sample_rate``."""
+    from mstar.api_server.media_io import AudioRefusedError, decode_ffmpeg_capped, read_soundfile_capped
 
     try:
         audio, sr = read_soundfile_capped(path, max_seconds)
     except AudioRefusedError:
         raise
     except Exception:  # noqa: BLE001 — not a libsndfile container; try FFmpeg
-        return decode_torchcodec_capped(path, sample_rate, max_seconds).to(torch.float32), sample_rate
+        return decode_ffmpeg_capped(path, sample_rate, max_seconds).to(torch.float32), sample_rate
     return torch.from_numpy(audio), sr
 
 
@@ -474,22 +475,22 @@ def _resample(waveform: torch.Tensor, rate: int, sample_rate: int) -> torch.Tens
 def load_speech_file(path: str, sample_rate: int, max_seconds: float) -> torch.Tensor:
     """Decode a request's audio upload to a float32 mono waveform at
     ``sample_rate``: libsndfile (``soundfile``) first, which needs no FFmpeg
-    and covers WAV, FLAC, OGG and MP3, then torchcodec for anything else, and
-    torchaudio to resample. Refused past ``max_seconds`` as it decodes, so a
-    small file whose header understates its length cannot expand past it. An
-    undecodable file is the client's error, so it surfaces as ``ValueError``
-    (HTTP 400). A missing decoder or memory, and anything after the decode, is
-    the server's, and stays as it is."""
+    and covers WAV, FLAC, OGG and MP3, then torchcodec for anything else (PyAV
+    where torchcodec can't load), and torchaudio to resample. Refused past
+    ``max_seconds`` as it decodes, so a small file whose header understates its
+    length cannot expand past it. An undecodable file is the client's error, so
+    it surfaces as ``ValueError`` (HTTP 400). A missing decoder or memory, and
+    anything after the decode, is the server's, and stays as it is."""
     # decoded at its own rate, so a resampling failure isn't blamed on the file
-    with decoding_upload(path, "the audio", ffmpeg=True):
+    with decoding_upload(path, "the audio"):
         waveform, rate = _decode(path, sample_rate, max_seconds)
     return _resample(waveform, rate, sample_rate)
 
 
 def speech_file_rate(path: str) -> int | None:
     """The upload's own sample rate, from its header (libsndfile's, else FFmpeg's
-    through torchcodec), before anything decodes; None where neither reads it, which
-    `load_speech_file` then refuses. For a model whose front end depends on it."""
+    through torchcodec or PyAV), before anything decodes; None where neither reads
+    it, which `load_speech_file` then refuses. For a model whose front end depends on it."""
     try:
         import soundfile
 
@@ -497,9 +498,9 @@ def speech_file_rate(path: str) -> int | None:
     except Exception:  # noqa: BLE001 — not a libsndfile container; ask FFmpeg
         pass
     try:
-        from torchcodec.decoders import AudioDecoder
+        from mstar.api_server.media_io import ffmpeg_audio_header
 
-        rate = AudioDecoder(path).metadata.sample_rate
+        rate = ffmpeg_audio_header(path).sample_rate
     except Exception:  # noqa: BLE001 — undecodable: the decode reports it
         return None
     return None if rate is None else int(rate)
