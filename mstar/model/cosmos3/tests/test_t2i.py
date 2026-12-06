@@ -134,16 +134,14 @@ def test_t2i_parity_vs_diffusers() -> None:
     bit-exact t2i image (deterministic cuBLAS). Skipped without GPU/checkpoint."""
     snap = os.environ.get("COSMOS3_NANO_DIR")
     if not snap or not torch.cuda.is_available():
-        print("  (skipped t2i parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("t2i parity: needs COSMOS3_NANO_DIR + CUDA")
     try:
         from diffusers import AutoencoderKLWan, UniPCMultistepScheduler
         from diffusers.models.transformers.transformer_cosmos3 import Cosmos3OmniTransformer as DTr
         from diffusers.pipelines.cosmos.pipeline_cosmos3_omni import Cosmos3OmniPipeline
         from transformers import AutoTokenizer
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped t2i parity: diffusers/transformers unavailable: {exc})")
-        return
+    except ImportError as exc:
+        pytest.skip(f"t2i parity: diffusers/transformers unavailable: {exc}")
 
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     torch.use_deterministic_algorithms(True, warn_only=True)
@@ -190,6 +188,8 @@ def _main() -> None:
         try:
             fn()
             print(f"PASS  {name}")
+        except pytest.skip.Exception as exc:
+            print(f"SKIP  {name}: {exc}")
         except Exception as exc:  # noqa: BLE001
             failures.append((name, exc))
             print(f"FAIL  {name}: {exc!r}")

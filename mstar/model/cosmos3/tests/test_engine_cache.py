@@ -653,8 +653,7 @@ def _check_cache_once(num_frames, tag):
     path's decoded PSNR."""
     ctx = _scenario(num_frames)
     if ctx is None:
-        print(f"  (skipped {tag} cache-once parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip(f"{tag} cache-once parity: needs COSMOS3_NANO_DIR + CUDA")
     lat = _run_cache_once(
         ctx["model"], ctx["dit"], _SdpaResources().as_dict(), ctx["init"], ctx["cond"], ctx["uncond"],
         ctx["device"], num_frames,
@@ -670,12 +669,10 @@ def _check_cache_once(num_frames, tag):
 def _check_engine_psnr(num_frames, tag):
     ctx = _scenario(num_frames)
     if ctx is None:
-        print(f"  (skipped {tag} engine cache parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
-    try:
-        cm = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"])
-    except ImportError as exc:
-        pytest.skip(f"{tag} engine cache parity: FlashInfer unavailable: {exc}")
+        pytest.skip(f"{tag} engine cache parity: needs COSMOS3_NANO_DIR + CUDA")
+    # the resources build without FlashInfer; the first plan inside the run imports it
+    pytest.importorskip("flashinfer", reason=f"{tag} engine cache parity: FlashInfer unavailable")
+    cm = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"])
     lat = _run_cache_once(
         ctx["model"], ctx["dit"], cm, ctx["init"], ctx["cond"], ctx["uncond"], ctx["device"], num_frames,
     )
@@ -697,8 +694,7 @@ def _check_dense_fa3(num_frames, tag):
     fused-reference bar the paged path meets."""
     ctx = _scenario(num_frames)
     if ctx is None:
-        print(f"  (skipped {tag} dense-FA3 parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip(f"{tag} dense-FA3 parity: needs COSMOS3_NANO_DIR + CUDA")
     try:
         # Paged baseline vs the dense backend (cosmos3 config defaults dense on):
         # the same submodule code runs against each backend class.
@@ -766,8 +762,7 @@ def test_anchor_encode_matches_full() -> None:
     runs for action policy / forward-dynamics — at a fraction of the cost."""
     base = _load()
     if base is None:
-        print("  (skipped anchor-encode parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("anchor-encode parity: needs COSMOS3_NANO_DIR + CUDA")
     device = base["device"]
     # [C, H, W] in [0, 1] on the 8-bit grid, like load_image: the i2v
     # conditioning recipe rounds to 8 bits, the action path does not, so an
@@ -796,8 +791,7 @@ def _check_compile_vae(num_frames, tag):
     multi-frame video clip (video is the lever's main beneficiary)."""
     ctx = _scenario(num_frames)
     if ctx is None:
-        print(f"  (skipped {tag} compile-VAE parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip(f"{tag} compile-VAE parity: needs COSMOS3_NANO_DIR + CUDA")
     from mstar.model.cosmos3.submodules import Cosmos3VAEDecoderSubmodule
 
     model, lat = ctx["model"], ctx["lat_fused"]
@@ -815,8 +809,7 @@ def _check_compile_vae(num_frames, tag):
         compiled = Cosmos3VAEDecoderSubmodule(vae=vae, config=config)
         img_comp = compiled.forward(walk, None, latents=lat.clone())[out_key][0]
     except ImportError as exc:
-        print(f"  (skipped {tag} compile-VAE parity: VAE unavailable: {exc})")
-        return
+        pytest.skip(f"{tag} compile-VAE parity: VAE unavailable: {exc}")
     finally:
         if had is None:
             os.environ.pop("COSMOS3_COMPILE_VAE", None)
@@ -865,8 +858,7 @@ def test_cross_request_batch_matches_individual() -> None:
     relative to bs=1, not an absolute PSNR)."""
     base = _load()
     if base is None:
-        print("  (skipped cross-request batch parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("cross-request batch parity: needs COSMOS3_NANO_DIR + CUDA")
     from mstar.model.cosmos3.components.packing import tokenize_prompt
 
     model, dit, mpipe = base["model"], base["dit"], base["mpipe"]
@@ -1041,8 +1033,7 @@ def test_windowed_kv_matches_reference() -> None:
     reference packs the guidance branches as the served step does."""
     ctx = _windowed_scenario()
     if ctx is None:
-        print("  (skipped windowed-kv reference parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("windowed-kv reference parity: needs COSMOS3_NANO_DIR + CUDA")
     sdpa = _SdpaResources()
     sdpa.kv.ingest_request("r0", _windowed_config(ctx["model"], ctx["md"], ctx["cond"], ctx["uncond"]))
     wins = _run_windowed_kv_served(
@@ -1072,14 +1063,11 @@ def test_windowed_kv_engine_release_and_psnr() -> None:
     floor, not the precision bar."""
     ctx = _windowed_scenario()
     if ctx is None:
-        print("  (skipped windowed-kv engine parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("windowed-kv engine parity: needs COSMOS3_NANO_DIR + CUDA")
+    pytest.importorskip("flashinfer", reason="windowed-kv engine parity: FlashInfer unavailable")
     config = {KV_CACHE: _windowed_config(ctx["model"], ctx["md"], ctx["cond"], ctx["uncond"])}
     with _backend(ctx["model"], "flashinfer"):
-        try:
-            resources = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"], configs={"r0": config})
-        except ImportError as exc:
-            pytest.skip(f"windowed-kv engine parity: FlashInfer unavailable: {exc}")
+        resources = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"], configs={"r0": config})
         kv = resources[KV_CACHE]
         free0 = kv._arena.num_free
         wins = _run_windowed_kv_served(
@@ -1126,8 +1114,7 @@ def test_windowed_kv_dense_matches_paged() -> None:
     comparison) and get the corruption floor."""
     ctx = _windowed_scenario()
     if ctx is None:
-        print("  (skipped windowed-kv dense-vs-paged: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("windowed-kv dense-vs-paged: needs COSMOS3_NANO_DIR + CUDA")
     try:
         outs = {}
         config = {KV_CACHE: _windowed_config(ctx["model"], ctx["md"], ctx["cond"], ctx["uncond"])}
@@ -1230,8 +1217,7 @@ def test_accelerator_graph_matches_eager() -> None:
     the fused pipeline, the same bar the eager engine path meets."""
     ctx = _scenario(1)
     if ctx is None:
-        print("  (skipped cuda-graph parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("cuda-graph parity: needs COSMOS3_NANO_DIR + CUDA")
     try:
         lat_graph = _run_accelerator_graph_denoise(ctx)
     except ImportError as exc:

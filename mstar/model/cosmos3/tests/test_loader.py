@@ -128,8 +128,7 @@ def test_loader_shape_coverage() -> None:
     try:
         ckpt_shapes = stacked_param_shapes(read_transformer_weight_shapes(NANO_DIR))
     except Exception as exc:  # noqa: BLE001 — LFS pointer / missing shards
-        print(f"  (shape check skipped: transformer shards unreadable: {exc})")
-        return
+        pytest.skip(f"shape check: transformer shards unreadable: {exc}")
 
     model_shapes = {k: tuple(v.shape) for k, v in model.state_dict().items()}
     # The remapper is identity for backbone keys; q / k / v rows stack into to_qkv.
@@ -163,6 +162,8 @@ def _main() -> None:
         try:
             fn()
             print(f"PASS  {name}")
+        except pytest.skip.Exception as exc:
+            print(f"SKIP  {name}: {exc}")
         except Exception as exc:  # noqa: BLE001
             failures.append((name, exc))
             print(f"FAIL  {name}: {exc!r}")

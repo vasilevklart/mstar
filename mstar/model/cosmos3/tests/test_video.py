@@ -178,10 +178,8 @@ def _gpu_setup():
         from diffusers.models.transformers.transformer_cosmos3 import Cosmos3OmniTransformer as DTr
         from diffusers.pipelines.cosmos.pipeline_cosmos3_omni import Cosmos3OmniPipeline
         from transformers import AutoTokenizer
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped video parity: diffusers/transformers unavailable: {exc})")
-        _GPU_CACHE["ctx"] = None
-        return None
+    except ImportError as exc:
+        pytest.skip(f"video parity: diffusers/transformers unavailable: {exc}")
     torch.use_deterministic_algorithms(True, warn_only=True)
     from mstar.model.cosmos3.cosmos3_model import Cosmos3Model
     from mstar.model.cosmos3.tests.pipeline import Cosmos3Pipeline
@@ -202,8 +200,7 @@ def _gpu_setup():
 def _video_parity(mode: str) -> None:
     ctx = _gpu_setup()
     if ctx is None:
-        print(f"  (skipped {mode} parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip(f"{mode} parity: needs COSMOS3_NANO_DIR + CUDA")
     import json
 
     from PIL import Image
@@ -215,8 +212,7 @@ def _video_parity(mode: str) -> None:
         from diffusers.pipelines.cosmos import pipeline_cosmos3_omni
 
         if not hasattr(pipeline_cosmos3_omni, "_preprocess_conditioning_image"):
-            print("  (skipped i2v parity: diffusers before 0.40 stretches the conditioning image, mstar crops it)")
-            return
+            pytest.skip("i2v parity: diffusers before 0.40 stretches the conditioning image, mstar crops it")
     asset = os.path.join(snap, "assets", "example_i2v_prompt.json" if is_i2v else "example_t2v_prompt.json")
     with open(asset) as f:
         prompt = json.load(f)["temporal_caption"]
@@ -260,6 +256,8 @@ def _main() -> None:
         try:
             fn()
             print(f"PASS  {name}")
+        except pytest.skip.Exception as exc:
+            print(f"SKIP  {name}: {exc}")
         except Exception as exc:  # noqa: BLE001
             failures.append((name, exc))
             print(f"FAIL  {name}: {exc!r}")

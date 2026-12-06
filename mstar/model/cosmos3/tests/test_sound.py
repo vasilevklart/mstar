@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import os
 
+import pytest
 import torch
 import torch.nn.functional as F  # noqa: F401 — keeps parity harness imports uniform
 
@@ -335,8 +336,7 @@ def test_sound_cache_once_matches_fused() -> None:
     engine path's."""
     ctx = _sound_scenario()
     if ctx is None:
-        print("  (skipped sound cache-once parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("sound cache-once parity: needs COSMOS3_NANO_DIR + CUDA")
     lat, snd = _run_cache_once_sound(
         ctx["model"], ctx["dit"], _SdpaResources().as_dict(), ctx["init"], ctx["sound_init"],
         ctx["cond"], ctx["uncond"], ctx["device"],
@@ -350,13 +350,10 @@ def test_sound_cache_once_matches_fused() -> None:
 def test_sound_engine_path_flashinfer() -> None:
     ctx = _sound_scenario()
     if ctx is None:
-        print("  (skipped sound engine parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
-    try:
-        cm = _engine_resources(ctx["model"], ["rs0"], ctx["device"], ctx["dtype"])
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped sound engine parity: FlashInfer unavailable: {exc})")
-        return
+        pytest.skip("sound engine parity: needs COSMOS3_NANO_DIR + CUDA")
+    # the resources build without FlashInfer; the first plan inside the run imports it
+    pytest.importorskip("flashinfer", reason="sound engine parity: FlashInfer unavailable")
+    cm = _engine_resources(ctx["model"], ["rs0"], ctx["device"], ctx["dtype"])
     lat, snd = _run_cache_once_sound(
         ctx["model"], ctx["dit"], cm, ctx["init"], ctx["sound_init"],
         ctx["cond"], ctx["uncond"], ctx["device"],
@@ -370,14 +367,12 @@ def test_sound_engine_path_flashinfer() -> None:
 def test_sound_tokenizer_decode_real() -> None:
     ctx = _sound_scenario()
     if ctx is None:
-        print("  (skipped sound tokenizer decode: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("sound tokenizer decode: needs COSMOS3_NANO_DIR + CUDA")
     from mstar.model.cosmos3.components.sound_tokenizer import Cosmos3SoundTokenizer
 
     snap = os.environ.get("COSMOS3_NANO_DIR")
     if not (os.path.isdir(os.path.join(snap, "sound_tokenizer"))):
-        print("  (skipped sound tokenizer decode: checkpoint has no sound_tokenizer/)")
-        return
+        pytest.skip("sound tokenizer decode: checkpoint has no sound_tokenizer/")
     tok = Cosmos3SoundTokenizer.from_pretrained(snap, device=ctx["device"], dtype=torch.bfloat16)
     assert tok.sample_rate == 48000 and tok.hop_size == 1920 and tok.latent_ch == 64
     audio = tok.decode(ctx["sound_fused"].to(torch.bfloat16))
@@ -408,6 +403,8 @@ def _main() -> None:
         try:
             fn()
             print(f"PASS  {name}")
+        except pytest.skip.Exception as exc:
+            print(f"SKIP  {name}: {exc}")
         except Exception as exc:  # noqa: BLE001
             failures.append((name, exc))
             print(f"FAIL  {name}: {exc!r}")
