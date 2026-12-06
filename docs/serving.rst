@@ -1063,6 +1063,53 @@ next start's compile. On a quota-limited or network-mounted home (NFS), or a vol
 concurrent jobs on several hosts share, export ``TORCHINDUCTOR_CACHE_DIR`` to a node-local
 path and copy a warm cache in at job start.
 
+On ROCm, persist two more:
+
+- ``~/.config/miopen`` and ``~/.cache/miopen``: MIOpen's convolution database and kernels
+  (``MIOPEN_USER_DB_PATH`` and ``MIOPEN_CUSTOM_CACHE_DIR``)
+- AITER's package directory and ``~/.aiter``: AITER's and FlyDSL's modules (``AITER_JIT_DIR``
+  and ``FLYDSL_RUNTIME_CACHE_DIR``, see :ref:`aiter-cache`)
+
+MIOpen searches for the fastest kernel the first time it sees each convolution shape, and
+records the result in its database. Models with convolutions, such as vocoders and VAEs, spend
+much of a first start in that search. A start from a saved MIOpen database skips the search for
+the shapes it holds, so keep one copy per GPU model and per PyTorch and ROCm version, as for the
+Inductor cache. Setting ``MIOPEN_FIND_MODE=FAST`` instead skips the search for shapes the
+database doesn't hold by taking MIOpen's `immediate-mode fallback
+<https://rocm.docs.amd.com/projects/MIOpen/en/latest/how-to/find-and-immediate.html>`_, whose
+kernels can be slower.
+
+On a cluster, give each job its own node-local copy of the saved caches. Let one job, such as a
+warmup job, save them, and let every other job only read them. A save replaces the saved copy
+rather than merging into it, so of two jobs that save, the last one wins.
+
+.. code-block:: bash
+
+   # one saved copy per GPU model and PyTorch, ROCm and Triton version
+   SAVED=/shared/compile-cache/mi300x-torch2.12.1-rocm7.2-triton3.7.1
+   L=/tmp/$USER/compile-cache-$SLURM_JOB_ID
+   export TORCHINDUCTOR_CACHE_DIR=$L/inductor MIOPEN_USER_DB_PATH=$L/miopen MIOPEN_CUSTOM_CACHE_DIR=$L/miopen
+
+   # at job start
+   for d in inductor miopen; do
+     mkdir -p "$L/$d"
+     if [ -f "$SAVED/$d.tar" ]; then tar -xf "$SAVED/$d.tar" -C "$L/$d"; fi
+   done
+
+   # at job end: only the job that saves sets SAVE_CACHES=1
+   if [ "${SAVE_CACHES:-0}" = 1 ]; then
+     mkdir -p "$SAVED"
+     for d in inductor miopen; do
+       tmp=$(mktemp "$SAVED/$d.tar.XXXXXX")
+       tar -cf "$tmp" -C "$L/$d" . && chmod a+r "$tmp" && mv "$tmp" "$SAVED/$d.tar"
+     done
+   fi
+   rm -rf "$L"
+
+The save writes a new file and renames it over the old one, so a job never unpacks a
+half-written copy. Triton's kernels are inside the Inductor cache by default. AMD FlashInfer
+builds into ``~/.cache/flashinfer``, and AITER into the directories in :ref:`aiter-cache`.
+
 .. _host-idle:
 
 Host idle states
