@@ -345,7 +345,7 @@ def test_a_prefill_bucket_past_the_bound_is_refused():
     )
     for tokens, refused in ((64, False), (128, True)):
         spec = CGSlotSpec(BucketKey("prefill", bs=1, num_tokens=tokens), 0, config)
-        assert (manager.capture_refusal(spec) is not None) is refused
+        assert manager.can_capture_step(LinearAttnStep(), spec) is not refused
 
 
 def test_a_refused_bucket_of_more_rows_than_the_pool_has_warms_up():

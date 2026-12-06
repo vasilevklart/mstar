@@ -30,6 +30,7 @@ from mstar.engine.resources.linear_attn import (
     gdn_kernels_aiter,
 )
 from mstar.engine.resources.linear_attn.base import resolve_linear_attn_backend
+from mstar.engine.resources.linear_attn.config import LinearAttnStep
 from mstar.engine.resources.linear_attn.gdn import GDNManager
 from mstar.engine.resources.linear_attn.gdn_kernels import (
     FlashInferDecode,
@@ -130,6 +131,11 @@ def batched(bs: int, tokens_per_row: int = 1) -> CGSlotSpec:
     return CGSlotSpec(
         BucketKey(graph_walk="decode", bs=bs, num_tokens=bs * tokens_per_row), 0, config,
     )
+
+
+def captures(manager, spec: CGSlotSpec) -> bool:
+    """What the graph runners ask the manager of one bucket; its answer reads the bucket, not the step."""
+    return manager.can_capture_step(LinearAttnStep(), spec)
 
 
 # --- resolution ----------------------------------------------------------------
@@ -291,19 +297,27 @@ def test_flydsl_decode_needs_flydsl_and_its_architectures(on_platform, monkeypat
 # --- captured prefill bound ------------------------------------------------------
 
 
-def test_aiter_refuses_prefill_buckets_past_its_bound(on_platform, aiter_installed):
+def test_aiter_refuses_prefill_buckets_past_its_bound(on_platform, aiter_installed, caplog):
     on_platform(_Mi300x())
     manager = build(device=torch.device("cuda"))
     bound = DEFAULT_MAX_CAPTURED_PREFILL_TOKENS
-    assert manager.capture_refusal(packed(16, bound)) is None
-    assert "max_captured_prefill_tokens" in manager.capture_refusal(packed(1, 2 * bound))
+    assert captures(manager, packed(16, bound))
+    assert not captures(manager, packed(1, 2 * bound))
+    assert "max_captured_prefill_tokens" in manager._kernels.uncapturable_prefill(2 * bound)
     # a batched bucket's row holds only its share of the tokens
-    assert manager.capture_refusal(batched(16, tokens_per_row=bound // 16)) is None
+    assert captures(manager, batched(16, tokens_per_row=bound // 16))
     # decode is never refused, however wide its bucket
-    assert manager.capture_refusal(batched(4 * bound)) is None
+    assert captures(manager, batched(4 * bound))
+    # asked about a step alone, with no bucket, it refuses nothing
+    assert manager.can_capture_step(LinearAttnStep())
     # a refused bucket warms up on the chunked kernel it runs on when serving, a captured one on the sequential
     big, small = packed(1, 2 * bound), packed(16, bound)
-    manager.build_accelerator_graph_buffers([big, small], max_bs=16, max_seq_len=2 * bound)
+    with caplog.at_level("INFO", logger="mstar.engine.resources.linear_attn.gdn"):
+        manager.build_accelerator_graph_buffers([big, small], max_bs=16, max_seq_len=2 * bound)
+    # the runner names the refused buckets; the reason, with the setting that moves the bound, is logged here once
+    reasons = [r.getMessage() for r in caplog.records if r.name == "mstar.engine.resources.linear_attn.gdn"]
+    assert len(reasons) == 1 and "runs 1 capture buckets eagerly" in reasons[0], reasons
+    assert "max_captured_prefill_tokens" in reasons[0]
     assert type(manager._get_wrapper("main", False, lease=SlotLease(0, big.bucket))._kernel) is AiterChunkedPrefill
     assert type(manager._get_wrapper("main", False, lease=SlotLease(0, small.bucket))._kernel) is AiterSequentialPrefill
 
@@ -313,8 +327,8 @@ def test_a_bound_of_zero_leaves_decode_captured(on_platform, aiter_installed):
     one-token rows take the decode kernel and stay captured."""
     on_platform(_Mi300x())
     manager = build(device=torch.device("cuda"), max_captured_prefill_tokens=0)
-    assert manager.capture_refusal(packed(1, 32)) is not None
-    assert manager.capture_refusal(batched(128)) is None
+    assert not captures(manager, packed(1, 32))
+    assert captures(manager, batched(128))
 
 
 def test_the_bound_is_a_deployment_setting(on_platform, aiter_installed):
@@ -341,7 +355,7 @@ def test_the_bound_is_a_deployment_setting(on_platform, aiter_installed):
 def test_flashinfer_captures_every_prefill_bucket(on_platform):
     on_platform(CudaPlatform())
     manager = build()
-    assert manager.capture_refusal(packed(1, 1 << 20)) is None
+    assert captures(manager, packed(1, 1 << 20))
 
 
 def test_yaml_rejects_an_unknown_backend():

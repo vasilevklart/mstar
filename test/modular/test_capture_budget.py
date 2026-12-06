@@ -82,15 +82,12 @@ class _StubMeasuredRunner:
         trivial = CommGroup.trivial()
         self._comm_group = JointGroups(tp_group=trivial, sp_group=trivial, instance=trivial)
         self.warmed: list[tuple[BucketKey, int]] = []
-        # buckets a resource of the node cannot run in a graph
-        self.refuse: set[BucketKey] = set()
+        # buckets a resource of the node cannot run in a graph, as `prepare_for_capture` leaves them
+        self._refused: set[BucketKey] = set()
         self.forwards: list[int] = []
 
     def prepare_for_capture(self):
         return [CGSlotSpec(bucket=b, slot=s, config=SimpleNamespace()) for b in self._steps for s in (0, 1)]
-
-    def _capture_refusal(self, spec):
-        return "no capturable kernel" if spec.bucket in self.refuse else None
 
     @contextmanager
     def _warmed(self, spec, forwards):
@@ -138,7 +135,7 @@ def test_a_bucket_a_resource_refuses_is_warmed_but_never_captured_to_size_it(mea
     captured to size it, and with no graph the plan never takes it."""
     steps = {_DECODE: CaptureCost(_GIB // 10, _GIB // 5, 0, 2), _PREFILL: CaptureCost(_GIB, 2 * _GIB, 0, 2)}
     runner = _StubMeasuredRunner(torch.device("cuda", 0), steps)
-    runner.refuse = {_PREFILL}
+    runner._refused = {_PREFILL}
 
     costs = _sized(runner.size_captures())
 
@@ -808,8 +805,7 @@ class _StubPlannedRunner:
     _buckets_captured_everywhere = AcceleratorGraphRunner._buckets_captured_everywhere
     _register_slot = AcceleratorGraphRunner._register_slot
     _report_dropped = AcceleratorGraphRunner._report_dropped
-    _refused_buckets = AcceleratorGraphRunner._refused_buckets
-    _capture_refusal = staticmethod(lambda spec: None)
+    _refused = frozenset()
     NUM_WARMUP = AcceleratorGraphRunner.NUM_WARMUP
 
     def __init__(self, buckets: list[BucketKey], peer: list[bool]):

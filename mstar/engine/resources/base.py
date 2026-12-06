@@ -254,9 +254,17 @@ class Resource(ResidentHooks, ABC):
     def can_capture(self) -> bool:
         return True
 
-    def can_capture_step(self, step) -> bool:
+    def can_capture_step(self, step, spec: CGSlotSpec | None = None) -> bool:
         """Whether a graph captured over ``step``, this resource's part of a declared step, replays as it ran:
-        `can_capture`, unless the answer depends on the step."""
+        `can_capture`, unless the answer depends on the step.
+
+        The graph runners ask once per capture bucket, ``spec``, over one step of the bucket's config (its widest
+        bucket's in `AcceleratorGraphRunner`, its region's first shape's in `PiecewiseAcceleratorGraphRunner`),
+        so an answer read off ``step`` holds for the whole config, and one that depends on the bucket reads ``spec``
+        (`CGSlotSpec.max_row_tokens` bounds the rows a replay of it carries). A bucket some resource refuses is
+        warmed up and runs eagerly; a config whose every bucket is refused captures nothing. Answer from these and
+        the resource's configuration alone, never per-rank state, so every rank refuses the same buckets.
+        ``spec`` is None when the caller asks about the step alone."""
         return self.can_capture()
 
     @property
@@ -736,17 +744,6 @@ class Resource(ResidentHooks, ABC):
         # `AttentionResource` seals the pools they come from, and the dense backend's own,
         # outside a pool, is never captured.
         return
-
-    def capture_refusal(self, spec: CGSlotSpec) -> str | None:
-        """Why this resource cannot run ``spec``'s bucket inside a graph, or
-        None if it can.
-
-        Asked before a capture starts, by every runner that captures against
-        this resource's node; a refused bucket runs eagerly. Answer from the
-        spec and this resource's configuration alone, never from per-rank
-        state, so every rank refuses the same buckets.
-        """
-        return None
 
     def post_warmup_validate(self):
         """

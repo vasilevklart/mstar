@@ -91,7 +91,7 @@ class GDNManager(LinearAttnManager):
         self._cg_max_bs = 0
         self._cg_max_tokens = 0
         self._cg_wrappers: dict[CGSlotKey, GDNWrapper] = {}
-        # buckets `capture_refusal` refuses: warmed on the eager wrappers, which run them when serving
+        # buckets `can_capture_step` refuses: warmed on the eager wrappers, which run them when serving
         self._eager_buckets: set[BucketKey] = set()
         # The prefills' state checkpoints, sized once to the largest bucket and
         # shared: one forward runs at a time, and each graph holds the address.
@@ -482,19 +482,27 @@ class GDNManager(LinearAttnManager):
     def build_accelerator_graph_buffers(
         self, slots: list[CGSlotSpec], max_bs: int, max_seq_len: int,
     ) -> None:
-        self._eager_buckets.update(spec.bucket for spec in slots if self.capture_refusal(spec) is not None)
+        eager = [spec for spec in slots if not self._captures(spec)]
+        if eager:
+            # the runners name the buckets; this says why, once, with the setting that moves the bound
+            logger.info(
+                "GDN runs %d capture buckets eagerly: %s", len({spec.bucket for spec in eager}),
+                self._kernels.uncapturable_prefill(min(spec.max_row_tokens for spec in eager)),
+            )
+        self._eager_buckets.update(spec.bucket for spec in eager)
         # A floor under every capture wrapper's row count, so none reallocates
         # if a wider layout reaches it; announced before any bucket plans.
         self._cg_max_bs = max(self._cg_max_bs, max_bs)
         self._cg_max_tokens = max(self._cg_max_tokens, max_seq_len)
 
-    def capture_refusal(self, spec: CGSlotSpec) -> str | None:
+    def can_capture_step(self, step: LinearAttnStep, spec: CGSlotSpec | None = None) -> bool:
+        return super().can_capture_step(step, spec) and (spec is None or self._captures(spec))
+
+    def _captures(self, spec: CGSlotSpec) -> bool:
         # one-token rows take the decode kernel, which every backend captures;
         # a longer row takes the prefill kernel the backend can capture, whose
         # cost may grow with that row
-        if spec.max_row_tokens <= 1:
-            return None
-        return self._kernels.uncapturable_prefill(spec.max_row_tokens)
+        return spec.max_row_tokens <= 1 or self._kernels.uncapturable_prefill(spec.max_row_tokens) is None
 
     def cleanup(self):
         self._cg_wrappers.clear()

@@ -1323,14 +1323,17 @@ The spec types are:
        resource runs the torch reference. Where the fused
        kernels run, activations other than bf16 or a forget-gate bound below -5 are a
        ValueError at load. The torch reference's prefill can't be captured
-       (``KDAManager.prefill_capturable`` is False), so ``KDAManager.can_capture``
+       (``KDAManager.prefill_capturable`` is False), so ``KDAManager.can_capture_step``
        refuses a prefill step on it and the runner drops that capture config, logging it.
        ``backend`` selects the GDN kernels: ``LinearAttnBackend.AUTO`` (the default:
        AITER's on an AMD GPU, FlashInfer's elsewhere), ``FLASHINFER`` or ``AITER``.
        Mamba-2 runs M*'s own Triton kernels under every backend. AITER's chunked prefill
-       builds its schedule on the host, so a prefill capture bucket larger than
-       ``max_captured_prefill_tokens`` (512 by default) runs eagerly; smaller ones capture
-       a sequential kernel whose cost grows with the longest row.
+       builds its schedule on the host, so ``GDNManager.can_capture_step`` refuses a prefill
+       capture bucket larger than ``max_captured_prefill_tokens`` (512 by default), which
+       runs eagerly while the config's other buckets capture; smaller ones capture a
+       sequential kernel whose cost grows with the longest row. A config whose every bucket
+       is refused is dropped as KDA's is: nothing of it is captured or warmed up, and it no
+       longer caps its walk's batch.
    * - ``LoraSpec`` (built from ``lora_roots``)
      - Per-request LoRA adapters on the node's LoRA-capable linears: a pool of device
        slots, a pinned host tier, and the per-step addressing a LoRA kernel reads.
