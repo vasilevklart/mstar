@@ -21,7 +21,6 @@ committed or sent, and every rank runs the same collectives.
 
 from __future__ import annotations
 
-import multiprocessing as mp
 import os
 import queue
 import traceback
@@ -39,6 +38,7 @@ from test_micro_scheduler import NODE, WALK, _Engine, _Manager
 import mstar.communication.wire_types  # noqa: F401  (registers the tags)
 from mstar.communication.tensors import StoredOutputs
 from mstar.communication.wire import decode, encode
+from mstar.distributed.local_ranks import rank_context
 from mstar.engine.engine import ExecutingBatch
 from mstar.engine.resources import Rebuild, Residency
 from mstar.engine.resources.step import FULL_ADMIT_REBUILD, StepContext
@@ -222,7 +222,7 @@ def _run_four_ranks(target, args) -> dict:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    ctx = mp.get_context("spawn")
+    ctx = rank_context()
     out = ctx.Queue()
     procs = [ctx.Process(target=target, args=(r, *args(r, port), out)) for r in range(4)]
     for p in procs:

@@ -17,6 +17,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from mstar.distributed.communication import CommGroup
+from mstar.distributed.local_ranks import bootstrap_sockets_on_loopback
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="needs 2 CUDA GPUs",
@@ -109,9 +110,10 @@ def test_the_fused_norm_matches_nccl_then_norm(tmp_path):
     world = 2
     with mp.Manager() as manager:
         out = manager.dict()
-        ctx = mp.start_processes(
-            _entry, args=(world, str(tmp_path / "store"), out), nprocs=world, join=False,
-        )
+        with bootstrap_sockets_on_loopback():
+            ctx = mp.start_processes(
+                _entry, args=(world, str(tmp_path / "store"), out), nprocs=world, join=False,
+            )
         deadline = time.monotonic() + DEADLINE_S
         while not ctx.join(timeout=5):
             if time.monotonic() > deadline:

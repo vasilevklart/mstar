@@ -220,7 +220,7 @@ def test_the_conductor_sets_env_defaults_before_spawning_workers(monkeypatch, ro
         def start(self):
             seen.append(os.environ.get(rocm_env_default))
 
-    monkeypatch.setattr(conductor, "mp", SimpleNamespace(get_context=lambda method: SimpleNamespace(Process=Process)))
+    monkeypatch.setattr(conductor, "rank_context", lambda: SimpleNamespace(Process=Process))
     monkeypatch.setattr(conductor, "atexit", SimpleNamespace(register=lambda fn: None))
     workers = ["w0", "w1"]
     spawner = SimpleNamespace(

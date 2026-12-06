@@ -23,6 +23,7 @@ from flashinfer_reference import reference_attention, reference_flashinfer
 
 from mstar.distributed import communication
 from mstar.distributed.communication import CommGroup, JointGroups, gather_sequence, sp_seq_split
+from mstar.distributed.local_ranks import bootstrap_sockets_on_loopback
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec
 from mstar.engine.resources.attn.ragged.base import RaggedAttnManager
 from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec
@@ -63,7 +64,8 @@ def _group(rank: int, world: int) -> CommGroup:
 
 
 def _run(fn, world, store_path, *args):
-    mp.spawn(_entry, args=(fn, world, str(store_path), args), nprocs=world)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_entry, args=(fn, world, str(store_path), args), nprocs=world)
 
 
 def _entry(rank, fn, world, store_path, args):
@@ -859,8 +861,9 @@ def _nccl_entry(rank, fn, world, store_path, args):
 def test_two_gpus_run_a_gdn_layer_on_a_split_step_like_one(tmp_path, layout, walk, exchange):
     """The CPU cases above on FlashInfer's GDN kernels and the Triton conv, over NCCL."""
     pytest.importorskip("flashinfer")
-    mp.spawn(_nccl_entry, args=(_linear_split, 2, str(tmp_path / "store"),
-                                ("gdn-128", exchange, layout, walk, True, True)), nprocs=2)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_nccl_entry, args=(_linear_split, 2, str(tmp_path / "store"),
+                                    ("gdn-128", exchange, layout, walk, True, True)), nprocs=2)
 
 
 def test_a_recurrent_layer_plans_after_its_nodes_shard_and_refuses_a_step_without_it():

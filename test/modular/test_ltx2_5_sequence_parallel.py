@@ -20,6 +20,7 @@ from flashinfer_reference import reference_flashinfer
 sys.path.insert(0, ".")
 
 from mstar.distributed.communication import CommGroup, JointGroups, sp_seq_split  # noqa: E402
+from mstar.distributed.local_ranks import bootstrap_sockets_on_loopback  # noqa: E402
 from mstar.engine.resources import RaggedAttentionConfig, StepContext, StepRunner  # noqa: E402
 from mstar.engine.resources.base import EngineResourceInfo, build_resource  # noqa: E402
 from mstar.engine.resources.spec import resolve_spec_dependencies  # noqa: E402
@@ -42,7 +43,8 @@ def _group(rank: int) -> CommGroup:
 
 
 def _run(fn, store_path, *args):
-    mp.spawn(_entry, args=(fn, str(store_path), args), nprocs=WORLD)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_entry, args=(fn, str(store_path), args), nprocs=WORLD)
 
 
 def _entry(rank, fn, store_path, args):

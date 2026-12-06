@@ -806,8 +806,7 @@ def test_the_api_server_and_the_conductors_workers_build_one_plan(
         def start(self):
             pass
 
-    monkeypatch.setattr(
-        conductor_mod, "mp", SimpleNamespace(get_context=lambda method: SimpleNamespace(Process=Process)))
+    monkeypatch.setattr(conductor_mod, "rank_context", lambda: SimpleNamespace(Process=Process))
     monkeypatch.setattr(conductor_mod, "atexit", SimpleNamespace(register=lambda fn: None))
     launch(conductor)
     assert [kw["device"] for kw in spawned] == devices

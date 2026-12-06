@@ -185,7 +185,10 @@ def _gpu_worker(rank: int, store_path: str, out_dir: str) -> None:
 def test_compiled_sharded_decode_on_two_gpus(tmp_path) -> None:
     import torch.multiprocessing as mp
 
-    mp.spawn(_gpu_worker, args=(str(tmp_path / "store"), str(tmp_path)), nprocs=2)
+    from mstar.distributed.local_ranks import bootstrap_sockets_on_loopback
+
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_gpu_worker, args=(str(tmp_path / "store"), str(tmp_path)), nprocs=2)
     for rank in (0, 1):
         results = torch.load(tmp_path / f"{rank}.pt")
         for (frames, rows), (out, ref) in ((k, v) for k, v in results.items() if k[0] != "bf16"):

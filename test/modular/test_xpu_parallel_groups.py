@@ -11,6 +11,7 @@ import torch.multiprocessing as mp
 sys.path.insert(0, ".")
 
 from mstar.distributed.communication import CommGroup, WorkerParallelGroups
+from mstar.distributed.local_ranks import bootstrap_sockets_on_loopback
 
 
 def _exercise_parallel_groups(rank, rendezvous):
@@ -65,12 +66,13 @@ def test_mixed_parallel_groups_with_nonmember():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    workers = mp.spawn(
-        _exercise_parallel_groups,
-        args=(f"tcp://127.0.0.1:{port}",),
-        nprocs=3,
-        join=False,
-    )
+    with bootstrap_sockets_on_loopback():
+        workers = mp.spawn(
+            _exercise_parallel_groups,
+            args=(f"tcp://127.0.0.1:{port}",),
+            nprocs=3,
+            join=False,
+        )
     try:
         deadline = time.monotonic() + 120
         while not workers.join(timeout=1):

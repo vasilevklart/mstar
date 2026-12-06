@@ -37,6 +37,7 @@ from mstar.conductor.routing import ReplicaRouter, RoutingHandle
 from mstar.conductor.workers import accelerator_type, deployment_workers
 from mstar.distributed.base import ShardingConfig
 from mstar.distributed.communication import GlobalParallelConfig, WorkerParallelGroups
+from mstar.distributed.local_ranks import rank_context
 from mstar.engine.resources import KVReqConfig, ResourceReqConfig
 from mstar.engine.resources.kv.config import (
     KVSpec,
@@ -188,22 +189,6 @@ def _pick_free_tcp_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("", 0))
         return s.getsockname()[1]
-
-
-def keep_bootstrap_sockets_on_loopback() -> None:
-    """Have NCCL and Gloo open their sockets on loopback, unless the user
-    picked an interface (or, for NCCL, an address family).
-
-    Unset, NCCL listens on a routable interface and Gloo on whatever address
-    the hostname resolves to (a pod or container IP), for as long as the
-    deployment runs. Every rank is spawned by this conductor on this host, so
-    loopback reaches all of them; a launcher that places ranks on other hosts
-    must not call this. Data between GPUs on one host goes over NVLink, PCIe
-    P2P or SHM either way.
-    """
-    if "NCCL_SOCKET_IFNAME" not in os.environ and "NCCL_SOCKET_FAMILY" not in os.environ:
-        os.environ["NCCL_SOCKET_IFNAME"] = "lo"
-    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
 
 
 def _exit_when_orphaned(
@@ -930,14 +915,14 @@ class Conductor:
         # kernel libraries) while unpickling its arguments, before the worker
         # target runs, and it inherits os.environ.
         apply_process_env_defaults()
-        keep_bootstrap_sockets_on_loopback()
         # JIT-build the fused-MoE CUDA op once here, for a model that asks: its
         # workers then find it cached instead of racing on the same build lock
         if getattr(self.model, "prebuild_fused_moe", False):
             from mstar.utils.fused_moe.align import _cuda_op_available
 
             _cuda_op_available()
-        ctx = mp.get_context("spawn")
+        # every worker runs on this host: its NCCL and Gloo sockets start on loopback
+        ctx = rank_context()
         atexit.register(self.shutdown)
         if self._mps_requested:
             # a host check, not a config one: shipped configs validate on any machine

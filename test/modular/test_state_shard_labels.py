@@ -22,6 +22,7 @@ from test_state_windows import _ring_array
 
 from mstar.communication.tensors import LocalTransferEngine
 from mstar.distributed.communication import CommGroup, JointGroups
+from mstar.distributed.local_ranks import bootstrap_sockets_on_loopback
 from mstar.engine.resources.attn.config import (
     AttentionConfig,
     AttentionSpec,
@@ -219,7 +220,8 @@ def _kept_add_then_read(rank: int, on: _Rank) -> None:
 def test_a_kept_add_through_a_split_step_matches_one_rank(tmp_path):
     """Cosmos3 commits a window's entries on the dense kernel, which takes k and v at the read, through a split step's
     exchange; each rank pages its heads of every token, and a later step attends them as one rank would."""
-    mp.spawn(_on_sp_ranks, args=(str(tmp_path / "store"), _kept_add_then_read), nprocs=SP)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_on_sp_ranks, args=(str(tmp_path / "store"), _kept_add_then_read), nprocs=SP)
 
 
 def _copied_prefix(rank: int, on: _Rank) -> None:
@@ -234,4 +236,5 @@ def _copied_prefix(rank: int, on: _Rank) -> None:
 def test_a_copied_step_keeps_its_rank_s_heads(tmp_path):
     """Cosmos3's text prefix runs copied on every rank into the pool its split steps read, which holds each rank's
     head group."""
-    mp.spawn(_on_sp_ranks, args=(str(tmp_path / "store"), _copied_prefix), nprocs=SP)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_on_sp_ranks, args=(str(tmp_path / "store"), _copied_prefix), nprocs=SP)

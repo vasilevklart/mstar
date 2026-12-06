@@ -15,6 +15,7 @@ import torch.multiprocessing as mp
 # abort the rank at exit.
 from mstar.distributed import ar_fusion
 from mstar.distributed.communication import CommGroup
+from mstar.distributed.local_ranks import bootstrap_sockets_on_loopback
 
 WORLD = 2
 
@@ -68,8 +69,9 @@ def _worker(rank, store_path, fails, out_dir):
     ({"auto": {0, 1}, "trtllm": {0}}, None),        # nothing works on rank 0
 ])
 def test_every_rank_agrees_on_backend(tmp_path, fails, expected):
-    mp.spawn(_worker, args=(str(tmp_path / "store"), fails, str(tmp_path)),
-             nprocs=WORLD, join=True)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_worker, args=(str(tmp_path / "store"), fails, str(tmp_path)),
+                 nprocs=WORLD, join=True)
     for rank in range(WORLD):
         chosen, leaked = (tmp_path / str(rank)).read_text().split("|")
         assert chosen == str(expected), f"rank {rank} chose {chosen}"

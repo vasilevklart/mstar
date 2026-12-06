@@ -30,6 +30,7 @@ from test_startup_graph_validation import _qwen3_5
 from mstar import platforms
 from mstar.distributed import communication
 from mstar.distributed.communication import CommGroup, JointGroups, WorkerParallelGroups
+from mstar.distributed.local_ranks import bootstrap_sockets_on_loopback
 from mstar.engine import engine as engine_mod
 from mstar.engine.accelerator_graph_config import BatchedAcceleratorGraphConfig
 from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
@@ -856,7 +857,8 @@ def _window_split(group: CommGroup) -> None:
 
 
 def test_sp_ranks_split_a_sliding_window_step_over_a_placed_pool_like_one_rank(tmp_path):
-    mp.spawn(_on_sp_ranks, args=(P, str(tmp_path / "store"), _window_split), nprocs=P)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_on_sp_ranks, args=(P, str(tmp_path / "store"), _window_split), nprocs=P)
 
 
 def _assert_paired(everyone: list) -> None:
@@ -876,8 +878,9 @@ def _assert_paired(everyone: list) -> None:
 @pytest.mark.parametrize("world", [2, 4])
 @pytest.mark.parametrize("split", ["all_gather", "ring"])
 def test_sp_ranks_split_a_step_over_a_placed_pool_like_one_rank(tmp_path, split, world, causal):
-    mp.spawn(_over_ranks, nprocs=world,
-             args=(world, "gloo", str(tmp_path / "store"), True, PREFILL_ROWS, False, (0, 0), causal, split))
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_over_ranks, nprocs=world,
+                 args=(world, "gloo", str(tmp_path / "store"), True, PREFILL_ROWS, False, (0, 0), causal, split))
 
 
 def test_a_ring_plans_each_partners_first_query_apart_where_it_sees_no_key_here(monkeypatch):
@@ -1160,7 +1163,8 @@ def _layer_over_ranks(rank, world, store, split=None):
 def test_a_qwen3_5_layer_attends_a_placed_pool_through_its_handle_like_one_rank(tmp_path, split):
     # a prefill attends its own tokens from the k and v the layer adds, beside the pool; a split one
     # writes and attends them through the shard's exchange, bracketed by its declared handle
-    mp.spawn(_layer_over_ranks, args=(P, str(tmp_path / "store"), split), nprocs=P)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_layer_over_ranks, args=(P, str(tmp_path / "store"), split), nprocs=P)
 
 
 @pytest.mark.parametrize("attention, refused", [
@@ -1299,7 +1303,10 @@ STEPS = pytest.mark.parametrize("rows, causal", [
 @STEPS
 @pytest.mark.parametrize("over_sp", [False, True], ids=["tp", "sp"])
 def test_two_ranks_attend_a_placed_pool_like_one_rank_with_the_same_collectives(tmp_path, over_sp, rows, causal):
-    mp.spawn(_over_ranks, args=(P, "gloo", str(tmp_path / "store"), over_sp, rows, False, (0, 0), causal), nprocs=P)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(
+            _over_ranks, args=(P, "gloo", str(tmp_path / "store"), over_sp, rows, False, (0, 0), causal), nprocs=P,
+        )
 
 
 def test_a_split_label_reached_outside_an_exchange_is_refused():
@@ -1593,7 +1600,8 @@ def _cosmos3_over_ranks(rank, world, store):
 
 
 def test_two_sp_ranks_run_cosmos3s_dit_like_one_rank(tmp_path):
-    mp.spawn(_cosmos3_over_ranks, args=(P, str(tmp_path / "store")), nprocs=P)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_cosmos3_over_ranks, args=(P, str(tmp_path / "store")), nprocs=P)
 
 
 def test_cosmos3s_reasoner_shares_the_dits_sequence_shard_and_plans_it(monkeypatch):
@@ -1649,17 +1657,21 @@ def test_two_gpus_attend_a_placed_pool_like_one(tmp_path, over_sp, rows, causal,
         padding = (2, 1)
     else:
         padding = (2, padding)
-    mp.spawn(_over_ranks, args=(P, "nccl", str(tmp_path / "store"), over_sp, rows, captured, padding, causal), nprocs=P)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(
+            _over_ranks, args=(P, "nccl", str(tmp_path / "store"), over_sp, rows, captured, padding, causal), nprocs=P,
+        )
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")
 @pytest.mark.parametrize("split", ["all_gather", "ring"])
 def test_two_gpus_split_a_step_over_a_placed_pool_like_one(tmp_path, split):
     pytest.importorskip("flashinfer")
-    mp.spawn(
-        _over_ranks, args=(P, "nccl", str(tmp_path / "store"), True, PREFILL_ROWS, False, (0, 0), True, split),
-        nprocs=P,
-    )
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(
+            _over_ranks, args=(P, "nccl", str(tmp_path / "store"), True, PREFILL_ROWS, False, (0, 0), True, split),
+            nprocs=P,
+        )
 
 
 # a replay's padding rows after the step's, as `KVManager` plans them: none (the bucket's tokens past
@@ -2055,4 +2067,5 @@ def _thinker_over_ranks(rank, world, store, placed, exchange):
 
 @THINKER_STORAGE
 def test_two_ranks_split_the_thinkers_steps_like_they_run_copied(tmp_path, placed, exchange):
-    mp.spawn(_thinker_over_ranks, args=(P, str(tmp_path / "store"), placed, exchange), nprocs=P)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_thinker_over_ranks, args=(P, str(tmp_path / "store"), placed, exchange), nprocs=P)

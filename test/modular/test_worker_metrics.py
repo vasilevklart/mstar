@@ -684,10 +684,9 @@ def test_metrics_are_off_on_a_worker_built_without_an_interval():
 def test_every_worker_process_gets_the_status_interval(tmp_path, monkeypatch):
     """The conductor spawns every rank, a lockstep instance's followers too."""
     spawned = []
-    monkeypatch.setattr(conductor_mod.mp, "get_context", lambda method: SimpleNamespace(
+    monkeypatch.setattr(conductor_mod, "rank_context", lambda: SimpleNamespace(
         Process=lambda **kw: spawned.append(kw["kwargs"]) or SimpleNamespace(start=lambda: None)))
     monkeypatch.setattr(conductor_mod, "apply_process_env_defaults", lambda: None)
-    monkeypatch.setattr(conductor_mod, "keep_bootstrap_sockets_on_loopback", lambda: None)
     monkeypatch.setattr(conductor_mod.atexit, "register", lambda fn: None)
     launch = conductor_mod.Conductor._launch_workers  # the harness stubs it out
     for interval in (0.5, None):
