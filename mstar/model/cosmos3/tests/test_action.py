@@ -38,6 +38,7 @@ from mstar.model.cosmos3.tests.test_edge import _init_all
 from mstar.model.cosmos3.tests.test_engine_cache import (
     _engine_resources,
     _forward_step,
+    _paged_kernel_or_skip,
     _prompt_md,
     _SdpaResources,
     declaring,
@@ -581,12 +582,9 @@ def test_action_cross_request_batch_matches_individual() -> None:
             dit.cleanup_request(rid)
         return res
 
-    try:
-        bs1 = {rid: _run_one(rid, i) for i, rid in enumerate(rids)}
-        bat = _run_batched()
-    except ImportError as exc:
-        # only a missing kernel library skips: anything else the run raises is a failure
-        pytest.skip(f"action cross-request batch parity: FlashInfer unavailable: {exc}")
+    _paged_kernel_or_skip("action cross-request batch parity")
+    bs1 = {rid: _run_one(rid, i) for i, rid in enumerate(rids)}
+    bat = _run_batched()
 
     def _mse(a, b):
         return (a - b).pow(2).mean().item()

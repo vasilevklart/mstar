@@ -21,6 +21,7 @@ from mstar.model.cosmos3.components.transformer import Cosmos3OmniTransformer
 from mstar.model.cosmos3.config import Cosmos3Config
 from mstar.model.cosmos3.loader import (
     DROP_KEYS,
+    _transformer_shard_names,
     cosmos3_name_remapper,
     read_transformer_weight_keys,
     read_transformer_weight_shapes,
@@ -33,6 +34,30 @@ NANO_DIR = Path(os.environ.get("COSMOS3_NANO_DIR", "/nonexistent-cosmos3-nano"))
 needs_nano = pytest.mark.skipif(
     not NANO_DIR.exists(), reason="set COSMOS3_NANO_DIR to a Cosmos3-Nano dir"
 )
+
+_LFS_POINTER = b"version https://git-lfs"
+
+
+def skip_unless_weights(shards) -> None:
+    """Skip where a shard is missing or is a Git LFS pointer (an asset-only clone). Only those
+    skip: a header that won't read, or shapes that won't combine, fail the test."""
+    for path in shards:
+        if not path.is_file():
+            pytest.skip(f"shard missing: {path}")
+        with open(path, "rb") as f:
+            if f.read(len(_LFS_POINTER)) == _LFS_POINTER:
+                pytest.skip(f"shard is a Git LFS pointer: {path}")
+
+
+def transformer_shapes_or_skip(checkpoint_dir: Path) -> dict[str, tuple[int, ...]]:
+    """``read_transformer_weight_shapes``, after `skip_unless_weights` on the transformer's shards."""
+    tdir = Path(checkpoint_dir) / "transformer"
+    try:
+        shards = _transformer_shard_names(tdir)
+    except FileNotFoundError as exc:
+        pytest.skip(f"transformer shards missing: {exc}")
+    skip_unless_weights(tdir / shard for shard in shards)
+    return read_transformer_weight_shapes(checkpoint_dir)
 
 
 @needs_nano
@@ -116,19 +141,16 @@ def test_loader_key_coverage() -> None:
 @needs_nano
 def test_loader_shape_coverage() -> None:
     """Every backbone param's *shape* matches the checkpoint tensor it loads
-    from. Reads only safetensors headers (no tensor data, CPU-safe). Returns
-    early if the shards are LFS pointers (asset-only clone) rather than real
-    weights. Complements the name-only coverage check — it is what would have
+    from. Reads only safetensors headers (no tensor data, CPU-safe). Skips
+    if the shards are missing or are LFS pointers (asset-only clone) rather
+    than real weights. Complements the name-only coverage check — it is what would have
     caught a wrong per-domain action-projection shape before a GPU load.
     """
     cfg = Cosmos3Config.from_pretrained(NANO_DIR)
     with torch.device("meta"):
         model = Cosmos3OmniTransformer(cfg)
 
-    try:
-        ckpt_shapes = stacked_param_shapes(read_transformer_weight_shapes(NANO_DIR))
-    except Exception as exc:  # noqa: BLE001 — LFS pointer / missing shards
-        pytest.skip(f"shape check: transformer shards unreadable: {exc}")
+    ckpt_shapes = stacked_param_shapes(transformer_shapes_or_skip(NANO_DIR))
 
     model_shapes = {k: tuple(v.shape) for k, v in model.state_dict().items()}
     # The remapper is identity for backbone keys; q / k / v rows stack into to_qkv.

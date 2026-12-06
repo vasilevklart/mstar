@@ -22,10 +22,10 @@ from mstar.model.cosmos3.loader import (
     DROP_KEYS,
     cosmos3_name_remapper,
     read_transformer_weight_keys,
-    read_transformer_weight_shapes,
     stacked_param_name,
     stacked_param_shapes,
 )
+from mstar.model.cosmos3.tests.test_loader import transformer_shapes_or_skip
 
 DROID_DIR = Path(os.environ.get("COSMOS3_DROID_DIR", "/nonexistent-cosmos3-droid"))
 
@@ -130,10 +130,7 @@ def test_droid_loader_shape_coverage() -> None:
     with torch.device("meta"):
         model = Cosmos3OmniTransformer(cfg)
 
-    try:
-        ckpt_shapes = stacked_param_shapes(read_transformer_weight_shapes(DROID_DIR))
-    except Exception as exc:  # noqa: BLE001 — LFS pointer / missing shards
-        pytest.skip(f"transformer shards unreadable: {exc}")
+    ckpt_shapes = stacked_param_shapes(transformer_shapes_or_skip(DROID_DIR))
 
     model_shapes = {k: tuple(v.shape) for k, v in model.state_dict().items()}
     mismatched = {

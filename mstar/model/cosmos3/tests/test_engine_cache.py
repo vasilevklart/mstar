@@ -454,6 +454,23 @@ def _backend(model, backend):
         model.config.attention_backend = prev
 
 
+def _paged_kernel_or_skip(tag: str) -> None:
+    """Skip, before the run, unless the attention kernels the node's resources pick here import;
+    building the resources imports none of them. On CUDA that is FlashInfer, for the paged backend
+    and for the dense one where FA3 doesn't load. On ROCm it is AITER, or AMD's FlashInfer build
+    where AITER can't serve the pool (`resolve_attn_backend`)."""
+    from mstar.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        pytest.importorskip("flashinfer", reason=f"{tag}: FlashInfer unavailable")
+        return
+    from mstar.engine.resources.attn import aiter as rocm
+
+    reasons = (rocm.aiter_paged_unavailable_reason(), rocm.flashinfer_rocm_unavailable_reason())
+    if all(reasons):
+        pytest.skip(f"{tag}: neither AITER nor AMD's FlashInfer build imports: {reasons}")
+
+
 def _engine_resources(model, rids, device, dtype, max_num_pages=64, configs=None):
     """The node's resources, built from the model's own declaration — the same
     path the engine takes, minus the worker around it. Each of ``rids`` is
@@ -670,8 +687,7 @@ def _check_engine_psnr(num_frames, tag):
     ctx = _scenario(num_frames)
     if ctx is None:
         pytest.skip(f"{tag} engine cache parity: needs COSMOS3_NANO_DIR + CUDA")
-    # the resources build without FlashInfer; the first plan inside the run imports it
-    pytest.importorskip("flashinfer", reason=f"{tag} engine cache parity: FlashInfer unavailable")
+    _paged_kernel_or_skip(f"{tag} engine cache parity")
     cm = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"])
     lat = _run_cache_once(
         ctx["model"], ctx["dit"], cm, ctx["init"], ctx["cond"], ctx["uncond"], ctx["device"], num_frames,
@@ -695,21 +711,18 @@ def _check_dense_fa3(num_frames, tag):
     ctx = _scenario(num_frames)
     if ctx is None:
         pytest.skip(f"{tag} dense-FA3 parity: needs COSMOS3_NANO_DIR + CUDA")
-    try:
-        # Paged baseline vs the dense backend (cosmos3 config defaults dense on):
-        # the same submodule code runs against each backend class.
-        lat = {}
-        for backend in ("flashinfer", "dense_gen"):
-            with _backend(ctx["model"], backend):
-                cm = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"])
-                lat[backend] = _run_cache_once(
-                    ctx["model"], ctx["dit"], cm, ctx["init"], ctx["cond"], ctx["uncond"],
-                    ctx["device"], num_frames,
-                )
-        lat_paged, lat_dense = lat["flashinfer"], lat["dense_gen"]
-    except ImportError as exc:
-        # only a missing kernel library skips: anything else the run raises is a failure
-        pytest.skip(f"{tag} dense-FA3 parity: FA3/FlashInfer unavailable: {exc}")
+    _paged_kernel_or_skip(f"{tag} dense-FA3 parity")
+    # Paged baseline vs the dense backend (cosmos3 config defaults dense on):
+    # the same submodule code runs against each backend class.
+    lat = {}
+    for backend in ("flashinfer", "dense_gen"):
+        with _backend(ctx["model"], backend):
+            cm = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"])
+            lat[backend] = _run_cache_once(
+                ctx["model"], ctx["dit"], cm, ctx["init"], ctx["cond"], ctx["uncond"],
+                ctx["device"], num_frames,
+            )
+    lat_paged, lat_dense = lat["flashinfer"], lat["dense_gen"]
     shape = ctx["lat_fused"].shape
     img_fused = ctx["mpipe"]._decode(ctx["lat_fused"]).squeeze().float().cpu()
     img_paged = ctx["mpipe"]._decode(lat_paged.reshape(shape)).squeeze().float().cpu()
@@ -808,8 +821,6 @@ def _check_compile_vae(num_frames, tag):
         os.environ["COSMOS3_COMPILE_VAE"] = "1"
         compiled = Cosmos3VAEDecoderSubmodule(vae=vae, config=config)
         img_comp = compiled.forward(walk, None, latents=lat.clone())[out_key][0]
-    except ImportError as exc:
-        pytest.skip(f"{tag} compile-VAE parity: VAE unavailable: {exc}")
     finally:
         if had is None:
             os.environ.pop("COSMOS3_COMPILE_VAE", None)
@@ -889,18 +900,16 @@ def test_cross_request_batch_matches_individual() -> None:
         mse = (a - b).pow(2).mean().item()
         return float("inf") if mse == 0 else -10 * math.log10(mse)
 
-    try:
-        fused = [
-            _dec(mpipe(prompt=p, negative_prompt="", num_frames=1, height=H, width=W,
-                       num_inference_steps=STEPS, guidance_scale=GS, latents=init.clone(), decode=False))
-            for p in prompts
-        ]
-        bs1 = []
-        for i, _rid in enumerate(rids):
-            cm = _engine_resources(model, ["r0"], device, dtype)
-            bs1.append(_dec(_run_cache_once(model, dit, cm, init, conds[i], unconds[i], device, 1)))
-    except ImportError as exc:
-        pytest.skip(f"cross-request batch parity: FlashInfer unavailable: {exc}")
+    _paged_kernel_or_skip("cross-request batch parity")
+    fused = [
+        _dec(mpipe(prompt=p, negative_prompt="", num_frames=1, height=H, width=W,
+                   num_inference_steps=STEPS, guidance_scale=GS, latents=init.clone(), decode=False))
+        for p in prompts
+    ]
+    bs1 = []
+    for i, _rid in enumerate(rids):
+        cm = _engine_resources(model, ["r0"], device, dtype)
+        bs1.append(_dec(_run_cache_once(model, dit, cm, init, conds[i], unconds[i], device, 1)))
 
     shared = _engine_resources(model, rids, device, dtype, max_num_pages=256)
     bat = _run_batched(model, dit, shared, init, conds, unconds, device, rids)
@@ -1064,7 +1073,7 @@ def test_windowed_kv_engine_release_and_psnr() -> None:
     ctx = _windowed_scenario()
     if ctx is None:
         pytest.skip("windowed-kv engine parity: needs COSMOS3_NANO_DIR + CUDA")
-    pytest.importorskip("flashinfer", reason="windowed-kv engine parity: FlashInfer unavailable")
+    _paged_kernel_or_skip("windowed-kv engine parity")
     config = {KV_CACHE: _windowed_config(ctx["model"], ctx["md"], ctx["cond"], ctx["uncond"])}
     with _backend(ctx["model"], "flashinfer"):
         resources = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"], configs={"r0": config})
@@ -1115,20 +1124,18 @@ def test_windowed_kv_dense_matches_paged() -> None:
     ctx = _windowed_scenario()
     if ctx is None:
         pytest.skip("windowed-kv dense-vs-paged: needs COSMOS3_NANO_DIR + CUDA")
-    try:
-        outs = {}
-        config = {KV_CACHE: _windowed_config(ctx["model"], ctx["md"], ctx["cond"], ctx["uncond"])}
-        for backend in ("flashinfer", "dense_gen"):
-            with _backend(ctx["model"], backend):
-                resources = _engine_resources(
-                    ctx["model"], ["r0"], ctx["device"], ctx["dtype"], configs={"r0": config},
-                )
-                outs[backend] = _run_windowed_kv_served(
-                    ctx["model"], ctx["dit"], resources, ctx["md"], ctx["cond"], ctx["uncond"], ctx["device"],
-                )
-            resources[KV_CACHE].remove_request("r0")
-    except ImportError as exc:
-        pytest.skip(f"windowed-kv dense-vs-paged: FA3/FlashInfer unavailable: {exc}")
+    _paged_kernel_or_skip("windowed-kv dense-vs-paged")
+    outs = {}
+    config = {KV_CACHE: _windowed_config(ctx["model"], ctx["md"], ctx["cond"], ctx["uncond"])}
+    for backend in ("flashinfer", "dense_gen"):
+        with _backend(ctx["model"], backend):
+            resources = _engine_resources(
+                ctx["model"], ["r0"], ctx["device"], ctx["dtype"], configs={"r0": config},
+            )
+            outs[backend] = _run_windowed_kv_served(
+                ctx["model"], ctx["dit"], resources, ctx["md"], ctx["cond"], ctx["uncond"], ctx["device"],
+            )
+        resources[KV_CACHE].remove_request("r0")
     psnrs = []
     for paged, dense in zip(outs["flashinfer"], outs["dense_gen"], strict=True):
         img_p = ctx["mpipe"]._decode(paged).squeeze().float().cpu()
@@ -1218,10 +1225,8 @@ def test_accelerator_graph_matches_eager() -> None:
     ctx = _scenario(1)
     if ctx is None:
         pytest.skip("cuda-graph parity: needs COSMOS3_NANO_DIR + CUDA")
-    try:
-        lat_graph = _run_accelerator_graph_denoise(ctx)
-    except ImportError as exc:
-        pytest.skip(f"cuda-graph parity: FlashInfer unavailable: {exc}")
+    _paged_kernel_or_skip("cuda-graph parity")
+    lat_graph = _run_accelerator_graph_denoise(ctx)
     img_fused = ctx["mpipe"]._decode(ctx["lat_fused"]).squeeze().float().cpu()
     img_graph = ctx["mpipe"]._decode(lat_graph.reshape(ctx["lat_fused"].shape)).squeeze().float().cpu()
     mse = (img_fused - img_graph).pow(2).mean().item()

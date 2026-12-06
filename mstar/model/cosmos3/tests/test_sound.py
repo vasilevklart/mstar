@@ -30,6 +30,7 @@ from mstar.model.cosmos3.tests.test_engine_cache import (
     _engine_resources,
     _forward_step,
     _load,
+    _paged_kernel_or_skip,
     _prompt_md,
     _SdpaResources,
 )
@@ -351,8 +352,7 @@ def test_sound_engine_path_flashinfer() -> None:
     ctx = _sound_scenario()
     if ctx is None:
         pytest.skip("sound engine parity: needs COSMOS3_NANO_DIR + CUDA")
-    # the resources build without FlashInfer; the first plan inside the run imports it
-    pytest.importorskip("flashinfer", reason="sound engine parity: FlashInfer unavailable")
+    _paged_kernel_or_skip("sound engine parity")
     cm = _engine_resources(ctx["model"], ["rs0"], ctx["device"], ctx["dtype"])
     lat, snd = _run_cache_once_sound(
         ctx["model"], ctx["dit"], cm, ctx["init"], ctx["sound_init"],

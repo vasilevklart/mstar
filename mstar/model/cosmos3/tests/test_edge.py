@@ -417,10 +417,10 @@ def test_edge_transformer_key_and_shape_coverage() -> None:
     from mstar.model.cosmos3.loader import (
         cosmos3_name_remapper,
         read_transformer_weight_keys,
-        read_transformer_weight_shapes,
         stacked_param_name,
         stacked_param_shapes,
     )
+    from mstar.model.cosmos3.tests.test_loader import transformer_shapes_or_skip
 
     cfg = Cosmos3Config.from_pretrained(EDGE_DIR)
     with torch.device("meta"):
@@ -431,10 +431,7 @@ def test_edge_transformer_key_and_shape_coverage() -> None:
     mapped = {stacked_param_name(cosmos3_name_remapper(k, with_lm_head=True)) for k in index_keys}
     assert mapped == model_keys, (sorted(model_keys - mapped)[:5], sorted(mapped - model_keys)[:5])
     assert len(index_keys) == 549
-    try:
-        shapes = stacked_param_shapes(read_transformer_weight_shapes(EDGE_DIR))
-    except Exception as exc:  # noqa: BLE001 — LFS pointers / missing shards
-        pytest.skip(f"transformer shards unreadable: {exc}")
+    shapes = stacked_param_shapes(transformer_shapes_or_skip(EDGE_DIR))
     mismatched = {k: (tuple(v.shape), shapes.get(k)) for k, v in model.state_dict().items()
                   if tuple(v.shape) != shapes.get(k)}
     assert not mismatched, mismatched
@@ -444,15 +441,14 @@ def test_edge_transformer_key_and_shape_coverage() -> None:
 def test_edge_vision_encoder_key_and_shape_coverage() -> None:
     from mstar.model.cosmos3.components.vision import Cosmos3VisionModel
     from mstar.model.cosmos3.loader import read_vision_encoder_weight_shapes
+    from mstar.model.cosmos3.tests.test_loader import skip_unless_weights
 
     cfg = Cosmos3Config.from_pretrained(EDGE_DIR)
     with torch.device("meta"):
         model = Cosmos3VisionModel(cfg.reasoner)
     model_shapes = {k: tuple(v.shape) for k, v in model.state_dict().items()}
-    try:
-        ckpt = read_vision_encoder_weight_shapes(EDGE_DIR)
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"vision encoder shard unreadable: {exc}")
+    skip_unless_weights([EDGE_DIR / "vision_encoder" / "model.safetensors"])
+    ckpt = read_vision_encoder_weight_shapes(EDGE_DIR)
     missing = sorted(set(model_shapes) - set(ckpt))[:5]
     unexpected = sorted(set(ckpt) - set(model_shapes))[:5]
     assert set(model_shapes) == set(ckpt), (missing, unexpected)
