@@ -202,8 +202,7 @@ def test_capture_runs_under_the_node_precision(monkeypatch):
     class _Region:
         any_graphs = False
         eager_fallback = False
-        dropped_shapes = ()
-        unbacked_shapes = ()
+        dropped_shapes: dict = {}
         required = False
 
         def __init__(self, node):

@@ -335,11 +335,14 @@ def test_regions_are_one_per_bucket_largest_first_within_the_node_cap():
 
 
 def test_a_required_region_left_out_of_capture_refuses_the_boot():
-    from mstar.engine.accelerator_graph_runner import fail_if_required_regions_dropped
+    from mstar.engine.accelerator_graph_runner import DropCause, fail_if_required_regions_dropped
 
-    fail_if_required_regions_dropped([])
+    def regions(dropped):
+        return {"hift": {"hift_vocode_F96": SimpleNamespace(required=True, dropped_shapes=dropped)}}
+
+    fail_if_required_regions_dropped(regions({}))
     with pytest.raises(RuntimeError, match="hift hift_vocode_F96 bs=4"):
-        fail_if_required_regions_dropped(["hift hift_vocode_F96 bs=4 total_tokens=384"])
+        fail_if_required_regions_dropped(regions({(4, 384): DropCause.UNPLANNED}))
 
 
 @pytest.mark.parametrize("overrides", [{"hift_capture_frame_buckets": ()}, {"hift_context_frames": 0}])

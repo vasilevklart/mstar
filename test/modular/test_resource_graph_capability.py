@@ -5,7 +5,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.distributed import ReduceOp
 
+from mstar.distributed.communication import JointGroups
 from mstar.engine.accelerator_graph_config import (
     BatchedAcceleratorGraphConfig,
     PiecewiseBatchedConfig,
@@ -13,6 +15,8 @@ from mstar.engine.accelerator_graph_config import (
 )
 from mstar.engine.accelerator_graph_runner import (
     AcceleratorGraphRunner,
+    CaptureCost,
+    DropCause,
     PiecewiseAcceleratorGraphRunner,
     PiecewiseGraphKey,
     blocked_capture_resources,
@@ -82,20 +86,21 @@ def test_resource_capability_filters_recipes_and_preserves_strict_mode(
     specs = runner.prepare_for_capture()
     assert bool(specs) is can_capture
     assert runner.prepare_for_capture() is specs
+    missing = buckets_without_graphs({}, {"llm": {"blocks": runner}}) if piecewise else (
+        buckets_without_graphs({"llm": runner}, {})
+    )
     if can_capture:
         step_runner.build_accelerator_graph_buffers.assert_called_once()
-        missing = runner.dropped_shapes if piecewise else runner.dropped_buckets
         assert not missing
     else:
         step_runner.build_accelerator_graph_buffers.assert_not_called()
         step_runner.ingest_capture_row.assert_not_called()
         assert declare.call_count == 1, "capability is checked once per recipe"
         assert "resources cannot capture: ['attention']" in caplog.text
-        missing = runner.dropped_shapes if piecewise else runner.dropped_buckets
-        assert len(missing) == 2
+        assert list(missing.values()) == [DropCause.REFUSED] * 2
         monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
         with pytest.raises(RuntimeError, match="accelerator graphs are required"):
-            fail_if_graphs_required([str(bucket) for bucket in missing])
+            fail_if_graphs_required(missing)
 
 
 def test_a_config_a_resource_blocks_neither_replays_its_walk_nor_caps_its_batch():
@@ -172,16 +177,16 @@ def _region(batch_sizes: list[int], can_capture: bool = True, **kwargs) -> Piece
     )
 
 
-@pytest.mark.parametrize(("piecewise", "refused"), [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.parametrize("piecewise", [False, True])
 def test_no_graph_backend_leaves_every_requested_bucket_without_a_graph(monkeypatch, piecewise, refused):
     """A device with no graph backend captures nothing, so under
     MSTAR_REQUIRE_ACCELERATOR_GRAPHS every bucket a node asked for fails
     startup, not an empty list: the plain buckets, as a lean twin's steps
-    would replay its plain bucket, and those a resource refused as well. A
-    region's shapes stay out of ``dropped_shapes``, which would fail a
-    required region its node serves eagerly when there are no graphs at all."""
+    would replay its plain bucket. One a resource refused keeps that cause,
+    which fails a required region's startup (no graph backend alone doesn't)."""
     if piecewise:
-        runner = _region([1, 2])
+        runner = _region([1, 2], can_capture=not refused)
     else:
         config = BatchedAcceleratorGraphConfig(
             capture_graph_walk="decode", capture_batch_sizes=[1, 2],
@@ -204,28 +209,16 @@ def test_no_graph_backend_leaves_every_requested_bucket_without_a_graph(monkeypa
     assert runner._graph_backend is None
     specs = runner.prepare_for_capture()
     if refused:
-        assert not specs and len(runner._blocked_buckets) == 2, "the refused config leaves nothing to capture"
+        assert not specs, "the refused config leaves nothing to capture"
     else:
         assert piecewise or any(spec.bucket.lean for spec in specs), "a lean twin beside each plain bucket"
     runner.warmup_and_capture(None)
     regions = {"llm": {"blocks": runner}} if piecewise else {}
     missing = buckets_without_graphs({} if piecewise else {"llm": runner}, regions)
-    assert len(missing) == 2 and not (piecewise and runner.dropped_shapes)
+    assert list(missing.values()) == [DropCause.REFUSED if refused else DropCause.NO_BACKEND] * 2
     monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
     with pytest.raises(RuntimeError, match="but 2 requested buckets have no graph on this worker"):
         fail_if_graphs_required(missing)
-
-
-def test_a_region_shape_a_resource_refuses_is_dropped_with_no_graph_backend_too():
-    """With no graph backend a region's shapes are unbacked, which a required
-    region's node serves eagerly; those a resource refused are dropped all the
-    same, so a required region's startup still fails on them (as the
-    MSTAR_REQUIRE_ACCELERATOR_GRAPHS docs say)."""
-    runner = _region([1, 2], can_capture=False)
-    assert runner._graph_backend is None
-    runner.prepare_for_capture()
-    runner.warmup_and_capture(None)
-    assert runner.dropped_shapes == [(1, 4), (2, 8)] and not runner.unbacked_shapes
 
 
 def test_a_batch_size_listed_twice_is_one_bucket_without_a_graph(monkeypatch):
@@ -235,11 +228,59 @@ def test_a_batch_size_listed_twice_is_one_bucket_without_a_graph(monkeypatch):
     runner = _region([1, 1], device_capability=SimpleNamespace(graph_backend=backend))
     assert [(shape.bs, shape.total_tokens) for shape in runner.prepare_for_capture()] == [(1, 4)]
     runner.warmup_and_capture(set())  # a plan that kept none of it
-    assert runner.dropped_shapes == [(1, 4)] and not runner.unbacked_shapes
+    assert runner.dropped_shapes == {(1, 4): DropCause.UNPLANNED}
     monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
-    with pytest.raises(RuntimeError, match=r"but 1 requested bucket has no graph on this worker \(.*\): "
-                                           r"llm blocks bs=1 total_tokens=4$"):
+    with pytest.raises(RuntimeError, match=r"but 1 requested bucket has no graph on this worker: "
+                                           r"left out of the capture plan: llm blocks bs=1 total_tokens=4$"):
         fail_if_graphs_required(buckets_without_graphs({}, {"llm": {"blocks": runner}}))
+
+
+class _Peer:
+    """The other rank of two, with its flags for each agreement in turn: the plan's, the costs', the captures'."""
+
+    world_size = 2
+
+    def __init__(self, *flags: list[int]):
+        self._flags = list(flags)
+
+    def barrier(self):
+        pass
+
+    def agree(self, values, op):
+        pick = min if op == ReduceOp.MIN else max
+        return [int(pick(a, b)) for a, b in zip(values, self._flags.pop(0), strict=True)]
+
+
+# flags in capture order, (2, 8) then (1, 4); the (2, 8) shape is the one dropped
+@pytest.mark.parametrize(("unplanned", "fails", "peer_plan", "peer_capture", "cause"), [
+    (True, False, [1, 1], [1, 1], DropCause.UNPLANNED),
+    (False, False, [0, 1], [0, 1], DropCause.PEER),
+    (False, False, [1, 1], [0, 1], DropCause.PEER),
+    (False, True, [1, 1], [1, 1], DropCause.FAILED),
+    (False, True, [1, 1], [0, 1], DropCause.FAILED),
+], ids=["unplanned_here", "peer_left_it_out", "peer_failed", "failed_here", "failed_on_both"])
+def test_a_regions_dropped_shape_records_why_where_it_is_dropped(unplanned, fails, peer_plan, peer_capture, cause):
+    """As a full runner's bucket: a peer's plan or capture drops a shape here
+    too, which is the peer's doing; a failure here is this rank's own."""
+    backend = SimpleNamespace(is_available=lambda: True, set_device=lambda: None, graph_pool_handle=lambda: None)
+    peer = _Peer(peer_plan, [1, 1], peer_capture)
+    runner = _region(
+        [1, 2], device_capability=SimpleNamespace(graph_backend=backend),
+        joint_comm_group=JointGroups(tp_group=peer, sp_group=peer, instance=peer),
+    )
+    shapes = runner.prepare_for_capture()
+    runner._capture_costs = {runner._bucket(shape): CaptureCost(0, 0, 0, 1) for shape in shapes}
+
+    def capture(shape, slot, forwards):
+        if fails and shape.bs == 2:
+            raise RuntimeError("out of memory")
+        runner._graphs[PiecewiseGraphKey(bs=shape.bs, seq_len=shape.total_tokens, slot=slot)] = object()
+
+    runner._capture_one = capture
+    runner.warmup_and_capture({runner._bucket(shape) for shape in shapes if shape.bs == 1 or not unplanned})
+
+    assert runner.dropped_shapes == {(2, 8): cause}
+    assert [key.bs for key in runner._graphs] == [1]
 
 
 @pytest.mark.parametrize("packed", [False, True])
@@ -266,7 +307,7 @@ def test_a_regions_error_says_where_a_dropped_shapes_steps_run(caplog, packed):
     with caplog.at_level(logging.ERROR):
         runner.warmup_and_capture(set())  # a plan that kept none of it
     where = "eagerly or on a larger token bucket's graph" if packed else "eagerly"
-    assert f"these have no graph, their steps run {where}: [(" in caplog.text
+    assert f"these have no graph, their steps run {where}: left out of the capture plan: bs=" in caplog.text
     # the larger shape's graph after all: a step of the (1, 4) shape replays it only when packed
     bs, tokens = (1, 8) if packed else (2, 8)
     runner._graphs[PiecewiseGraphKey(bs=bs, seq_len=tokens, slot=0)] = graph = object()

@@ -34,10 +34,12 @@ from mstar.engine.accelerator_graph_config import (
 from mstar.engine.accelerator_graph_runner import (
     AcceleratorGraphRunner,
     CaptureCost,
+    DropCause,
     PiecewiseAcceleratorGraphRunner,
     PiecewiseGraphData,
     capture_into_graph,
     fail_if_graphs_required,
+    fail_if_required_regions_dropped,
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, SlotLease
 
@@ -70,6 +72,7 @@ class _FakeRunner:
     _register_slot = AcceleratorGraphRunner._register_slot
     _buckets_captured_everywhere = AcceleratorGraphRunner._buckets_captured_everywhere
     _report_dropped = AcceleratorGraphRunner._report_dropped
+    _drop = AcceleratorGraphRunner._drop
 
     def __init__(
         self, specs, fail: set[tuple[str, int]] = frozenset(), num_slots=2,
@@ -90,7 +93,7 @@ class _FakeRunner:
         self._capture_costs = {spec.bucket: CaptureCost(0, 0, 0, num_slots) for spec in specs}
         self._buckets = {}
         self._memory_pool = None
-        self._blocked_buckets = []
+        self.dropped_buckets = {}
         self._executables = {}
         self.barrier = _Group(peer_flags)
         self._comm_group = JointGroups(tp_group=self.barrier, sp_group=self.barrier, instance=self.barrier)
@@ -122,6 +125,10 @@ class _FakeRunner:
 
     def _log_memory(self, before, after):
         del before, after
+
+
+def _causes(runner) -> dict[str, DropCause]:
+    return {key.graph_walk: cause for key, cause in runner.dropped_buckets.items()}
 
 
 def _specs(walks=("decode",), num_slots=2, packed=()):
@@ -198,6 +205,7 @@ def test_a_bucket_another_rank_dropped_is_dropped_here_too():
     runner.warmup_and_capture()
 
     assert [key.graph_walk for key in runner._buckets] == ["decode"]
+    assert _causes(runner) == {"prefill": DropCause.PEER}
 
 
 def test_a_bucket_this_rank_dropped_stays_dropped_when_the_peer_kept_it():
@@ -210,6 +218,7 @@ def test_a_bucket_this_rank_dropped_stays_dropped_when_the_peer_kept_it():
     runner.warmup_and_capture()
 
     assert [key.graph_walk for key in runner._buckets] == ["prefill"]
+    assert _causes(runner) == {"decode": DropCause.FAILED}, "this rank's own failure, not the agreement's"
 
 
 def test_ranks_agree_on_the_full_candidate_list_not_just_local_successes():
@@ -394,13 +403,14 @@ def test_a_dropped_bucket_is_listed_and_logged_as_an_error(caplog):
     with caplog.at_level("ERROR", logger="mstar.engine.accelerator_graph_runner"):
         runner.warmup_and_capture()
 
-    assert [key.graph_walk for key in runner.dropped_buckets] == ["decode"]
+    assert _causes(runner) == {"decode": DropCause.FAILED}
     summary = [r for r in caplog.records if "captured 1 of 2 buckets" in r.message]
     assert summary and summary[0].levelname == "ERROR"
+    assert summary[0].message.endswith(": failed to capture: decode[bs=1,tokens=8]")
 
     clean = _FakeRunner(_specs(walks=("decode", "prefill")))
     clean.warmup_and_capture()
-    assert clean.dropped_buckets == []
+    assert clean.dropped_buckets == {}
 
 
 @requires_cuda
@@ -452,48 +462,65 @@ def test_benchmark_is_off_inside_the_capture_and_restored_after(torch_flag, fail
 
 def test_required_graphs_turn_a_dropped_bucket_into_a_startup_failure(monkeypatch):
     monkeypatch.delenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", raising=False)
-    fail_if_graphs_required(["node decode[bs=1]"])
+    fail_if_graphs_required({"node decode[bs=1]": DropCause.FAILED})
 
     monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
-    fail_if_graphs_required([])
+    fail_if_graphs_required({})
     with pytest.raises(RuntimeError, match="node decode"):
-        fail_if_graphs_required(["node decode[bs=1]"])
+        fail_if_graphs_required({"node decode[bs=1]": DropCause.FAILED})
 
 
-def test_required_graphs_dont_call_every_dropped_bucket_a_failed_capture(monkeypatch):
-    """A bucket without a graph may be one a resource refused here, one the
-    capture plan left out or that failed to capture here or on a peer rank,
-    or one asked of a device with no graph backend, so the error counts the
-    buckets this worker asked for and names every way. It says neither that
-    they run eagerly (a step may replay a larger bucket's graph) nor that this
-    worker's log holds the reason (a peer's may), and it names the capture
-    plan's INFO lines, as the plan logs only how many buckets it leaves out,
-    at INFO (unless it leaves out every one)."""
+def test_the_strict_error_names_each_buckets_own_cause(monkeypatch):
+    """The runner that dropped a bucket recorded why, so the error groups the
+    buckets under their causes instead of listing every possible cause for
+    all of them. It doesn't say they run eagerly: a step may replay a larger
+    bucket's graph."""
     monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
     with pytest.raises(RuntimeError) as raised:
-        fail_if_graphs_required(["LLM decode[bs=8]", "LLM attn bs=4 total_tokens=512"])
+        fail_if_graphs_required({
+            "LLM decode[bs=8]": DropCause.UNPLANNED,
+            "LLM attn bs=4 total_tokens=512": DropCause.REFUSED,
+            "LLM decode[bs=16]": DropCause.UNPLANNED,
+        })
     assert str(raised.value) == (
-        "accelerator graphs are required (MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1), but 2 requested buckets have no "
-        "graph on this worker (refused by a resource, left out of the capture plan, failed to capture here or "
-        "on a peer rank, or no graph backend on the device; each worker logs why, its capture plan at INFO and "
-        "the rest at WARNING or above): LLM decode[bs=8], LLM attn bs=4 total_tokens=512"
+        "accelerator graphs are required (MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1), but 3 requested buckets have no "
+        "graph on this worker: left out of the capture plan: LLM decode[bs=8], LLM decode[bs=16]; "
+        "refused by a resource: LLM attn bs=4 total_tokens=512"
     )
-    with pytest.raises(RuntimeError, match=r"but 1 requested bucket has no graph on this worker \("):
-        fail_if_graphs_required(["LLM decode[bs=8]"])
+    with pytest.raises(RuntimeError, match=r"but 1 requested bucket has no graph on this worker: failed to capture: "):
+        fail_if_graphs_required({"LLM decode[bs=8]": DropCause.FAILED})
+
+
+@pytest.mark.parametrize("cause", list(DropCause))
+def test_a_required_region_fails_startup_on_every_cause_but_no_graph_backend(cause):
+    """With no graph backend its node runs with no regions, on its own eager
+    path (CosyVoice3's HiFT); any other shape left without a graph fails its
+    requests at serving time, so startup fails, whatever the strict mode."""
+    regions = {"hift": {
+        "vocode": SimpleNamespace(required=True, dropped_shapes={(2, 8): cause}),
+        "other": SimpleNamespace(required=False, dropped_shapes={(1, 4): DropCause.UNPLANNED}),
+    }}
+    if cause is DropCause.NO_BACKEND:
+        fail_if_required_regions_dropped(regions)
+        return
+    with pytest.raises(RuntimeError, match=(
+        rf"^required regions have no graph for {cause}: hift vocode bs=2 total_tokens=8, and no eager path"
+    )):
+        fail_if_required_regions_dropped(regions)
 
 
 @pytest.mark.parametrize("required", ["0", "1"])
 def test_the_engine_warmup_hands_every_bucket_without_a_graph_to_the_strict_check(monkeypatch, required):
     """``Engine.warmup`` names each runner's dropped buckets and each region's
-    dropped shapes and shapes with no graph backend; strict mode fails on
-    them, and off it the worker comes up, a required region with no graph
-    backend included (its node serves it eagerly, as CosyVoice3's HiFT)."""
+    dropped shapes, under their causes; strict mode fails on them, and off it
+    the worker comes up, a required region with no graph backend included
+    (its node serves it eagerly, as CosyVoice3's HiFT)."""
     from mstar.engine import engine as engine_mod
     from mstar.testing_utils.engine import make_engine, make_mgmt
 
     class _Runner:
         any_graphs = False
-        dropped_buckets = ("decode[bs=2]",)
+        dropped_buckets = {"decode[bs=2]": DropCause.NO_BACKEND}
         recompile_limit = None
 
         def __init__(self, **kwargs):
@@ -505,13 +532,17 @@ def test_the_engine_warmup_hands_every_bucket_without_a_graph_to_the_strict_chec
         def warmup_and_capture(self, planned):
             pass
 
-    def region(required, dropped, unbacked):
+    def region(required, dropped):
         return SimpleNamespace(
             any_graphs=False, eager_fallback=False, required=required, dropped_shapes=dropped,
-            unbacked_shapes=unbacked, prepare_for_capture=lambda: None, warmup_and_capture=lambda planned: None,
+            prepare_for_capture=lambda: None, warmup_and_capture=lambda planned: None,
         )
 
-    regions = {"blocks": region(False, [(4, 16)], [(1, 4)]), "hift": region(True, [], [(2, 8)])}
+    # a device with no graph backend, where a resource refuses the blocks region
+    regions = {
+        "blocks": region(False, {(4, 16): DropCause.REFUSED, (1, 4): DropCause.REFUSED}),
+        "hift": region(True, {(2, 8): DropCause.NO_BACKEND}),
+    }
     engine = make_engine(_submodules={"vocoder": make_mgmt(
         SimpleNamespace(warmup_compiles=lambda: None, resident_walks=frozenset),
     )})
@@ -525,19 +556,20 @@ def test_the_engine_warmup_hands_every_bucket_without_a_graph_to_the_strict_chec
         engine.warmup()
         return
     with pytest.raises(RuntimeError, match=(
-        r"but 4 requested buckets have no graph on this worker \(.*\): vocoder decode\[bs=2\], "
-        r"vocoder blocks bs=4 total_tokens=16, vocoder blocks bs=1 total_tokens=4, vocoder hift bs=2 total_tokens=8$"
+        r"but 4 requested buckets have no graph on this worker: no graph backend on the device: "
+        r"vocoder decode\[bs=2\], vocoder hift bs=2 total_tokens=8; refused by a resource: "
+        r"vocoder blocks bs=4 total_tokens=16, vocoder blocks bs=1 total_tokens=4$"
     )):
         engine.warmup()
 
 
 def test_accelerator_graph_requirement_can_be_disabled_explicitly(monkeypatch):
     monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "0")
-    fail_if_graphs_required(["node decode[bs=1]"])
+    fail_if_graphs_required({"node decode[bs=1]": DropCause.FAILED})
 
     monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
     with pytest.raises(RuntimeError, match="Accelerator graph|accelerator graph"):
-        fail_if_graphs_required(["node decode[bs=1]"])
+        fail_if_graphs_required({"node decode[bs=1]": DropCause.FAILED})
 
 
 @requires_cuda

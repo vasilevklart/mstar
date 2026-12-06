@@ -116,7 +116,7 @@ def test_captured_mtp_matches_eager_and_plain_decode(tmp_path, monkeypatch, eage
         node = _MtpNode(model, submodule, capture=capture, prompts=PROMPTS,
                         seed_oracle=reference if oracle else None)
         if capture:
-            assert node.cg.any_graphs and node.cg.dropped_buckets == []
+            assert node.cg.any_graphs and node.cg.dropped_buckets == {}
         streams[capture] = node.generate()
         accepted = submodule._mtp_stat_emitted - submodule._mtp_stat_steps
         node.close()
@@ -156,7 +156,7 @@ def test_compiled_capture_matches_compiled_plain_decode(tmp_path, monkeypatch):
         ckpt.mkdir()
         model, submodule = _load(ckpt, monkeypatch, fp8=False, cfg_overrides=_mtp_cfg(k))
         node = (_MtpNode if k else _Node)(model, submodule, capture=True, prompts=PROMPTS)
-        assert node.cg.any_graphs and node.cg.dropped_buckets == []
+        assert node.cg.any_graphs and node.cg.dropped_buckets == {}
         streams[k] = node.generate()
         node.close()
     assert streams[3] == streams[0]

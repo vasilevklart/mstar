@@ -29,6 +29,7 @@ from mstar.engine.accelerator_graph_backend import AcceleratorGraphPool
 from mstar.engine.accelerator_graph_runner import (
     AcceleratorGraphRunner,
     CaptureCost,
+    DropCause,
     ExecutableMemory,
     GraphMemory,
     WarmedSpec,
@@ -783,6 +784,7 @@ class _StubPlannedRunner:
     _buckets_captured_everywhere = AcceleratorGraphRunner._buckets_captured_everywhere
     _register_slot = AcceleratorGraphRunner._register_slot
     _report_dropped = AcceleratorGraphRunner._report_dropped
+    _drop = AcceleratorGraphRunner._drop
     NUM_WARMUP = AcceleratorGraphRunner.NUM_WARMUP
 
     def __init__(self, buckets: list[BucketKey], peer: list[bool]):
@@ -800,11 +802,10 @@ class _StubPlannedRunner:
             is_available=lambda: True, graph_pool_handle=lambda: AcceleratorGraphPool(object()),
             memory_allocated=lambda: 0,
         )
-        self._blocked_buckets = []
         self._executables = {}
         self._twins = {}
         self._resources = {"sampler": SimpleNamespace(lean_capture=True), "lora": SimpleNamespace(lean_capture=True)}
-        self.dropped_buckets = []
+        self.dropped_buckets = {}
         self.tried: list[BucketKey] = []
         self.forwards: list[int] = []
         # buckets whose capture raises
@@ -833,6 +834,39 @@ def test_a_tp_runner_captures_only_what_every_rank_planned():
     runner.warmup_and_capture({_DECODE, _PREFILL})
 
     assert runner.tried == [_DECODE], "a bucket the peer did not plan must not be captured here"
+    assert runner.dropped_buckets == {_PREFILL: DropCause.PEER}
+
+
+class _PeerPerCall(_PeerGroup):
+    """A peer whose flags differ per agreement: the plan's, the costs', the captures'."""
+
+    def __init__(self, *flags: list[bool]):
+        self._flags = list(flags)
+
+    def agree(self, values, op):
+        self._peer = self._flags.pop(0)
+        return super().agree(values, op)
+
+
+@pytest.mark.parametrize(("planned", "failing", "peer_plan", "peer_capture", "cause"), [
+    ({_DECODE}, set(), [True, True], [True, True], DropCause.UNPLANNED),
+    ({_DECODE, _PREFILL}, set(), [True, False], [True, False], DropCause.PEER),
+    ({_DECODE, _PREFILL}, set(), [True, True], [True, False], DropCause.PEER),
+    ({_DECODE, _PREFILL}, {_PREFILL}, [True, True], [True, True], DropCause.FAILED),
+    ({_DECODE, _PREFILL}, {_PREFILL}, [True, True], [True, False], DropCause.FAILED),
+], ids=["unplanned_here", "peer_left_it_out", "peer_failed", "failed_here", "failed_on_both"])
+def test_a_dropped_bucket_records_why_where_it_is_dropped(planned, failing, peer_plan, peer_capture, cause):
+    """A peer rank's plan leaving a bucket out (its sizing failed, say) drops
+    it here too, which is the peer's doing, not this rank's plan. A failure
+    here is this rank's own, which its log shows, whatever the peer did."""
+    runner = _StubPlannedRunner([_DECODE, _PREFILL], peer=[True, True])
+    group = _PeerPerCall(peer_plan, [True, True], peer_capture)
+    runner._comm_group = JointGroups(tp_group=group, sp_group=CommGroup.trivial(), instance=group)
+    runner.failing = failing
+
+    runner.warmup_and_capture(planned)
+
+    assert runner.dropped_buckets == {_PREFILL: cause}
 
 
 def test_a_runner_captures_its_costliest_bucket_first():
@@ -971,13 +1005,13 @@ def test_a_twin_is_kept_only_while_every_rank_keeps_its_plain_bucket(caplog):
         runner.warmup_and_capture({_DECODE, twin})
 
     assert runner.tried == [] and runner._buckets == {}, "the twin must not be planned without its plain bucket"
-    assert runner.dropped_buckets == [_DECODE], "the plain bucket runs eagerly, and says so"
+    assert runner.dropped_buckets == {_DECODE: DropCause.PEER}, "the plain bucket runs eagerly, and says why"
     assert "lean twin" not in caplog.text, "its steps don't replay a plain bucket: the plain one's error covers them"
 
 
 @pytest.mark.parametrize("fewer", [False, True], ids=["plain", "fewer_lean"])
 def test_a_twin_left_out_is_not_a_dropped_bucket(caplog, monkeypatch, fewer):
-    from mstar.engine.accelerator_graph_runner import fail_if_graphs_required
+    from mstar.engine.accelerator_graph_runner import buckets_without_graphs, fail_if_graphs_required
 
     both, sampler = _twin(_DECODE, "sampler", "lora"), _twin(_DECODE, "sampler")
     buckets = [_DECODE, both, sampler] if fewer else [_DECODE, both]
@@ -987,9 +1021,9 @@ def test_a_twin_left_out_is_not_a_dropped_bucket(caplog, monkeypatch, fewer):
     with caplog.at_level("INFO"):
         runner.warmup_and_capture(set(buckets))
 
-    assert runner.dropped_buckets == [], "a twin's steps replay another bucket, not eagerly"
+    assert runner.dropped_buckets == {}, "a twin's steps replay another bucket, not eagerly"
     monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
-    fail_if_graphs_required([str(key) for key in runner.dropped_buckets])
+    fail_if_graphs_required(buckets_without_graphs({"Thinker": runner}, {}))
     serving = f"the lean twin {sampler}" if fewer else "the plain bucket"
     line = f"lean twin {both} not captured; its steps replay {serving}"
     assert [(r.levelname, r.getMessage()) for r in caplog.records if "lean twin" in r.getMessage()] == [

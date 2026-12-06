@@ -4,8 +4,9 @@ import os
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field, is_dataclass, replace
+from enum import StrEnum
 from functools import cache, partial
-from typing import Any, Callable, Collection, Iterator, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 import torch
 from torch.distributed import ReduceOp
@@ -262,7 +263,26 @@ def capture_with_static_outputs(
     return graph, static_outputs
 
 
-def fail_if_graphs_required(missing: list[str]) -> None:
+class DropCause(StrEnum):
+    """Why a requested bucket has no graph, recorded where a runner decides it."""
+
+    REFUSED = "refused by a resource"
+    UNPLANNED = "left out of the capture plan"
+    FAILED = "failed to capture"
+    # a peer's capture plan left it out, or its capture failed there
+    PEER = "not captured on a peer rank"
+    NO_BACKEND = "no graph backend on the device"
+
+
+def _by_cause(missing: Mapping[Any, DropCause]) -> str:
+    """``missing``'s buckets, grouped under each cause in the order first met."""
+    groups: dict[DropCause, list[str]] = {}
+    for key, cause in missing.items():
+        groups.setdefault(cause, []).append(str(key))
+    return "; ".join(f"{cause}: {', '.join(keys)}" for cause, keys in groups.items())
+
+
+def fail_if_graphs_required(missing: Mapping[str, DropCause]) -> None:
     """MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1 turns a requested bucket with no
     graph on this worker into a startup failure, for deployments that would
     rather not come up than serve the eager path at 10-20x the latency. Its
@@ -274,27 +294,29 @@ def fail_if_graphs_required(missing: list[str]) -> None:
     n = len(missing)
     raise RuntimeError(
         f"accelerator graphs are required (MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1), but {n} requested "
-        f"bucket{' has' if n == 1 else 's have'} no graph on this worker (refused by a resource, left out "
-        "of the capture plan, failed to capture here or on a peer rank, or no graph backend on the device; "
-        "each worker logs why, its capture plan at INFO and the rest at WARNING or above): " + ", ".join(missing)
+        f"bucket{' has' if n == 1 else 's have'} no graph on this worker: {_by_cause(missing)}"
     )
 
 
 def buckets_without_graphs(
     runners: Mapping[str, "AcceleratorGraphRunner"],
     regions: Mapping[str, Mapping[str, "PiecewiseAcceleratorGraphRunner"]],
-) -> list[str]:
+) -> dict[str, DropCause]:
     """Every bucket a node asked for that has no graph on this worker, named
-    for ``fail_if_graphs_required``: each runner's dropped buckets, and each
-    region's dropped shapes and those asked of a device with no graph backend."""
-    return [
-        f"{node_name} {key}" for node_name, runner in runners.items() for key in runner.dropped_buckets
-    ] + [
-        f"{node_name} {label} bs={bs} total_tokens={tokens}"
-        for node_name, by_label in regions.items()
-        for label, runner in by_label.items()
-        for bs, tokens in [*runner.dropped_shapes, *runner.unbacked_shapes]
-    ]
+    for the strict checks, with its cause: each runner's dropped buckets and
+    each region's dropped shapes."""
+    return {
+        **{
+            f"{node_name} {key}": cause
+            for node_name, runner in runners.items() for key, cause in runner.dropped_buckets.items()
+        },
+        **{
+            f"{node_name} {label} bs={bs} total_tokens={tokens}": cause
+            for node_name, by_label in regions.items()
+            for label, runner in by_label.items()
+            for (bs, tokens), cause in runner.dropped_shapes.items()
+        },
+    }
 
 
 def _plain_twin(key) -> BucketKey | None:
@@ -312,13 +334,23 @@ def _beside_plain(buckets: Collection) -> set:
     return {key for key in buckets if (plain := _plain_twin(key)) is None or plain in buckets}
 
 
-def fail_if_required_regions_dropped(missing: list[str]) -> None:
-    """A ``required`` region's shapes left out of capture, which no environment
-    allows: such a region has no eager path to serve them."""
+def fail_if_required_regions_dropped(regions: Mapping[str, Mapping[str, "PiecewiseAcceleratorGraphRunner"]]) -> None:
+    """A ``required`` region's shapes with no graph, which no environment allows:
+    such a region has no eager path to serve them. All but those with no graph
+    backend: its node then runs with no regions at all, on its own eager path
+    (CosyVoice3's HiFT)."""
+    missing = {
+        name: cause
+        for name, cause in buckets_without_graphs({}, {
+            node_name: {label: runner for label, runner in by_label.items() if runner.required}
+            for node_name, by_label in regions.items()
+        }).items()
+        if cause is not DropCause.NO_BACKEND
+    }
     if missing:
         raise RuntimeError(
-            "accelerator graph capture left out " + ", ".join(missing) + ", which their regions "
-            "require (no eager path serves them): free GPU memory, or capture fewer of their shapes"
+            f"required regions have no graph for {_by_cause(missing)}, and no eager path serves them: "
+            "free GPU memory, or capture fewer of their shapes"
         )
 
 
@@ -814,11 +846,9 @@ class AcceleratorGraphRunner:
         self._twins: dict[BucketKey, dict[frozenset[str], BucketKey]] = {}
 
         self._memory_pool: AcceleratorGraphPool | None = None
-        # buckets with no graph, whose steps run eagerly or replay a larger bucket's: refused by a
-        # resource, left out of the capture plan, failed to capture (here or on a peer rank), or
-        # every one on a device with no graph backend
-        self.dropped_buckets: list[BucketKey] = []
-        self._blocked_buckets: list[BucketKey] = []
+        # the plain buckets asked for with no graph, and why (`_drop`); their steps run eagerly or
+        # replay a larger bucket's graph
+        self.dropped_buckets: dict[BucketKey, DropCause] = {}
         # the configs a resource blocked, which capture nothing, so they neither replay a walk nor cap its batch
         self._blocked_configs: frozenset[int] = frozenset()
         # set by prepare_for_capture; capture reuses it rather than re-deriving
@@ -997,10 +1027,7 @@ class AcceleratorGraphRunner:
                         f"context-parallel KV pools {pools} can't plan: capture it at batch size 1 only, "
                         "or turn context_parallel off"
                     )
-            self._blocked_buckets = list(dict.fromkeys(
-                spec.bucket for spec in slot_specs if spec.config_idx in blocked_configs and not spec.bucket.lean
-            ))
-            self.dropped_buckets = list(self._blocked_buckets)
+            self._drop((spec.bucket for spec in slot_specs if spec.config_idx in blocked_configs), DropCause.REFUSED)
             self._blocked_configs = frozenset(blocked_configs)
             slot_specs = [
                 spec for spec in slot_specs
@@ -1110,11 +1137,7 @@ class AcceleratorGraphRunner:
                 getattr(self._device, "type", "accelerator").upper(),
                 self._submodule_name,
             )
-            # nothing is captured here: every bucket asked for runs eagerly
-            self.dropped_buckets = list(dict.fromkeys([
-                *self._blocked_buckets,
-                *(spec.bucket for spec in self.prepare_for_capture() if not spec.bucket.lean),
-            ]))
+            self._drop((spec.bucket for spec in self.prepare_for_capture()), DropCause.NO_BACKEND)
             return
 
         self._memory_pool = self._graph_backend.graph_pool_handle()
@@ -1122,11 +1145,12 @@ class AcceleratorGraphRunner:
 
         slot_specs = self.prepare_for_capture()
         sized = planned is not None
+        here = set(planned) if sized else {spec.bucket for spec in slot_specs}
         # what every rank planned, as though captured in full (see `_buckets_captured_everywhere`)
         planned = _beside_plain(self._buckets_captured_everywhere(slot_specs, {
-            bucket: range(self._num_slots)
-            for bucket in (planned if sized else {spec.bucket for spec in slot_specs})
+            bucket: range(self._num_slots) for bucket in here
         }))
+        self._drop((spec.bucket for spec in slot_specs if spec.bucket not in here), DropCause.UNPLANNED)
         # costliest first, so the graphs after it fit in what it leaves free; by
         # the most each costs on any rank, so every rank warms up in one order
         buckets = list(dict.fromkeys(spec.bucket for spec in slot_specs))
@@ -1156,6 +1180,7 @@ class AcceleratorGraphRunner:
                     "Failed to capture accelerator graph for %s: %s",
                     self._submodule_name, spec, exc_info=True
                 )
+                self._drop([spec.bucket], DropCause.FAILED)
                 continue
 
             captured.setdefault(spec.bucket, {})[spec.slot] = (spec, slot)
@@ -1166,6 +1191,8 @@ class AcceleratorGraphRunner:
                 )
 
         agreed = _beside_plain(self._buckets_captured_everywhere(slot_specs, captured))
+        # the rest a peer's plan left out, or a peer failed to capture
+        self._drop((spec.bucket for spec in slot_specs if spec.bucket not in agreed), DropCause.PEER)
         for bucket_key, slots in captured.items():
             if bucket_key not in agreed:
                 if not bucket_key.lean:
@@ -1195,22 +1222,29 @@ class AcceleratorGraphRunner:
         mem_after = self._graph_backend.memory_allocated()
         self._log_memory(mem_before, mem_after)
 
+    def _drop(self, buckets: Iterable[BucketKey], cause: DropCause) -> None:
+        """Record why each plain bucket of ``buckets`` has no graph. The first
+        cause recorded stays: each later site sees only what the earlier ones
+        let through. A lean twin is left out (`_report_dropped`)."""
+        for bucket in buckets:
+            if not bucket.lean:
+                self.dropped_buckets.setdefault(bucket, cause)
+
     def _report_dropped(self, wanted: list, kept) -> None:
-        """Say loudly which buckets have no graph. A dropped bucket is a silent
-        10-20x latency cliff otherwise (its steps run eagerly, or replay a
-        larger bucket's graph), and one failure used to take every later
-        bucket with it. A lean twin left out is no such cliff: its steps
+        """Say loudly which buckets have no graph, and why. A dropped bucket is
+        a silent 10-20x latency cliff otherwise (its steps run eagerly, or
+        replay a larger bucket's graph), and one failure used to take every
+        later bucket with it. A lean twin left out is no such cliff: its steps
         replay a twin with fewer resources lean, or the plain bucket."""
-        wanted = list(dict.fromkeys([*self._blocked_buckets, *wanted]))
-        plain = [key for key in wanted if not key.lean]
-        self.dropped_buckets = [key for key in plain if key not in kept]
         if self.dropped_buckets:
+            captured = sum(not key.lean for key in kept)
             logger.error(
                 "AcceleratorGraphRunner[%s]: captured %d of %d buckets; these have no "
                 "graph, their steps run eagerly or on a larger bucket's graph: %s",
-                self._submodule_name, len(plain) - len(self.dropped_buckets),
-                len(plain), self.dropped_buckets,
+                self._submodule_name, captured, captured + len(self.dropped_buckets),
+                _by_cause(self.dropped_buckets),
             )
+        wanted = list(dict.fromkeys(wanted))
         missing = [key for key in wanted if key.lean and key not in kept and _plain_twin(key) in kept]
         order = [key for key, resource in self._resources.items() if resource.lean_capture] if missing else []
         for key in missing:
@@ -2043,13 +2077,8 @@ class PiecewiseAcceleratorGraphRunner:
 
         self._graphs: dict[PiecewiseGraphKey, PiecewiseGraphData] = {}
         self._memory_pool = memory_pool
-        # (bs, total_tokens) shapes with no graph: refused by a resource, left out of the capture
-        # plan, or failed to capture (here or on a peer rank)
-        self.dropped_shapes: list[tuple[int, int]] = []
-        # the shapes asked for on a device with no graph backend, none captured. Kept apart from
-        # ``dropped_shapes``, which fail a required region's startup: with no graph backend no
-        # required region keeps a runner, and its node takes its own eager path (CosyVoice3's HiFT)
-        self.unbacked_shapes: list[tuple[int, int]] = []
+        # the (bs, total_tokens) shapes asked for with no graph, and why (`_drop`)
+        self.dropped_shapes: dict[tuple[int, int], DropCause] = {}
         # bucket -> what it costs, from size_captures
         self._capture_costs: dict[BucketKey, CaptureCost] = {}
         # the buckets of them sized by a lender's capture, not their own
@@ -2141,7 +2170,7 @@ class PiecewiseAcceleratorGraphRunner:
                         "Dropping piecewise accelerator graph config %s: "
                         "resources cannot capture: %s", self._label, blocked,
                     )
-                    self.dropped_shapes = [(s.bs, s.total_tokens) for s in shapes]
+                    self._drop(shapes, DropCause.REFUSED)
                     shapes = []
             if shapes:
                 self._size_slots()
@@ -2252,7 +2281,7 @@ class PiecewiseAcceleratorGraphRunner:
                 getattr(self._device, "type", "accelerator").upper(),
                 self._label,
             )
-            self.unbacked_shapes = [(shape.bs, shape.total_tokens) for shape in self.prepare_for_capture()]
+            self._drop(self.prepare_for_capture(), DropCause.NO_BACKEND)
             return
 
         self._graph_backend.set_device()
@@ -2269,10 +2298,9 @@ class PiecewiseAcceleratorGraphRunner:
         )
         # as in `AcceleratorGraphRunner.warmup_and_capture`: what every rank planned, costliest first
         sized = planned is not None
-        planned_everywhere = self._comm_group.agree(
-            [not sized or self._bucket(shape) in planned for shape in ordered],
-            ReduceOp.MIN,
-        )
+        here = [not sized or self._bucket(shape) in planned for shape in ordered]
+        planned_everywhere = self._comm_group.agree(here, ReduceOp.MIN)
+        self._drop((shape for shape, ok in zip(ordered, here, strict=True) if not ok), DropCause.UNPLANNED)
         costs = self._comm_group.agree([
             self._capture_costs[self._bucket(shape)].graph if sized and ok else 0
             for shape, ok in zip(ordered, planned_everywhere, strict=True)
@@ -2298,6 +2326,7 @@ class PiecewiseAcceleratorGraphRunner:
                         "total_tokens=%d slot=%d", self._label, shape.bs,
                         shape.total_tokens, slot, exc_info=True,
                     )
+                    self._drop([shape], DropCause.FAILED)
             captured[i] = shape_captured
             if shape_captured:
                 logger.info(
@@ -2327,7 +2356,8 @@ class PiecewiseAcceleratorGraphRunner:
                     "slots=%s, not captured on every rank / for every slot",
                     self._label, shape.bs, shape.total_tokens, dropped,
                 )
-            self.dropped_shapes.append((shape.bs, shape.total_tokens))
+            # the rest a peer's plan left out, or a peer failed to capture
+            self._drop([shape], DropCause.PEER)
         if self._config.get_config_type() == PiecewiseConfigType.PACKED:
             # a packed replay pads with zero-length rows; a batched one replays real spans
             self._dummy_rows.release_all()
@@ -2340,8 +2370,15 @@ class PiecewiseAcceleratorGraphRunner:
                 "no graph, their steps run %s: %s", self._label,
                 len(ordered) - len(self.dropped_shapes), len(ordered),
                 "eagerly or on a larger token bucket's graph" if packed else "eagerly",
-                self.dropped_shapes,
+                _by_cause({
+                    f"bs={bs} total_tokens={tokens}": cause for (bs, tokens), cause in self.dropped_shapes.items()
+                }),
             )
+
+    def _drop(self, shapes: Iterable[PiecewiseCaptureShape], cause: DropCause) -> None:
+        """Record why each of ``shapes`` has no graph; see `AcceleratorGraphRunner._drop`."""
+        for shape in shapes:
+            self.dropped_shapes.setdefault((shape.bs, shape.total_tokens), cause)
 
     def _capture_one(self, shape: PiecewiseCaptureShape, slot: int, forwards: int) -> None:
         # as in `AcceleratorGraphRunner._capture_one`

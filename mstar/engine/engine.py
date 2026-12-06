@@ -1234,12 +1234,7 @@ class Engine:
                 self._device, free / 2**20, plan.floor / 2**20,
             )
 
-        fail_if_required_regions_dropped([
-            f"{node_name} {label} bs={bs} total_tokens={tokens}"
-            for node_name, runners in piecewise.items()
-            for label, runner in runners.items() if runner.required
-            for bs, tokens in runner.dropped_shapes
-        ])
+        fail_if_required_regions_dropped(piecewise)
         fail_if_graphs_required(buckets_without_graphs(ag_runners, piecewise))
 
         # torch.compile applied after CUDA graph capture because the cuda

@@ -250,7 +250,7 @@ def test_capture_at_real_latent_dims_matches_eager(tmp_path, monkeypatch, fp8):
     node = _Node(model, submodule, capture=True, prompts=prompts)
     assert len(submodule.get_accelerator_graph_configs(DEVICE)) == 2
     assert node.cg.any_graphs, "no CUDA graph captured"
-    assert node.cg.dropped_buckets == []
+    assert node.cg.dropped_buckets == {}
     captured_streams = node.generate()
     node.close()
 
@@ -285,7 +285,7 @@ def test_capture_with_fused_mla_prep_matches_eager_and_unfused(tmp_path, monkeyp
             streams["eager"] = eager.generate()
             eager.close()
         node = _Node(model, submodule, capture=True, prompts=prompts)
-        assert node.cg.any_graphs and node.cg.dropped_buckets == []
+        assert node.cg.any_graphs and node.cg.dropped_buckets == {}
         streams[fused_prep] = node.generate()
         node.close()
 

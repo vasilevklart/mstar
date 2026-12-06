@@ -427,7 +427,7 @@ def test_the_engine_seals_between_sizing_and_capture(monkeypatch):
 
     class _Runner:
         any_graphs = False
-        dropped_buckets = ()
+        dropped_buckets: dict = {}
         recompile_limit = None
 
         def __init__(self, **kwargs):
