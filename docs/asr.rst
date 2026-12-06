@@ -173,9 +173,9 @@ The ``*_split`` configs (``whisper_large_split.yaml``,
 ``whisper_large_v3_turbo_split.yaml``, ``qwen3_asr_split.yaml``,
 ``qwen3_asr_realtime_split.yaml``) put the encoder and the decoder in two
 worker processes on one GPU (``rank_devices``), so a decode step never queues
-behind an encoder batch on the same stream. They set ``mps: true``, so both
-workers run as clients of one CUDA MPS daemon and their kernels overlap rather
-than time-slice (see :doc:`serving`).
+behind an encoder batch on the same stream. They set ``mps: true``, so on NVIDIA
+both workers run as clients of one CUDA MPS daemon and their kernels overlap
+rather than time-slice; an AMD GPU can overlap them without one (see :doc:`serving`).
 
 Benchmarks and parity
 ---------------------

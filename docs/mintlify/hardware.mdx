@@ -43,7 +43,7 @@ On Blackwell `sm_100` or `sm_103`, if Triton's bundled ptxas predates 13.1.115, 
 
 AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for the paged, cross and ragged attention it supports, and AMD's FlashInfer fork for windowed attention and some page sizes.
 
-NVIDIA MPS doesn't exist on AMD, so a config that sets `mps: true`, such as the default `minicpm_o` config, stops at startup there. Remove `mps: true` or give each worker its own GPU.
+NVIDIA MPS doesn't exist on AMD, and isn't needed there: worker processes that share an AMD GPU can run their kernels at the same time without it. A config that sets `mps: true`, such as the default `minicpm_o` config, starts no daemon on AMD and runs its workers as usual.
 
 ## Intel XPU {#intel-xpu}
 

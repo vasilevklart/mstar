@@ -289,8 +289,9 @@ A config maps the model's computation-graph nodes to physical GPU ranks. The key
      - *(optional)* ``true`` runs the workers as clients of a CUDA MPS control daemon the
        conductor starts in a private directory, so workers that share a GPU overlap their
        kernels instead of time-slicing (the ASR ``*_split`` configs, and the speech ones:
-       ``chatterbox*_split``, ``omnivoice_split``, ``cosyvoice3_split``, ``qwen3tts_split``, ``qwen3tts_base_split``). NVIDIA only, and it
-       needs ``nvidia-cuda-mps-control`` on ``PATH``. The conductor stops the daemon on
+       ``chatterbox*_split``, ``omnivoice_split``, ``cosyvoice3_split``, ``qwen3tts_split``, ``qwen3tts_base_split``, and ``minicpm_o``). On NVIDIA it
+       needs ``nvidia-cuda-mps-control`` on ``PATH``; on ROCm it starts nothing (see below),
+       and other platforms refuse it. The conductor stops the daemon on
        shutdown; on Linux the daemon also gets SIGTERM if the conductor is killed. Default
        ``false``.
    * - ``max_call_input_mb``
@@ -855,13 +856,17 @@ other's memory only as used, so the first to capture can take the other's room. 
 ``gpu_memory_fraction`` (``0.45`` for two workers, say) to bound what each plans for. It
 counts PyTorch allocations, not the CUDA context or NCCL buffers, so leave room for those.
 
-Workers that share a GPU time-slice it by default: one process's kernels wait for the
-other's. ``mps: true`` makes the conductor start a CUDA MPS control daemon of its own
+On NVIDIA, workers that share a GPU time-slice it by default: one process's kernels wait
+for the other's. ``mps: true`` makes the conductor start a CUDA MPS control daemon of its own
 before it spawns the workers, run every worker as its client so their kernels overlap,
 and quit the daemon at shutdown. The daemon uses a private pipe directory, so other
 processes on the GPU are unaffected. ``nvidia-cuda-mps-control`` (part of the NVIDIA
 driver) must be on ``PATH``. The ``*_split.yaml`` configs for Whisper, Qwen3-ASR, the three
-Chatterbox models, OmniVoice and CosyVoice3 set it, and so do ``qwen3tts_split.yaml`` (the 0.6B) and ``qwen3tts_base_split.yaml``.
+Chatterbox models, OmniVoice and CosyVoice3 set it, and so do ``qwen3tts_split.yaml`` (the 0.6B), ``qwen3tts_base_split.yaml`` and
+``minicpm_o.yaml``. ROCm has no MPS: each process submits to hardware queues of its own, and an
+AMD GPU can run kernels from several processes at once (two workers on an MI300X ran in the time
+of one). There ``mps: true`` starts nothing,
+and the conductor logs one line saying so.
 
 **A light node beside a heavy one, on one worker.** ``side_stream: true`` on a node
 group runs that node's steps on a lane of their own instead of the worker's main chain:

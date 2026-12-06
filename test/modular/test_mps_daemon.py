@@ -1,15 +1,19 @@
-"""``mps: true``: the conductor's MPS control daemon, against a fake nvidia-cuda-mps-control."""
+"""``mps: true``: the conductor's MPS control daemon, against a fake nvidia-cuda-mps-control,
+and what the conductor does with ``mps: true`` on each platform."""
 
+import logging
 import os
 import signal
 import stat
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from mstar.conductor.mps import MpsDaemon
+from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform, XpuPlatform
 
 # Daemon mode (-f) runs until a client sends quit; client mode answers only while it runs.
 FAKE_CONTROL = """#!/bin/bash
@@ -37,6 +41,91 @@ def fake_control(tmp_path, monkeypatch):
     script.write_text(FAKE_CONTROL)
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+
+@pytest.fixture
+def launch(monkeypatch):
+    """``Conductor._launch_workers`` for two workers on GPU 0 of a deployment with
+    ``mps: true``, on the platform given; returns the conductor. ``launch.started``
+    lists the ``(worker_id, env)`` of each worker started. A daemon the launch
+    started is stopped at teardown, even if the launch raised."""
+    from mstar.conductor import conductor
+
+    started = []
+    daemons = []
+
+    class Process:
+        def __init__(self, target, kwargs, daemon):
+            self.kwargs = kwargs
+
+        def start(self):
+            started.append((self.kwargs["worker_id"], self.kwargs["env"]))
+
+    class Daemon(MpsDaemon):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            daemons.append(self)
+
+    monkeypatch.setattr(conductor, "MpsDaemon", Daemon)
+    monkeypatch.setattr(conductor, "mp", SimpleNamespace(get_context=lambda method: SimpleNamespace(Process=Process)))
+    monkeypatch.setattr(conductor, "atexit", SimpleNamespace(register=lambda fn: None))
+    # they set process env vars this test doesn't check, which would outlive it
+    monkeypatch.setattr(conductor, "apply_process_env_defaults", lambda: None)
+    monkeypatch.setattr(conductor, "keep_bootstrap_sockets_on_loopback", lambda: None)
+
+    def run(platform):
+        monkeypatch.setattr(conductor, "current_platform", platform)
+        workers = ["w0", "w1"]
+        spawner = SimpleNamespace(
+            worker_ids=workers, _worker_processes=[], _per_worker_graphs=dict.fromkeys(workers),
+            per_worker_sharding_config=dict.fromkeys(workers),
+            parallel_config=SimpleNamespace(per_worker_config=dict.fromkeys(workers)),
+            model_config={"mps": True}, _all_worker_graph_ids_to_graph_walks={}, _all_worker_graph_ids_to_nodes={},
+            _all_worker_graph_ids_to_dyn_loops={}, _all_worker_graph_ids_to_instances={},
+            hostname="host", socket_path_prefix="/tmp/x", _dist_init_method="", model=None,
+            enable_nvtx=False, enable_prof=False, _worker_devices=["cuda:0", "cuda:0"], log_level="INFO",
+            tensor_comm_protocol=None, tcp_transfer_device="", _status_interval_s=None,
+            _mps_requested=True, _mps=None, _declaration_digests={}, shutdown=None,
+        )
+        conductor.Conductor._launch_workers(spawner)
+        return spawner
+
+    run.started = started
+    yield run
+    for daemon in daemons:
+        daemon.stop()
+
+
+def test_rocm_runs_an_mps_config_without_a_daemon(launch, monkeypatch, caplog):
+    """A deployment with ``mps: true`` starts its workers on ROCm with no daemon,
+    one log line, and nothing to stop at shutdown."""
+    from mstar.conductor import conductor
+
+    def no_daemon():
+        raise AssertionError("an MPS daemon was started on ROCm")
+
+    monkeypatch.setattr(conductor, "MpsDaemon", no_daemon)
+    with caplog.at_level(logging.INFO, logger=conductor.__name__):
+        spawner = launch(RocmPlatform())
+    assert spawner._mps is None
+    assert launch.started == [("w0", None), ("w1", None)]
+    assert [r.getMessage() for r in caplog.records if "mps" in r.getMessage()] == [
+        "mps: true starts no daemon on ROCm, which has no MPS: workers sharing an AMD GPU can run kernels at once"
+    ]
+
+
+def test_cuda_still_runs_the_workers_under_the_daemon(launch, fake_control):
+    spawner = launch(CudaPlatform())
+    assert isinstance(spawner._mps, MpsDaemon)
+    assert os.path.exists(os.path.join(spawner._mps.client_env["CUDA_MPS_PIPE_DIRECTORY"], "daemon"))
+    assert launch.started == [("w0", spawner._mps.client_env), ("w1", spawner._mps.client_env)]
+
+
+@pytest.mark.parametrize("platform", [XpuPlatform(), CpuPlatform()], ids=repr)
+def test_other_platforms_still_refuse_mps(launch, platform):
+    with pytest.raises(ValueError, match="mps: true needs an NVIDIA or AMD GPU"):
+        launch(platform)
+    assert launch.started == []
 
 
 def test_the_daemon_runs_in_its_own_directory_until_stopped(fake_control, tmp_path):

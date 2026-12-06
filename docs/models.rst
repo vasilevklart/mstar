@@ -1209,7 +1209,7 @@ CosyVoice3 notes
   about 41 GiB. ``flow_cache_frames: 0`` turns it off, and so does a float32
   estimator, which FlashInfer's kernels can't run.
 - ``configs/cosyvoice3_split.yaml`` runs the flow and vocoder on their own
-  worker on the same GPU, with MPS and batches of 16, for throughput.
+  worker on the same GPU, with MPS on NVIDIA and batches of 16, for throughput.
 - Keep the reference clip short, a few seconds like CosyVoice's own 3.5 s
   prompt clip: with a 23 s clip as the preset, round-trip word error rate rose
   from 1.4% to 13.4%, with words dropped mid-sentence.
@@ -1367,7 +1367,7 @@ Qwen3-TTS notes
 - ``configs/qwen3tts_base.yaml`` keeps the Base model's nodes on one worker, on
   any GPU. ``configs/qwen3tts_base_split.yaml`` runs the Talker, the Codec and
   the RefEncoder on workers of their own, all on GPU 0, as clients of one MPS
-  daemon (``mps: true``, NVIDIA only), so the Talker's decode steps overlap codec
+  daemon on NVIDIA (``mps: true``), so the Talker's decode steps overlap codec
   windows and reference encodes. On an H200, serving seed-tts voice clones (two
   boots each), it served 83-87 audio seconds a second at c=8 and 189-215 at
   c=32, against 50-81 and 113-165 on one worker and 46-61 and 76-140 for
@@ -1827,7 +1827,7 @@ Chatterbox notes
 - ``configs/chatterbox_split.yaml`` (and ``chatterbox_turbo_split.yaml``,
   ``chatterbox_multilingual_split.yaml``) runs S3Gen on a second worker that
   shares GPU 0 (``rank_devices``), so T3's decode steps stop alternating with
-  S3Gen's flow solves on one worker loop. It only pays under CUDA MPS, which
+  S3Gen's flow solves on one worker loop. On NVIDIA it only pays under CUDA MPS, which
   lets the two workers' kernels overlap, so the configs set ``mps: true`` (see
   :doc:`serving`): on an H200 at concurrency 32 Chatterbox
   went from 36-38 to 58-61 audio-s/s and Turbo from 69 to 94, at the cost of a
