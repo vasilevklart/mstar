@@ -458,12 +458,26 @@ class ChatterboxConfig:
     # (a 10-step solve of one row went from 170 ms to 45 ms on an H100, the
     # streamed first chunk from 0.22 s to 0.12 s, throughput at concurrency
     # 8/32 up 1.8x/1.6x, WER unchanged). Rows are padded to 1/2/4/8, frames to
-    # the bucket; the shapes of the built-in voice are captured at startup,
-    # others on first use. Off = the eager reference path.
+    # the bucket; the built-in voice's solve shapes are captured at startup,
+    # other solve and encoder shapes on first use, and the vocoder's buckets by
+    # the engine's capture plan, as the S3Gen node's piecewise regions.
+    # Off = the eager reference path.
     s3gen_graphs: bool = True
     # Which S3Gen stages the graphs cover: the flow solve, the token encoder
-    # (rows and tokens padded to the bucket) and the vocoder (exact lengths).
+    # (rows and tokens padded to the bucket) and the vocoder (frames padded to
+    # ``s3gen_vocoder_frame_bucket``).
     s3gen_graph_stages: str = "solve,encoder,vocoder"
+    # Pad the vocoder's mel to a multiple of this many frames (a power of
+    # two), masked, so its regions serve every streamed chunk, an utterance's
+    # last one included. A region per bucket up to the longest call a stream
+    # makes (``vocoder_max_frames``, about 8 s) with the held-back excitation,
+    # and per bucket a stream's first chunk reaches without it
+    # (``vocoder_uncached_max_frames``): 7 buckets at 64, so 9 regions (8 on
+    # Multilingual and Turbo, 7 unstreamed, which has no cache), and about
+    # twice as many buckets at half the step. The capture plan fits them in
+    # memory beside the node's other graphs; a call no captured region holds,
+    # such as a longer unstreamed utterance, runs eagerly at its own length.
+    s3gen_vocoder_frame_bucket: int = 64
     # Precision of the flow estimator ("float32", "bfloat16", "float16"); the
     # Euler state and update stay in float32. float16 runs the estimator 2.5x
     # faster than float32 under a graph and stays within 0.02-0.15 of the

@@ -31,12 +31,18 @@ from mstar.model.chatterbox.chatterbox_model import (
     TEXT_INPUTS,
     VOICE_KEY,
     ChatterboxModel,
+    _stream_ramp,
+    vocoder_buckets,
+    vocoder_max_frames,
+    vocoder_uncached_max_frames,
     voice_key_for,
 )
-from mstar.model.chatterbox.components.s3gen import ReferenceConditioning
-from mstar.model.chatterbox.components.s3gen_graphs import EncoderGraphs, SolveGraphs, VocoderGraphs
+from mstar.model.chatterbox.components.s3gen import ReferenceConditioning, S3Gen
+from mstar.model.chatterbox.components.s3gen_graphs import EncoderGraphs, SolveGraphs, vocoder_bucket
+from mstar.model.chatterbox.components.s3gen_hift import HiFTGenerator
 from mstar.model.chatterbox.config import (
     COND_LABEL,
+    S3GEN_NODE,
     S3GEN_STREAM,
     T3_ATTN,
     T3_KV,
@@ -44,6 +50,8 @@ from mstar.model.chatterbox.config import (
     T3_SAMPLER,
     UNCOND_LABEL,
     ChatterboxConfig,
+    S3GenConfig,
+    S3GenHiFTConfig,
     T3Config,
 )
 from mstar.model.chatterbox.submodules import (
@@ -51,6 +59,7 @@ from mstar.model.chatterbox.submodules import (
     S3GenSubmodule,
     T3Submodule,
     VoiceCache,
+    vocoder_region,
 )
 from mstar.model.registry import HF_MODELS, get_model_class, model_init_kwargs
 from mstar.model.submodule_base import END_PARTITION, InputMetadata, ModelInputsFromEngine, engine_step
@@ -939,7 +948,7 @@ class _FakeS3Gen(torch.nn.Module):
         self.rows_calls.append(len(rows))  # kept apart so ``calls`` keeps its per-row order
         return mels
 
-    def vocode(self, mel, *, generator=None, noise=None, cache_source=None, fade_in=True):
+    def vocode(self, mel, *, generator=None, noise=None, cache_source=None, fade_in=True, spectrum=None):
         self.calls.append(("vocode", mel.shape[-1], cache_source is not None, fade_in))
         wav = mel[:, 0].repeat_interleave(480, dim=1) / 10000.0
         return wav, torch.ones(1, 1, wav.shape[-1])
@@ -971,12 +980,13 @@ def _bind_stream(sub: S3GenSubmodule) -> None:
     FAKES.FakeS3GenStream(sub)
 
 
-def _s3_submodule(variant="chatterbox"):
+def _s3_submodule(variant="chatterbox", fake=None, vocoder_buckets=()):
     config = ChatterboxConfig.from_variant(variant)
     config.stream_context_tokens = 0  # these tests check the full-history bookkeeping
-    fake = _FakeS3Gen()
+    if fake is None:
+        fake = _FakeS3Gen()
     builtin = SimpleNamespace(num_prompt_tokens=4)
-    sub = S3GenSubmodule(fake, s3_tokenizer=None, config=config, builtin_voice=builtin)
+    sub = S3GenSubmodule(fake, s3_tokenizer=None, config=config, builtin_voice=builtin, vocoder_buckets=vocoder_buckets)
     _bind_stream(sub)
     return sub, fake
 
@@ -991,12 +1001,12 @@ def _prepare(sub, inputs, rid="r", **kwargs):
 _s3gen_step = FAKES.s3gen_step
 
 
-def _run(sub, tokens, is_final=None, rid="r", edges=None):
+def _run(sub, tokens, is_final=None, rid="r", edges=None, regions=None):
     """``tokens`` is every token the stream has delivered, as the left-context edge hands them over."""
     inputs = {SPEECH_TOKENS: [tokens] if tokens is not None else [], **(edges or {})}
     kwargs = {} if is_final is None else {"is_final_stream_chunk": is_final}
     prepared = _prepare(sub, inputs, rid=rid, **kwargs)
-    return prepared, _s3gen_step(sub, {rid: prepared})[rid]
+    return prepared, _s3gen_step(sub, {rid: prepared}, regions)[rid]
 
 
 def _held(sub, rid="r"):
@@ -1457,71 +1467,419 @@ def test_encoder_graphs_pad_rows_and_tokens_to_the_bucket_and_trim():
         EncoderGraphs(encoder, token_bucket=0)
 
 
-def test_vocoder_graphs_key_on_length_and_cache_presence():
-    calls = []
-
-    def spectrum(mel, phase, harmonic, cache):
-        calls.append(cache is not None)
-        magnitude = mel.sum(dim=1, keepdim=True).repeat_interleave(4, dim=-1) + phase.sum()
-        return magnitude, torch.sin(magnitude), harmonic[:, :1]
-
-    graphs = _graphs_on_cpu(VocoderGraphs(spectrum))  # captures a length on its second use
-    mel = torch.randn(1, 3, 10)
-    phase, harmonic = torch.rand(1, 9, 1), torch.randn(1, 9, 40)
-    magnitude, out_phase, source = graphs(mel, phase, harmonic, None)
-    assert magnitude.shape == (1, 1, 40) and source.shape == (1, 1, 40) and calls[-1] is False
-    assert graphs.captures == 0  # first sight of this length: eager
-    graphs(mel, phase, harmonic, torch.zeros(1, 1, 0))  # an empty cache counts as none: same shape, captured now
-    assert graphs.captures == 1 and graphs.replays == 1
-    graphs(mel, phase, harmonic, torch.zeros(1, 1, 8))
-    assert graphs.captures == 1 and calls[-1] is True  # a cache changes the shape: eager on first sight
-    graphs(mel, phase, harmonic, torch.zeros(1, 1, 8))
-    assert graphs.captures == 2 and graphs.replays == 2
-    expected, _, _ = spectrum(mel, phase, harmonic, None)
-    assert torch.equal(magnitude, expected)
+def _hift(seed: int = 0, voiced: bool = False) -> HiFTGenerator:
+    """Chatterbox's HiFT at its real size, random weights, float64 (so the
+    padded and exact paths compare to rounding), its exp head kept in range.
+    Its random f0 is far under the voicing threshold, which turns the sine
+    source off; ``voiced`` lifts it to about 150 Hz, so the source depends on
+    the f0 predictor's every frame."""
+    torch.manual_seed(seed)
+    hift = HiFTGenerator(S3GenHiFTConfig()).double().eval()
+    with torch.no_grad():
+        for p in hift.parameters():
+            p.mul_(0.5)
+        if voiced:
+            hift.f0_predictor.classifier.weight.mul_(1000)
+            hift.f0_predictor.classifier.bias.fill_(150)
+    return hift
 
 
-def test_shape_graphs_capture_after_a_shape_recurs():
-    """With ``capture_after=2`` a shape runs eagerly the first time and is
-    captured on its second use; one-off shapes never cost a capture."""
-    calls = []
+def _vocoder_regions(sub: S3GenSubmodule, drop=()) -> dict:
+    """The S3Gen node's vocoder regions as the engine captures them, one request
+    each, on CPU (``_captured_on_cpu``: the real runner, with a "graph" whose
+    replay re-runs the region), but those ``drop`` names, which a capture plan
+    left out. Each runner counts its replays in ``calls``. As the engine, no
+    autograd on the node (each region's outputs would keep its forward's
+    activations, gigabytes at this HiFT's size)."""
+    from test_fastconformer import _captured_on_cpu
 
-    def solve(mu, mask, spks, cond, noise, n_timesteps):
-        calls.append(tuple(mu.shape))
-        return _fake_solve(mu, mask, spks, cond, noise, n_timesteps)
+    sub.requires_grad_(False)
+    configs = sub.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32)
+    return {
+        label: _captured_on_cpu(config, label, bs=(1,), node=sub)
+        for label, config in configs.items() if label not in drop
+    }
 
-    graphs = _solve_graphs_on_cpu(solve, rows=(1,))
-    graphs.capture_after = 2
-    a = _solve_inputs(1, 8, 0)
-    assert torch.equal(graphs(**a, n_timesteps=1), _fake_solve(**a, n_timesteps=1))
-    assert graphs.captures == 0 and graphs.replays == 0  # first sight: eager
-    graphs(**a, n_timesteps=1)
-    assert graphs.captures == 1 and graphs.replays == 1  # second sight: captured and replayed
-    graphs(**_solve_inputs(1, 24, 0), n_timesteps=1)
-    assert graphs.captures == 1  # a one-off length stays eager
-    vocoder = VocoderGraphs(lambda *a: (a[0], a[0], a[0]))
-    assert vocoder.capture_after == 2 and SolveGraphs(_fake_solve).capture_after == 1
+
+def _spy_spectrum(hift: HiFTGenerator) -> list[tuple[int, bool, bool]]:
+    """Every call of ``hift.spectrum`` from now on, eager or in a region:
+    ``(mel frames, padded and masked (given ``frames``), with the held-back excitation)``."""
+    calls, spectrum = [], hift.spectrum
+
+    def spy(mel, phase, harmonic, cache, frames=None):
+        calls.append((mel.shape[-1], frames is not None, cache is not None))
+        return spectrum(mel, phase, harmonic, cache, frames)
+
+    hift.spectrum = spy
+    return calls
+
+
+def _vocoder_inputs(hift: HiFTGenerator, frames: int, cache: bool, seed: int):
+    g = torch.Generator().manual_seed(seed)
+    mel = (torch.randn(1, 80, frames, generator=g, dtype=torch.float64) - 5) / 2
+    noise = hift.m_source.draw_noise(1, frames * hift.upsample_factor, torch.float64, "cpu", g)
+    tail = torch.randn(1, 1, 8 * hift.upsample_factor, generator=g, dtype=torch.float64) if cache else None
+    return mel, noise.phase, noise.harmonic, tail
+
+
+@pytest.mark.parametrize("step", [16, 64])
+@pytest.mark.parametrize("voiced", [False, True], ids=["unvoiced", "voiced"])
+@pytest.mark.parametrize("frames,cache", [(9, False), (9, True), (37, True), (61, True), (130, False)])
+def test_a_padded_vocoder_call_is_the_exact_length_one(frames, cache, voiced, step):
+    """HiFT over a mel padded to its bucket, told its valid frames, gives the
+    exact-length spectrum, source and waveform: every conv output is masked
+    past the valid length and the source's STFT reflects at its true end, so
+    nothing the padding holds reaches the valid frames (the padding is filled
+    with noise here, not zeros, to show its values don't matter)."""
+    hift = _hift(voiced=voiced)
+    mel, phase, harmonic, tail = _vocoder_inputs(hift, frames, cache, seed=frames)
+    with torch.no_grad():
+        exact = hift.spectrum(mel, phase, harmonic, tail)
+        bucket = vocoder_bucket(frames, step)  # up to 62 frames of padding at 64 (130 -> 192)
+        assert bucket > frames
+        g = torch.Generator().manual_seed(1)
+        pad = bucket - frames
+        padded_mel = torch.cat([mel, torch.randn(1, 80, pad, generator=g, dtype=mel.dtype)], dim=-1)
+        padded_harmonic = torch.cat(
+            [harmonic, torch.randn(1, harmonic.shape[1], pad * hift.upsample_factor, generator=g, dtype=mel.dtype)],
+            dim=-1,
+        )
+        got = hift.spectrum(padded_mel, phase, padded_harmonic, tail, torch.tensor([frames]))
+        spectrum_frames = exact[0].shape[-1]
+        assert spectrum_frames == frames * 120 + 1
+        for name, want, have in zip(("magnitude", "phase", "source"), exact, got, strict=True):
+            have = have[..., : want.shape[-1]]
+            assert torch.allclose(have, want, rtol=1e-9, atol=1e-9), (name, (have - want).abs().max().item())
+        wav = hift.waveform(got[0][..., :spectrum_frames], got[1][..., :spectrum_frames])
+        assert torch.allclose(wav, hift.waveform(exact[0], exact[1]), rtol=1e-9, atol=1e-9)
+
+
+def test_the_vocoder_regions_replay_a_bucket_for_every_length_in_it():
+    """Lengths that share a bucket replay its region, and each replay, trimmed,
+    is that length's exact vocoder output; a call with the held-back
+    excitation replays a region captured with it."""
+    hift = _hift()
+    buckets = [(frames, cached) for frames in (16, 32, 48) for cached in (False, True)]
+    sub, _ = _s3_submodule(fake=_HiFTS3Gen(hift), vocoder_buckets=buckets)
+    regions = _vocoder_regions(sub)
+    calls = _spy_spectrum(hift)
+    with torch.no_grad():
+        for i, (frames, cache) in enumerate([(19, False), (30, False), (21, True), (32, True)]):
+            mel, phase, harmonic, tail = _vocoder_inputs(hift, frames, cache, seed=i)
+            got = sub._vocoder_spectrum(regions, mel, phase, harmonic, tail)
+            want = hift.spectrum(mel, phase, harmonic, tail)
+            for have, ref in zip(got, want, strict=True):
+                assert have.shape == ref.shape
+                assert torch.allclose(have, ref, rtol=1e-9, atol=1e-9)
+    # 19 and 30 frames replay the 32-frame region, not the 48, and so do 21 and 32 with the excitation; each padded
+    assert {label: runner.calls for label, runner in regions.items() if runner.calls} == {
+        vocoder_region(32, True): 2, vocoder_region(32, False): 2,
+    }
+    replays = [call for call in calls if call[1]]
+    assert replays == [(32, True, False)] * 2 + [(32, True, True)] * 2
+
+
+def test_a_vocoder_call_no_captured_region_holds_runs_eagerly_at_its_own_length():
+    """A call past the largest bucket (a long unstreamed utterance), one with
+    the held-back excitation where no region has it, and any call on a node
+    with no regions (a device without graphs, or the vocoder's stage off) run
+    the vocoder eagerly at their own length. A bucket whose region the capture
+    plan left out, or which has no graph, passes the call on to the next
+    larger region, as CosyVoice3's HiFT does."""
+    hift = _hift()
+    sub, _ = _s3_submodule(fake=_HiFTS3Gen(hift), vocoder_buckets=[(16, False), (32, False), (48, False)])
+    regions = _vocoder_regions(sub, drop={vocoder_region(16, False)})
+    calls = _spy_spectrum(hift)
+    with torch.no_grad():
+        for frames, cache, held in ((49, False, regions), (10, True, regions), (10, False, {}), (10, False, regions)):
+            sub._vocoder_spectrum(held, *_vocoder_inputs(hift, frames, cache, seed=frames))
+        assert calls == [(49, False, False), (10, False, True), (10, False, False), (32, True, False)]
+        regions[vocoder_region(32, False)].can_run = lambda batch_size, total_tokens=None: False
+        sub._vocoder_spectrum(regions, *_vocoder_inputs(hift, 10, False, seed=1))
+    assert calls[-1] == (48, True, False)
+    assert [runner.calls for runner in regions.values()] == [1, 1]
+
+
+def test_spectrum_refuses_a_padded_mel_with_a_non_causal_source():
+    """Masking past the valid frames needs a source none of whose samples
+    depends on a later one; another source (Step-Audio's interpolated phase)
+    would read the padding, so ``spectrum`` refuses ``frames`` with it."""
+    hift = _hift()
+    mel, phase, harmonic, _ = _vocoder_inputs(hift, 9, False, seed=0)
+    hift.m_source = torch.nn.Identity()
+    with pytest.raises(ValueError, match="not causal"):
+        hift.spectrum(mel, phase, harmonic, None, torch.tensor([9]))
+
+
+def test_vocoder_buckets_are_multiples_of_a_power_of_two():
+    assert [vocoder_bucket(n, 64) for n in (1, 64, 65, 414)] == [64, 64, 128, 448]
+    for step in (0, -1, 24):  # 0 was one graph per exact length; buckets are the vocoder's one graph path
+        with pytest.raises(ValueError, match="power of two|outside"):
+            ChatterboxModel(
+                model_path_hf="ResembleAI/chatterbox", variant="chatterbox", s3gen_vocoder_frame_bucket=step,
+            )
+
+
+@pytest.mark.parametrize("stream_chunk_tokens,growth,bucket,regions", [
+    (50, 2.0, 64, 7 + 2), (50, 2.0, 4, 103 + 17), (50, 2.0, 2, 206 + 34), (50, 1.0, 4, 28 + 17), (0, 2.0, 4, 100),
+])
+def test_the_vocoder_region_count_follows_the_deployment(stream_chunk_tokens, growth, bucket, regions):
+    """A region per bucket up to the cap, with the held-back excitation where
+    calls carry it, and without it up to the longest call that goes without.
+    At 64 frames, the default: 7 with and 2 without. At 4: the default
+    ramp's 412-frame cap makes 103 with, and its first chunk's 68 frames 17
+    without; a steady 50-token stream's 112 frames make 28 with; an
+    unstreamed deployment's 400 frames make 100, never with. Their memory is
+    the capture plan's to fit, as every other node's regions."""
+    model = ChatterboxModel(
+        model_path_hf="ResembleAI/chatterbox", variant="chatterbox", s3gen_vocoder_frame_bucket=bucket,
+        stream_chunk_tokens=stream_chunk_tokens, stream_chunk_growth=growth,
+    )
+    buckets = model._vocoder_buckets()
+    assert buckets == vocoder_buckets(model.config) and len(buckets) == regions
+    streamed = stream_chunk_tokens > 0
+    cap = (412 if growth > 1 else 112) if streamed else 400
+    uncached_cap = 68 if streamed else 400
+    assert max(frames for frames, cached in buckets if not cached) == vocoder_bucket(uncached_cap, bucket)
+    assert max(frames for frames, _ in buckets) == vocoder_bucket(cap, bucket)
+    assert all(cached for frames, cached in buckets if frames > vocoder_bucket(uncached_cap, bucket))
+    assert any(cached for _, cached in buckets) == streamed
+
+
+def test_the_vocoder_regions_go_with_the_vocoders_graph_stage():
+    for knobs in ({"s3gen_graph_stages": "solve,encoder"}, {"s3gen_graphs": False}):
+        model = ChatterboxModel(model_path_hf="ResembleAI/chatterbox", variant="chatterbox", **knobs)
+        assert model._vocoder_buckets() == []
+
+
+def test_the_s3gen_node_declares_a_vocoder_region_per_bucket():
+    """A region per ``(bucket, cached)``, one request each and its bucket's
+    length, largest first so the smaller captures reuse what the larger freed
+    in the node's pool; no step, since the vocoder holds no engine resource.
+    Its static inputs are a bucket of mel and excitation noise, the valid
+    frame count, and the held-back excitation where the region has one."""
+    hift = S3GenHiFTConfig()
+    sub, _ = _s3_submodule(fake=_HiFTS3Gen(), vocoder_buckets=[(64, True), (64, False), (128, True)])
+    configs = sub.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32)
+    assert list(configs) == [vocoder_region(128, True), vocoder_region(64, True), vocoder_region(64, False)]
+    for label, config in configs.items():
+        frames, cached = int(label.split("_F")[1].split("_")[0]), label.endswith("_cached")
+        assert config.capture_batch_sizes == [1] and config.seq_len == frames and config.declare_step is None
+        assert not config.required and not config.eager_fallback
+        statics = config.make_static_inputs(SimpleNamespace(bs=1))
+        assert {name: tuple(value.shape) for name, value in statics.items()} == {
+            "mel": (1, hift.in_channels, frames), "phase": (1, hift.nb_harmonics + 1, 1),
+            "harmonic": (1, hift.nb_harmonics + 1, frames * hift.upsample_factor), "frames": (1,),
+            **({"cache": (1, 1, sub.cache_samples)} if cached else {}),
+        }
+        assert statics["frames"].tolist() == [frames]
+
+
+def test_a_capture_that_fails_on_first_use_releases_the_graphs():
+    """Captured on first use, a failed capture turns the graphs off: every
+    call runs eagerly from then on, so the graphs already captured, which
+    would never replay, are dropped rather than holding their memory."""
+    graphs = _solve_graphs_on_cpu(rows=(1,))
+    record = graphs._record
+
+    def record_once(run, device):
+        if graphs.captures:
+            raise RuntimeError("out of memory")
+        return record(run, device)
+
+    graphs._record = record_once
+    for frames in (8, 16, 24):
+        a = _solve_inputs(1, frames, 0)
+        assert torch.equal(graphs(**a, n_timesteps=1), _fake_solve(**a, n_timesteps=1))
+    assert graphs.disabled and len(graphs) == 0
+    assert (graphs.captures, graphs.replays) == (1, 1)
 
 
 def test_graph_stages_knob_selects_the_stages():
-    from mstar.model.chatterbox.components.s3gen import S3Gen
-
     s3gen = object.__new__(S3Gen)
     s3gen.solve = lambda *a: a[0]
     s3gen.flow_encoder = lambda tokens, lens: (tokens, lens)
-    s3gen.vocoder = SimpleNamespace(spectrum=lambda *a: (a[0], a[0], a[0]))
-    S3Gen.enable_graphs(s3gen, rows=(1, 2), stages=("solve", "vocoder"), token_bucket=16)
-    assert s3gen.solver is not None and s3gen.encoder_graphs is None and s3gen.vocoder_graphs is not None
+    S3Gen.enable_graphs(s3gen, rows=(1, 2), stages=("solve",), token_bucket=16)
+    assert s3gen.solver is not None and s3gen.encoder_graphs is None
     S3Gen.enable_graphs(s3gen, stages=("encoder",))
-    assert s3gen.solver is None and s3gen.encoder_graphs.token_bucket == 32 and s3gen.vocoder_graphs is None
+    assert s3gen.solver is None and s3gen.encoder_graphs.token_bucket == 32
     model = ChatterboxModel(
         model_path_hf="ResembleAI/chatterbox", variant="chatterbox", s3gen_graphs=True,
         s3gen_graph_stages="solve, vocoder",
     )
-    assert model._graph_stages == ("solve", "vocoder")
+    assert model._graph_stages == ("solve", "vocoder") and model._s3gen_graph_options()["stages"] == ("solve",)
     with pytest.raises(ValueError, match="unknown s3gen_graph_stages"):
         ChatterboxModel(model_path_hf="ResembleAI/chatterbox", variant="chatterbox", s3gen_graph_stages="solve,hift")
     assert _make_model().config.s3gen_graph_stages == "solve,encoder,vocoder"
+
+
+def _stream(sub, policy, n_tokens: int, rid="r", ahead=False, regions=None) -> list[torch.Tensor]:
+    """``n_tokens`` speech tokens through a worker's ``StreamBuffer`` into the
+    S3Gen node, which replays ``regions``: T3 puts one token at a time, each
+    chunk is popped when ready (or, ``ahead``, none before T3 is done), and
+    once T3 is done (``signal_done``) the buffer pops the rest, the last pop
+    final. Returns each chunk's PCM."""
+    buffer = StreamBuffer(request_id=0, edge_name=SPEECH_TOKENS, from_partition="T3", policy=policy)
+    pcm = []
+
+    def pop_ready():
+        while buffer.has_chunk_ready():
+            chunk = buffer.pop_chunk()
+            pcm.append(_run(sub, chunk.data["data"], is_final=chunk.is_final, rid=rid, regions=regions)[1])
+
+    for i in range(n_tokens):
+        buffer.pre_read_register(str(i))
+        buffer.put(str(i), torch.tensor([i % 500 + 1]))
+        if not ahead:
+            pop_ready()
+    buffer.signal_done(n_tokens)
+    pop_ready()
+    assert buffer._final_chunk_emitted
+    return pcm
+
+
+@pytest.mark.parametrize("variant,growth,first", [
+    ("chatterbox", 2.0, None), ("turbo", 2.0, None), ("chatterbox", 1.0, None), ("multilingual", 2.0, None),
+    ("turbo", 2.0, 120),
+])
+def test_the_vocoder_caps_are_the_longest_calls_a_stream_makes(variant, growth, first):
+    """Streams as a worker's buffer hands them over, popped as they come or
+    all after T3 is done, behind the default context window. Ended one token
+    short of the largest chunk after the first, the flush that ends them, the
+    look-ahead held back before it and Turbo's trailing silence on top, is
+    the longest vocoder call, and exactly the graphs' cap. Ended one token
+    short of the first chunk, the flush is the longest call without a cache
+    (the first chunk is the only one without), and exactly that cap. Ended on
+    a chunk's boundary, the full chunk goes out unfinished and the flush after
+    it carries no new token, so every call stays under the caps. A steady
+    stream (growth 1) never reaches ``stream_max_chunk_tokens``; a first chunk
+    larger than every later one sets the cap."""
+    model = _make_model(variant)
+    cfg = model.config
+    cfg.stream_chunk_growth = growth
+    if first:
+        cfg.stream_first_chunk_tokens, cfg.stream_chunk_tokens, cfg.stream_max_chunk_tokens = first, 30, 100
+    schedule, chunk = _stream_ramp(cfg)
+    boundary = sum(schedule) + chunk  # where the first chunk of the largest later size ends
+    first = cfg.stream_first_chunk_tokens
+    cap, uncached_cap = vocoder_max_frames(cfg), vocoder_uncached_max_frames(cfg)
+    cached, uncached = {}, {}  # the longest call with a cache and without one, per stream
+    for ahead in (False, True):
+        for n in (first - 1, first, boundary - 1, boundary):
+            sub, fake = _s3_submodule(variant)
+            sub.context_tokens = cfg.stream_context_tokens
+            _stream(sub, model._chunk_policy(), n, ahead=ahead)
+            calls = [call for call in fake.calls if call[0] == "vocode"]
+            cached[n, ahead] = max((call[1] for call in calls if call[2]), default=0)
+            uncached[n, ahead] = max(call[1] for call in calls if not call[2])
+    assert max(*cached.values(), *uncached.values()) == cap and max(uncached.values()) == uncached_cap
+    for ahead in (False, True):
+        assert uncached[first - 1, ahead] == uncached_cap and uncached[first, ahead] < uncached_cap
+        assert cached[boundary - 1, ahead] == max(cached.values()) > cached[boundary, ahead]
+    if first > max((chunk, *schedule[1:])):
+        assert cap == uncached_cap == 2 * (first - 1 + cfg.trailing_silence_tokens)
+    elif growth > 1:
+        # the bound the config and the docs give: 7 buckets with a cache, and 2 without (1 if the first chunk is 15)
+        step = cfg.s3gen_vocoder_frame_bucket
+        assert len({vocoder_bucket(n, step) for n in range(1, cap + 1)}) == 7
+        assert len({vocoder_bucket(n, step) for n in range(1, uncached_cap + 1)}) == (2 if first == 35 else 1)
+    else:
+        assert cap == 2 * (50 - 1 + 3) + 8  # 49 new tokens, the 3 look-ahead ones, the 8 held-back frames
+
+
+class _HiFTS3Gen(_FakeS3Gen):
+    """``_FakeS3Gen`` with S3Gen's own vocoder path (``vocode``,
+    ``enable_graphs``) over Chatterbox's HiFT (``hift``, else a voiced one),
+    random weights, float64. Each mel frame is a function of its token, in a
+    log-mel's range, so a frame solved again comes out the same."""
+
+    dtype = torch.float64
+    device = torch.device("cpu")
+    vocode = S3Gen.vocode
+    enable_graphs = S3Gen.enable_graphs
+
+    def __init__(self, hift: HiFTGenerator | None = None):
+        super().__init__()
+        self.config = S3GenConfig.standard()
+        self.vocoder = _hift(voiced=True) if hift is None else hift
+        self.trim_fade = torch.zeros(0, dtype=torch.float64)
+
+    def load_weights(self, weights):
+        return set()
+
+    def tokens_to_mel(self, *args, **kwargs):
+        ids = super().tokens_to_mel(*args, **kwargs)
+        return torch.sin(0.37 * ids + 0.1 * torch.arange(80.0)[:, None]) - 5
+
+
+def _start_s3gen(monkeypatch, model: ChatterboxModel, fake: _HiFTS3Gen) -> tuple[S3GenSubmodule, dict]:
+    """The S3Gen node as a worker loads it (``get_submodule``), ``fake`` for
+    the network and its checkpoint, the vocoder's graph stage alone, and the
+    regions the engine captures for it (``_vocoder_regions``)."""
+    from mstar.model.chatterbox import loader
+    from mstar.model.chatterbox.components import s3gen as s3gen_module
+
+    monkeypatch.setattr(s3gen_module, "S3Gen", lambda config: fake)
+    monkeypatch.setattr(loader, "iter_weights", lambda *args, **kwargs: iter(()))
+    model._graph_stages = ("vocoder",)
+    model._s3gen_estimator_dtype = torch.float32
+    voice = {"prompt_token": torch.zeros(1, 4, dtype=torch.long), "prompt_feat": torch.zeros(1, 8, 80),
+             "embedding": torch.zeros(1, 192)}
+    for name, value in (
+        ("_weights_path", Path), ("_builtin_voice", lambda: {"gen": voice}),
+        ("_s3_tokenizer", lambda device: None), ("_watermarker", lambda device: None),
+    ):
+        monkeypatch.setattr(model, name, value, raising=False)
+    sub = model.get_submodule(S3GEN_NODE, "cpu")
+    _bind_stream(sub)
+    return sub, _vocoder_regions(sub)
+
+
+@pytest.mark.parametrize("short", [1, 0], ids=["before-a-boundary", "on-a-boundary"])
+def test_a_streamed_ramp_replays_the_vocoder_regions_and_matches_the_eager_stream(monkeypatch, short):
+    """A stream over the whole ramp through a worker's buffer, with the real
+    vocoder, ended one token short of the largest chunk (its longest call,
+    at the cap) or on its boundary: every chunk replays one of the node's 9
+    regions (7 buckets with the held-back excitation, 2 without, which the
+    first chunk reaches; none runs eagerly), and the stitched audio is the
+    eager vocoder's stream."""
+    model = _make_model()
+    model.config.stream_context_tokens = 0  # as `_s3_submodule`'s eager node
+    schedule, chunk = _stream_ramp(model.config)
+    n_tokens = sum(schedule) + chunk - short
+    eager, _ = _s3_submodule(fake=_HiFTS3Gen())
+    sub, regions = _start_s3gen(monkeypatch, model, _HiFTS3Gen())
+    assert len(regions) == 9
+    calls = _spy_spectrum(sub.s3gen.vocoder)
+    audio = {False: torch.cat(_stream(eager, model._chunk_policy(), n_tokens)).int()}
+    audio[True] = torch.cat(_stream(sub, model._chunk_policy(), n_tokens, regions=regions)).int()
+    assert len(calls) >= len(schedule) + 1 and all(padded for _, padded, _ in calls), "a chunk ran eagerly"
+    assert sum(runner.calls for runner in regions.values()) == len(calls)
+    assert audio[True].shape == audio[False].shape and audio[False].abs().max() > 100, "not silence"
+    assert (audio[True] - audio[False]).abs().max() <= 1
+
+
+def test_an_unstreamed_model_replays_utterances_up_to_the_largest_bucket_and_runs_longer_ones_eagerly(monkeypatch):
+    """``stream_chunk_tokens=0`` hands each utterance to S3Gen whole, one
+    vocoder call that never carries the held-back excitation: the node's 7
+    regions are the buckets without it, up to the one that holds the cap. An
+    utterance at the cap, or past it but inside that bucket, replays it; one
+    past the bucket runs the vocoder eagerly at its own length."""
+    model = _make_model()
+    model.config.stream_chunk_tokens = 0
+    cap = vocoder_max_frames(model.config)
+    sub, regions = _start_s3gen(monkeypatch, model, _HiFTS3Gen())
+    assert len(regions) == 7 and not any(label.endswith("_cached") for label in regions)
+    calls = _spy_spectrum(sub.s3gen.vocoder)
+    longest = model.config.stream_max_chunk_tokens  # tokens, two mel frames each: the cap's 400 frames
+    largest = vocoder_bucket(cap, 64)
+    assert cap == 2 * longest and largest == 448
+    for i, n in enumerate((longest, longest + 1, largest // 2, largest // 2 + 1)):
+        calls.clear()
+        _stream(sub, model._chunk_policy(), n, rid=f"r{i}", regions=regions)
+        # inside the largest bucket a replay of it, past it the eager vocoder at its own length
+        assert calls == ([(largest, True, False)] if 2 * n <= largest else [(2 * n, False, False)])
+    assert sum(runner.calls for runner in regions.values()) == 3
 
 
 def test_s3gen_solves_go_through_the_solver_when_enabled():

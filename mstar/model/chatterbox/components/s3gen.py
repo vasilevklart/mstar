@@ -21,7 +21,7 @@ Frame bookkeeping a caller must respect:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass
 
 import torch
@@ -30,7 +30,7 @@ from torch import nn
 from mstar.model.chatterbox.components.audio_frontend import kaldi_fbank_80
 from mstar.model.chatterbox.components.s3gen_cfm import CausalConditionalCFM, ConditionalDecoder
 from mstar.model.chatterbox.components.s3gen_flow import FlowTokenEncoder
-from mstar.model.chatterbox.components.s3gen_graphs import EncoderGraphs, SolveGraphs, VocoderGraphs
+from mstar.model.chatterbox.components.s3gen_graphs import EncoderGraphs, SolveGraphs
 from mstar.model.chatterbox.components.s3gen_hift import HiFTGenerator, HiFTNoise
 from mstar.model.chatterbox.components.s3gen_xvector import CAMPPlus
 from mstar.model.chatterbox.config import S3GenConfig
@@ -82,10 +82,9 @@ class S3Gen(nn.Module):
             config.cfm, ConditionalDecoder(config.estimator, meanflow=config.meanflow),
         )
         self.vocoder = HiFTGenerator(config.hift)
-        # optional CUDA-graph replay of the solve, the encoder and the vocoder (``enable_graphs``)
+        # optional CUDA-graph replay of the solve and the encoder (``enable_graphs``)
         self.solver: SolveGraphs | None = None
         self.encoder_graphs: EncoderGraphs | None = None
-        self.vocoder_graphs: VocoderGraphs | None = None
 
         n_trim = config.trim_fade_frames
         trim_fade = torch.zeros(2 * n_trim)
@@ -121,18 +120,16 @@ class S3Gen(nn.Module):
 
     def enable_graphs(
         self, rows: Sequence[int] = (1, 2, 4, 8), max_graphs: int = 64, *,
-        stages: Sequence[str] = ("solve", "encoder", "vocoder"), token_bucket: int = 32,
+        stages: Sequence[str] = ("solve", "encoder"), token_bucket: int = 32,
     ) -> "SolveGraphs | None":
-        """Replay the flow solve (one graph per rows x frames x steps), the
-        token encoder (per rows x token bucket) and the vocoder (per exact
-        length) from CUDA graphs; ``stages`` picks which."""
+        """Replay the flow solve (one graph per rows x frames x steps) and the
+        token encoder (per rows x token bucket) from CUDA graphs; ``stages``
+        picks which. The vocoder's graphs are the S3Gen node's piecewise
+        regions, which ``vocode`` replays through its ``spectrum``."""
         self.solver = SolveGraphs(self.solve, rows=rows, max_graphs=max_graphs) if "solve" in stages else None
         self.encoder_graphs = (
             EncoderGraphs(self.flow_encoder, rows=rows, token_bucket=token_bucket, max_graphs=max_graphs)
             if "encoder" in stages else None
-        )
-        self.vocoder_graphs = (
-            VocoderGraphs(self.vocoder.spectrum, max_graphs=2 * max_graphs) if "vocoder" in stages else None
         )
         return self.solver
 
@@ -303,6 +300,7 @@ class S3Gen(nn.Module):
         noise: HiFTNoise | None = None,
         cache_source: torch.Tensor | None = None,
         fade_in: bool = True,
+        spectrum: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``[B, 80, T]`` mel -> (waveform ``[B, 480T]``, harmonic source ``[B, 1, 480T]``).
 
@@ -311,15 +309,14 @@ class S3Gen(nn.Module):
         (reference ``HiFTGenerator.inference(cache_source=...)``). ``fade_in``
         applies the utterance-head trim/fade and belongs on the first chunk only.
         ``noise`` is the excitation's draws, taken from ``generator`` when not given.
+        ``spectrum`` runs in place of the vocoder's own (``HiFTGenerator.spectrum``,
+        everything but the inverse STFT), as the S3Gen node's captured regions do.
         """
         mel = mel.to(self.dtype)
         if noise is None:
             noise = self.vocoder.draw_noise(mel, generator)
-        if self.vocoder_graphs is not None:
-            magnitude, phase, source = self.vocoder_graphs(mel, noise.phase, noise.harmonic, cache_source)
-            wav = self.vocoder.waveform(magnitude, phase)
-        else:
-            wav, source = self.vocoder.vocode(mel, cache_source=cache_source, noise=noise)
+        magnitude, phase, source = (spectrum or self.vocoder.spectrum)(mel, noise.phase, noise.harmonic, cache_source)
+        wav = self.vocoder.waveform(magnitude, phase)
         if fade_in:
             n = self.trim_fade.shape[0]
             wav[:, :n] = wav[:, :n] * self.trim_fade

@@ -1,4 +1,4 @@
-"""CUDA-graph replay of S3Gen's stages: the flow solve, the flow encoder and the vocoder.
+"""CUDA-graph replay of S3Gen's flow solve and flow encoder, and the vocoder's frame buckets.
 
 The flow-matching estimator is 56 small transformer blocks of width 256 over
 a few hundred mel frames. One Euler step launches several hundred kernels of
@@ -15,7 +15,12 @@ concurrently and every static input and output stays allocated, so no replay
 can write into another graph's memory), and an eager fallback off the GPU
 or after a failed capture. The subclasses decide the shape key: the solve
 pads request rows to a captured row count, the encoder pads rows and tokens
-to a bucket, the vocoder runs one request at its exact length.
+to a bucket.
+
+The vocoder's graphs are the engine's: the S3Gen node's piecewise regions, one
+per frame bucket (``S3GenSubmodule.get_piecewise_accelerator_graph_configs``),
+which the capture plan sizes beside every other graph. Its buckets are
+``vocoder_bucket``'s.
 """
 
 from __future__ import annotations
@@ -61,17 +66,12 @@ class ShapeGraphs:
     tensors to a captured shape (``pad``) and cut the result back (``trim``).
     """
 
-    def __init__(self, fn: Callable[[Tensors, tuple], Output], *, max_graphs: int = 64, capture_after: int = 1):
+    def __init__(self, fn: Callable[[Tensors, tuple], Output], *, max_graphs: int = 64):
         self._fn = fn
         self.max_graphs = int(max_graphs)
-        # a shape is captured on its ``capture_after``-th use: 1 captures at
-        # once, 2 leaves shapes that never recur (an utterance's last chunk
-        # has its own length) to the eager path instead of paying a capture
-        # for a graph nobody replays
-        self.capture_after = max(1, int(capture_after))
-        self._seen: dict[tuple, int] = {}
         self._graphs: OrderedDict[tuple, _CapturedGraph] = OrderedDict()
         self._graph_pool = None
+        self._device: torch.device | None = None  # the graphs', once one is captured
         self.captures = 0
         self.replays = 0
         self.disabled = False
@@ -108,27 +108,32 @@ class ShapeGraphs:
         key = self.key_of(padded, extra)
         entry = self._graphs.get(key)
         if entry is None:
-            if self.capture_after > 1:
-                seen = self._seen.get(key, 0) + 1
-                self._seen[key] = seen
-                if seen < self.capture_after:
-                    return self._fn(tensors, extra)
-                del self._seen[key]
             try:
                 entry = self._capture(key, padded, extra)
             except Exception:
                 logger.warning("%s: capturing shape %s failed; running eagerly from now on",
                                type(self).__name__, key, exc_info=True)
-                self.disabled = True
+                self._give_up()
                 return self._fn(tensors, extra)
         else:
             self._graphs.move_to_end(key)
             self._load(entry, padded)
         entry.graph.replay()
         self.replays += 1
-        return self.trim(_clone(entry.output), tensors)
+        # trimmed first: a short call on a long bucket copies only its own part
+        return _clone(self.trim(entry.output, tensors))
 
     # -- internals -----------------------------------------------------------
+
+    def _give_up(self) -> None:
+        """Every call runs eagerly from now on, so the graphs captured so far,
+        which would never replay, give back their memory, once any replay
+        still reading their buffers is done."""
+        self.disabled = True
+        if self._graphs and self._device is not None:
+            torch.accelerator.synchronize(self._device)
+        self._graphs.clear()
+        self._graph_pool = None
 
     @staticmethod
     def _capturable(tensors: Tensors) -> bool:
@@ -160,6 +165,7 @@ class ShapeGraphs:
         allocator and stream state."""
         backend = DeviceCapability.of(device).graph_backend
         index = device.index if device.index is not None else torch.accelerator.current_device_index()
+        self._device = torch.device(device.type, index)
         with torch.accelerator.device_index(index):
             if self._graph_pool is None:
                 self._graph_pool = backend.graph_pool_handle()
@@ -309,32 +315,15 @@ class EncoderGraphs(ShapeGraphs):
         return self.run({"tokens": tokens, "lens": lens})
 
 
-class VocoderGraphs(ShapeGraphs):
-    """One graph per exact ``(frames, with cache)`` for the HiFT vocoder up to
-    its output spectrum (``HiFTGenerator.spectrum``); the inverse STFT runs
-    eagerly behind the replay because ``torch.istft`` synchronises.
+def vocoder_frame_step(step: int) -> int:
+    """``step`` as the vocoder's frame bucket (``s3gen_vocoder_frame_bucket``):
+    a power of two."""
+    if step < 1 or step & (step - 1):
+        raise ValueError(f"the vocoder's frame bucket {step} must be a power of two")
+    return int(step)
 
-    The vocoder runs one request at a time behind its own excitation cache,
-    so nothing is padded: the mel's frame count and whether a cache is
-    present make the key. The excitation noise is drawn outside (see
-    ``HiFTGenerator.draw_noise``) and comes in as a tensor input.
-    """
 
-    def __init__(
-        self, spectrum: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]], *, max_graphs: int = 128,
-        capture_after: int = 2,
-    ):
-        def fn(tensors: Tensors, extra: tuple) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            return tuple(spectrum(tensors["mel"], tensors["phase"], tensors["harmonic"], tensors.get("cache")))
-
-        # the ramp's chunk lengths recur across requests and get captured on
-        # their second use; a final chunk's length is usually unique and stays eager
-        super().__init__(fn, max_graphs=max_graphs, capture_after=capture_after)
-
-    def __call__(
-        self, mel: torch.Tensor, phase: torch.Tensor, harmonic: torch.Tensor, cache: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        tensors = {"mel": mel, "phase": phase, "harmonic": harmonic}
-        if cache is not None and cache.shape[-1] > 0:
-            tensors["cache"] = cache
-        return self.run(tensors)
+def vocoder_bucket(frames: int, step: int) -> int:
+    """The padded frame count a ``frames``-frame vocoder call replays at: the
+    next multiple of ``step``."""
+    return -(-frames // step) * step

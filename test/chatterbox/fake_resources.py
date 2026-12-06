@@ -40,7 +40,7 @@ from mstar.model.chatterbox.config import (
     T3_SAMPLER,
     ChatterboxConfig,
 )
-from mstar.model.submodule_base import NodeInputs, engine_step
+from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs, engine_step
 
 
 def _llama3_inv_freq(
@@ -338,19 +338,21 @@ class FakeS3GenStream:
         return s3gen_step(self.sub, prepared)
 
 
-def s3gen_step(sub, prepared: dict) -> dict:
+def s3gen_step(sub, prepared: dict, regions: dict | None = None) -> dict:
     """One step of the S3Gen node ``sub``, its stream bound to a `_FakeStreamPool`, over ``prepared``, by rid handle,
-    as the engine drives it: declared, the Value read and written, the host fields committed. Each row's PCM."""
+    as the engine drives it: declared, the Value read and written, the host fields committed, with the node's
+    captured ``regions`` (none: an eager node). Each row's PCM."""
     rids, inputs = list(prepared), list(prepared.values())
     step = engine_step(sub, graph_walk="s3gen_chunk", request_ids=rids, inputs=inputs)
     step.set_ctx(StepContext(request_ids=rids, graph_walk="s3gen_chunk", slot=None, capture=False))
     sub.stream._pool.rows = tuple(rids)
     step.begin_calls()
-    packed = sub.preprocess("s3gen_chunk", None, inputs)
+    engine = ModelInputsFromEngine(request_ids=rids, per_request_info={}, piecewise_runners=regions or {}, step=step)
+    packed = sub.preprocess("s3gen_chunk", engine, inputs)
     if len(rids) > 1:
-        out = sub.forward_batched("s3gen_chunk", None, **packed)
+        out = sub.forward_batched("s3gen_chunk", engine, **packed)
     else:
-        out = {rids[0]: sub.forward("s3gen_chunk", None, **packed)}
+        out = {rids[0]: sub.forward("s3gen_chunk", engine, **packed)}
     step.check_calls()
     step.commit_calls()
     step.end_calls()

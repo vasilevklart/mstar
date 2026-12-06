@@ -17,7 +17,7 @@ import functools
 import logging
 import math
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,6 +30,10 @@ from mstar.engine.accelerator_graph_config import (
     AcceleratorGraphConfig,
     BatchedAcceleratorGraphConfig,
     PackedAcceleratorGraphConfig,
+    PiecewiseAcceleratorGraphConfig,
+    PiecewiseBatchedConfig,
+    PiecewiseCallInputs,
+    PiecewiseCaptureShape,
 )
 from mstar.engine.engine import ExecutingBatch
 from mstar.engine.state import (
@@ -519,6 +523,11 @@ def max_reference_tokens(config: ChatterboxConfig) -> int:
     return min(tokens, wav24 // config.s3gen.mel.hop_size // config.s3gen.token_mel_ratio)
 
 
+def vocoder_region(frames: int, cached: bool) -> str:
+    """The S3Gen node's vocoder region for a ``frames`` bucket, with or without the held-back excitation."""
+    return f"vocode_F{frames}{'_cached' if cached else ''}"
+
+
 @dataclass
 class _ChunkPlan:
     """What one request needs from the current step, planned with every draw
@@ -555,13 +564,23 @@ class S3GenSubmodule(NodeSubmodule):
     The reference conditioning (prompt tokens, prompt mel, x-vector) comes
     from the checkpoint's built-in voice or from the request's reference clip,
     computed on first use and cached per voice.
+
+    The vocoder replays a piecewise region per ``vocoder_buckets`` entry,
+    ``(frames, with the held-back excitation)``: HiFT up to its output
+    spectrum (``HiFTGenerator.spectrum``), the call's mel and excitation
+    padded to the bucket and masked past its frames, so the trimmed result is
+    the exact-length call's (to float rounding) and an utterance's last chunk,
+    whose length is its own, replays too. The engine's capture plan sizes and
+    captures them at startup beside every other graph. A call no captured
+    region holds (past the longest bucket, left out of the plan, or on a
+    device without graphs) runs the vocoder eagerly at its own length.
     """
 
     disable_torch_compile = True
 
     def __init__(
         self, s3gen: nn.Module, s3_tokenizer: nn.Module, config: ChatterboxConfig,
-        builtin_voice, watermarker=None,
+        builtin_voice, watermarker=None, vocoder_buckets: Sequence[tuple[int, bool]] = (),
     ):
         super().__init__()
         self.s3gen = s3gen
@@ -569,6 +588,8 @@ class S3GenSubmodule(NodeSubmodule):
         self.config = config
         self.builtin_voice = builtin_voice
         self.watermarker = watermarker
+        # smallest first, the order a call takes the first that holds it in
+        self.vocoder_buckets = sorted((int(frames), bool(cached)) for frames, cached in vocoder_buckets)
         self.cache = VoiceCache(config.voice_cache_size)
         s3 = config.s3gen
         self.frames_per_token = s3.token_mel_ratio
@@ -749,14 +770,17 @@ class S3GenSubmodule(NodeSubmodule):
         )
         return plan
 
-    def _emit_chunk(self, plan: _ChunkPlan, mel: torch.Tensor, held: dict[str, torch.Tensor], i: int) -> torch.Tensor:
+    def _emit_chunk(
+        self, plan: _ChunkPlan, mel: torch.Tensor, held: dict[str, torch.Tensor], i: int, runners: Mapping[str, Any],
+    ) -> torch.Tensor:
         """Vocode the frames the flow solve added, continuing the vocoder's
-        held-back tail in row ``i`` of ``held``, and return the waveform to emit now."""
+        held-back tail in row ``i`` of ``held``, and return the waveform to emit
+        now. ``runners`` are the node's captured regions."""
         new_mel = mel[:, :, (plan.token_offset - plan.window_start) * self.frames_per_token:]
         mel_in = new_mel if plan.first else torch.cat([held["hift_mel"][i : i + 1], new_mel], dim=2)
         wav, source = self.s3gen.vocode(
             mel_in, noise=plan.vocoder_noise, cache_source=None if plan.first else held["hift_source"][i : i + 1],
-            fade_in=plan.first,
+            fade_in=plan.first, spectrum=functools.partial(self._vocoder_spectrum, runners),
         )
         if not plan.first:
             n_fade = self.cache_samples
@@ -774,11 +798,12 @@ class S3GenSubmodule(NodeSubmodule):
     @torch.no_grad()
     def _solve(
         self, plans: list[_ChunkPlan], refs: list, n_timesteps: list[int], held: dict[str, torch.Tensor],
+        runners: Mapping[str, Any],
     ) -> list[torch.Tensor]:
         """Run every plan that needs the flow decoder, batched by step count,
         and return each plan's waveform (float). ``held`` is the step's rows of
         the streams' Value, which their references and vocoder tails are read
-        from and written to."""
+        from and written to; ``runners`` the node's captured regions."""
         outputs: list[torch.Tensor] = []
         rows: list[FlowRow | None] = []
         for i, (plan, ref) in enumerate(zip(plans, refs, strict=True)):
@@ -805,8 +830,87 @@ class S3GenSubmodule(NodeSubmodule):
                 [rows[i] for i in group], n_timesteps=steps, frame_bucket=self.frame_bucket,
             )
             for i, mel in zip(group, mels, strict=True):
-                outputs[i] = self._emit_chunk(plans[i], mel, held, i)
+                outputs[i] = self._emit_chunk(plans[i], mel, held, i, runners)
         return outputs
+
+    # -- the vocoder's regions -------------------------------------------------
+
+    def _vocoder_spectrum(
+        self, runners: Mapping[str, Any], mel: torch.Tensor, phase: torch.Tensor, harmonic: torch.Tensor,
+        cache: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``HiFTGenerator.spectrum`` for one call, replayed from the smallest
+        captured region that holds its frames, with or without the held-back
+        excitation as the call carries it; eagerly at its own length when none
+        does."""
+        frames = mel.shape[-1]
+        cached = cache is not None and cache.shape[-1] > 0
+        for bucket, with_cache in self.vocoder_buckets:
+            runner = runners.get(vocoder_region(bucket, with_cache))
+            if with_cache == cached and bucket >= frames and runner is not None and runner.can_run(1):
+                break
+        else:
+            return self.s3gen.vocoder.spectrum(mel, phase, harmonic, cache)
+        pad = bucket - frames
+        samples = frames * self.samples_per_frame
+        statics = {
+            "mel": nn.functional.pad(mel, (0, pad)),
+            "phase": phase,
+            "harmonic": nn.functional.pad(harmonic, (0, pad * self.samples_per_frame)),
+            "frames": torch.full((1,), frames, dtype=torch.long, device=mel.device),
+        }
+        if cached:
+            statics["cache"] = cache
+        out = runner.run(static_inputs=statics, real_bs=1)
+        spectrum_frames = samples // self.config.s3gen.hift.istft_hop_len + 1
+        return (
+            out.get_view("magnitude")[..., :spectrum_frames].clone(),
+            out.get_view("out_phase")[..., :spectrum_frames].clone(),
+            out.get_view("source")[..., :samples].clone(),
+        )
+
+    def _vocoder_capture(self, call: PiecewiseCallInputs) -> dict[str, torch.Tensor]:
+        inputs = call.static_inputs
+        magnitude, phase, source = self.s3gen.vocoder.spectrum(
+            inputs["mel"], inputs["phase"], inputs["harmonic"], inputs.get("cache"), inputs["frames"],
+        )
+        return {"magnitude": magnitude, "out_phase": phase, "source": source}
+
+    def _vocoder_static_inputs(
+        self, shape: PiecewiseCaptureShape, frames: int, cached: bool, device,
+    ) -> dict[str, torch.Tensor]:
+        hift, dtype = self.config.s3gen.hift, self.s3gen.dtype
+        harmonics = hift.nb_harmonics + 1
+        statics = {
+            "mel": torch.zeros(shape.bs, hift.in_channels, frames, dtype=dtype, device=device),
+            "phase": torch.zeros(shape.bs, harmonics, 1, dtype=dtype, device=device),
+            "harmonic": torch.zeros(shape.bs, harmonics, frames * self.samples_per_frame, dtype=dtype, device=device),
+            # the whole bucket valid until a call writes its own count
+            "frames": torch.full((shape.bs,), frames, dtype=torch.long, device=device),
+        }
+        if cached:
+            statics["cache"] = torch.zeros(shape.bs, 1, self.cache_samples, dtype=dtype, device=device)
+        return statics
+
+    def get_piecewise_accelerator_graph_configs(
+        self, device: torch.device, autocast_dtype: torch.dtype, tp_world_size: int = 1, **kwargs: Any,
+    ) -> dict[str, PiecewiseAcceleratorGraphConfig]:
+        """One region per vocoder bucket, one request each, largest first, as
+        CosyVoice3's: regions share the node's pool, and a smaller capture
+        reuses the blocks a larger one freed. The vocoder holds no engine
+        resource, so the regions declare no step."""
+        del autocast_dtype, tp_world_size, kwargs
+        return {
+            vocoder_region(frames, cached): PiecewiseBatchedConfig(
+                capture_fn=self._vocoder_capture,
+                make_static_inputs=functools.partial(
+                    self._vocoder_static_inputs, frames=frames, cached=cached, device=device,
+                ),
+                seq_len=frames,
+                capture_batch_sizes=[1],
+            )
+            for frames, cached in reversed(self.vocoder_buckets)
+        }
 
     # -- engine entry points ---------------------------------------------------
 
@@ -857,9 +961,9 @@ class S3GenSubmodule(NodeSubmodule):
         """Several requests' chunks in one step: their flow solves share a
         padded batch, the vocoder runs per request behind its own cache.
         Keyed by rid handle, which is how the engine reads the outputs back."""
-        del graph_walk, engine_inputs, kwargs
+        del graph_walk, kwargs
         held = dict(self.stream.read(0).fields)
-        wavs = self._solve(plan, ref, list(n_timesteps), held)
+        wavs = self._solve(plan, ref, list(n_timesteps), held, engine_inputs.piecewise_runners)
         self.stream.write(0, **held)
         return {
             handle: {AUDIO_CHUNK: [self._finish(wav, wm)]}
