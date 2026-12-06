@@ -16,6 +16,7 @@ The model-level tests import the engine, so they need Triton (Linux CI).
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from pathlib import Path
@@ -172,10 +173,15 @@ def processor(ckpt):
 @pytest.fixture(scope="module")
 def rope_model():
     """``get_rope_index`` is a method; only the vision config's merge size
-    is read, so a tiny random model stands in for any checkpoint."""
+    is read, so a tiny random model stands in for any checkpoint. An older
+    ``get_rope_index`` (5.2's) takes no ``mm_token_type_ids``, so the MRoPE
+    comparison skips there."""
     if not hasattr(transformers, "Qwen3_5Model"):
         pytest.skip(f"transformers {transformers.__version__} has no Qwen3_5Model")
     from transformers import Qwen3_5Config, Qwen3_5Model
+
+    if "mm_token_type_ids" not in inspect.signature(Qwen3_5Model.get_rope_index).parameters:
+        pytest.skip(f"transformers {transformers.__version__}'s get_rope_index takes no mm_token_type_ids")
 
     config = Qwen3_5Config(**tiny_config(
         {t: i for i, t in enumerate(SPECIAL_TOKENS)}, len(SPECIAL_TOKENS) + 256,
@@ -265,6 +271,7 @@ def run_both(model, processor, layout: str):
         images=[as_uint8_chw(i, truncate=True).permute(1, 2, 0).numpy() for i in images] or None,
         videos=[v for v, _ in videos] or None,
         video_metadata=[{"total_num_frames": v.shape[0], "fps": fps} for v, fps in videos] or None,
+        return_mm_token_type_ids=True,  # the default only from 5.10; get_rope_index reads them
         return_tensors="pt",
     )
     return parts, out, ref
@@ -401,10 +408,11 @@ IMAGE_MARK, VIDEO_MARK = -1.0, -2.0
 
 
 @pytest.mark.parametrize("layout", list(LAYOUTS))
-def test_vision_walk_matches_get_rope_index(model, processor, rope_model, layout):
+def test_vision_walk_matches_get_rope_index(model, processor, request, layout):
     """The schedule and the LLM's media row, against transformers: the
     spliced row's token order and its 3D positions, plus where decode
-    resumes."""
+    resumes. The positions need a ``get_rope_index`` that takes
+    ``mm_token_type_ids``; the token order is checked on any version."""
     from mstar.model.multimodal import splice_media
     from mstar.model.qwen3_5.config import KV_CACHE
     from mstar.model.qwen3_5.submodules import LLMSubmodule
@@ -435,6 +443,7 @@ def test_vision_walk_matches_get_rope_index(model, processor, rope_model, layout
     )
     assert torch.equal(spliced[:, 0], expected_row)
 
+    rope_model = request.getfixturevalue("rope_model")
     positions, _ = rope_model.get_rope_index(
         ref["input_ids"], ref["mm_token_type_ids"],
         image_grid_thw=ref.get("image_grid_thw"), video_grid_thw=ref["video_grid_thw"],
