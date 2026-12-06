@@ -448,7 +448,8 @@ def test_unset_the_chunked_kernel_captures_the_buckets_a_text_step_fills(on_plat
     manager = qwen35_manager()
     assert manager._kernels.chunked_capture
     assert qwen35_refused(manager, QWEN35_9B) == vision_4096
-    assert manager._kernels.uncapturable_prefill(4096, 1, manager._split_walk_tokens) == (
+    vision = packed(1, 4096, walk="prefill_vision", config_idx=3)
+    assert manager._kernels.uncapturable_prefill(4096, 1, manager._split_walk_bound(vision)) == (
         "a 4096-token GDN prefill bucket is past the chunked kernel's captured bound of 2048, the longest bucket "
         "a mixed step's walks replay (linear_attn.max_captured_prefill_tokens)"
     )
@@ -491,6 +492,42 @@ def test_unset_the_chunked_kernel_captures_the_buckets_a_text_step_fills(on_plat
     assert qwen35_refused(qwen35_manager(max_captured_prefill_tokens=1024), QWEN35_9B) == {
         bucket for bucket in qwen35_buckets(QWEN35_9B) if bucket[2] > 1024
     }
+
+
+def test_the_chunked_bound_of_a_bucket_is_its_own_runners(on_platform, aiter_installed):
+    """An answer about a bucket reads the bound of the runner that gave it, so it never depends on the order the
+    runners give their buckets or ask: a runner with no split walk's bucket (a piecewise region's) keeps 512, and
+    the whole-forward runner's text buckets 2048, either way round. A bucket no runner gave keeps 512."""
+    on_platform(_Mi300x())
+    text = [packed(16, n, walk="mixed", config_idx=2) for n in (1024, 2048, 4096)]
+    region = [packed(1, n, walk="blocks", config_idx=None) for n in (512, 1024)]
+    for first, second in ((text, region), (region, text)):
+        manager = qwen35_manager()
+        manager.note_capture_buckets(first, lambda spec: QWEN35_STEP_TOKENS)
+        manager.note_capture_buckets(second, lambda spec: QWEN35_STEP_TOKENS)
+        assert [captures(manager, spec) for spec in text] == [True, True, False]
+        assert [captures(manager, spec) for spec in region] == [True, False]
+    assert not captures(qwen35_manager(), packed(16, 1024, walk="mixed", config_idx=2))
+
+
+def test_a_split_walks_step_bound_counts_input_tokens(on_platform, aiter_installed):
+    """A capture whose plan carries each input token several times (``total_tokens_multiplier``) keys its buckets
+    by plan tokens, while the step bound counts input tokens, as its ladder does (`apply_token_ladders`): a step of
+    2048 tokens replays the bucket of the 2048 rung, 4096 plan tokens at 2 a token, so that bucket captures."""
+    on_platform(_Mi300x())
+    config = PackedAcceleratorGraphConfig(
+        capture_graph_walk="mixed", capture_token_lengths=[1024, 2048, 4096], make_node_input=None,
+        total_tokens_multiplier=2,
+    )
+    ladder = [
+        CGSlotSpec(BucketKey(graph_walk="mixed", bs=16, num_tokens=tokens), 0, config, 2)
+        for tokens in config.get_total_tokens(16)
+    ]
+    assert [spec.num_tokens for spec in ladder] == [2048, 4096, 8192]
+    manager = qwen35_manager()
+    manager.note_capture_buckets(ladder, lambda spec: QWEN35_STEP_TOKENS)
+    assert manager._split_walk_bound(ladder[0]) == 4096
+    assert [captures(manager, spec) for spec in ladder] == [True, True, False]
 
 
 def test_the_qwen35_captures_here_are_the_models():
@@ -560,7 +597,7 @@ def test_qwen35s_own_step_budget_bounds_the_chunked_capture(on_platform, aiter_i
         assert qwen35_refused(manager, ladders, steps) == {
             bucket for bucket in qwen35_buckets(ladders) if bucket[2] > QWEN35_STEP_TOKENS
         }
-        assert manager._split_walk_tokens == QWEN35_STEP_TOKENS
+        assert set(manager._split_walk_tokens.values()) == {QWEN35_STEP_TOKENS}
 
 
 def test_a_captured_bucket_of_more_rows_than_the_pools_state_takes_the_sequential_kernel(

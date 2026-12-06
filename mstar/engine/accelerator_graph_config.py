@@ -318,6 +318,13 @@ def _trim(ladder: list[int], tokens: int | None, at_least: int = 0) -> list[int]
     return rungs[:held + 1]
 
 
+def held_rung(ladder: list[int], tokens: int | None) -> int:
+    """The rung `apply_token_ladders` trims ``ladder`` to for steps of at most
+    ``tokens``: its first that holds them, or its longest (``tokens`` None, or
+    past every rung)."""
+    return _trim(ladder, tokens)[-1]
+
+
 def replayed_step_tokens(
     config: AcceleratorGraphConfig, step_tokens: Callable[[str, int], int | None],
     batch_sizes: Callable[[AcceleratorGraphConfig], list[int]],

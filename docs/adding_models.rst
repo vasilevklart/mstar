@@ -3422,9 +3422,10 @@ that a misspelled setting is never silently ignored:
    * - ``LinearAttnSpec``
      - ``backend`` (``auto`` / ``flashinfer`` / ``aiter``; ``auto`` is the platform's
        default), ``max_captured_prefill_tokens`` (AITER only: the largest prefill
-       capture bucket, for both kernels; larger buckets run eagerly. Unset: the longest
-       bucket of a mixed step's walks where the chunked kernel serves a bucket, 512 where
-       the sequential one does)
+       capture bucket, for both kernels; larger buckets run eagerly. Unset: where the
+       chunked kernel serves a bucket, the longest bucket a step of a mixed step's walks
+       replays (the step budget's, or with chunking off the ladder's longest), never under
+       512; 512 where the sequential one does or no mixed step is captured)
    * - ``SeqShardSpec``
      - ``min_tokens``, ``exchange`` (``auto`` / ``none`` / ``ulysses`` / ``all_gather`` /
        ``ring``; see **Sequence and context parallelism** below)
