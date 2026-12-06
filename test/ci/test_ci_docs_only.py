@@ -1,4 +1,4 @@
-"""CI cancels a pull request's older run on a new push, and a docs-only pull request skips the heavy jobs.
+"""CI runs on every pull request, cancels its older run on a new push, and a docs-only one skips the heavy jobs.
 
 The changes job decides docs-only; the CPU, Rust and Dynamo jobs run unless it said so,
 and the required checks "CPU Core" and "rust-transport" pass a docs-only skip and nothing
@@ -27,6 +27,15 @@ def step(job, name):
 def run_bash(script, env, cwd=None):
     return subprocess.run(["bash", "-e", "-c", script], cwd=cwd, env={**os.environ, **env},
                           capture_output=True, text=True, check=False)
+
+
+class TestTriggers(unittest.TestCase):
+    def test_every_pull_request_runs_whatever_its_base(self):
+        triggers = WORKFLOW[True]  # PyYAML reads the bare key `on` as True
+        self.assertEqual(set(triggers), {"pull_request", "push", "merge_group"})
+        filters = {"branches", "branches-ignore", "paths", "paths-ignore"} & set(triggers["pull_request"] or {})
+        self.assertEqual(filters, set(), "a filtered-out pull request gets no CI at all")
+        self.assertEqual(triggers["push"], {"branches": ["main"]})
 
 
 class TestConcurrency(unittest.TestCase):

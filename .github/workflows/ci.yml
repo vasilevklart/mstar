@@ -1,7 +1,9 @@
 name: CI
 on:
+  # Every pull request, whatever its base. One into another PR's branch outside
+  # a GitHub stack is reviewed and merged there, so this run is its only CI
+  # before it is merged.
   pull_request:
-    branches: [main]
   # Every commit on main is tested too, including merges that skip the queue
   # (an admin can bypass it).
   push:

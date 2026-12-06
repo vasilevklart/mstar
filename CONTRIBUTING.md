@@ -138,8 +138,8 @@ the dynamic loader. The local Rust check configures `LD_LIBRARY_PATH` for it.
 The **CPU Core** job runs every test module under the directories in
 `CPU_TEST_PATHS` ([scripts/ci/select_cpu_tests.py](scripts/ci/select_cpu_tests.py)):
 `test/modular/`, `test/distributed/`, the model-local `mstar/model/*/tests/`
-and a few more, on a GitHub-hosted Ubuntu runner whenever a PR targeting `main`
-is opened, updated or reopened. It runs as four shards on four runners, "CPU Core 1/4"
+and a few more, on a GitHub-hosted Ubuntu runner whenever a PR is opened, updated
+or reopened, whatever its base. It runs as four shards on four runners, "CPU Core 1/4"
 to "CPU Core 4/4", each split over the runner's 4 cores with pytest-xdist; a test
 file goes whole to one shard, where its seconds in CI even the shards out, or by a
 stable hash of its path while it has none
