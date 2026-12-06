@@ -74,7 +74,8 @@ variable is the smaller of 32 and the number of CPUs the worker may use, so eigh
 workers on one host keep eight sidecars and up to 256 compile processes. Lowering it keeps
 fewer, and doesn't change any compile-cache key. With
 ``TORCHINDUCTOR_FX_COMPILE_MODE=subprocess``, Inductor compiles in a child process whose
-own pool still retires; M* warns when it is set.
+own pool still retires; M* warns when it is set, unless
+``TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL=0`` turns that retire off.
 
 Core design principles
 ----------------------

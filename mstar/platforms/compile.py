@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import functools
 import logging
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -48,15 +49,19 @@ def install_inductor_fixes(compile_pool: bool) -> None:
     """Both process-wide Inductor fixes, before the process's first compile: split scans kept in
     their workspace, and with ``compile_pool`` the compile pool built without its idle retire
     (`start_compile_pool`). `EngineManager.build` calls it before it loads a node, since a
-    submodule can compile at load (klein warms its VAE decode), and so does a test session, once,
-    and a spawned test rank that compiles. Each fix is installed once per process, however often
-    this is called."""
+    submodule can compile at load (klein warms its VAE decode), `Engine.load_model` for an engine
+    built without one, a test session once, and a spawned test rank that compiles. It may be
+    called any number of times: the split scans are kept once per process, and the pool is built
+    only where torch holds none, as after a fork or `shutdown_compile_workers`."""
     keep_split_scans_in_their_workspace()
     if compile_pool:
         start_compile_pool()
 
 
-@functools.cache
+# the pools `start_compile_pool` has checked, so each is warned of once however often it runs
+_checked_pools: weakref.WeakSet = weakref.WeakSet()
+
+
 def start_compile_pool() -> None:
     """Build Inductor's compile pool without its idle retire, before the process's first compile.
 
@@ -74,9 +79,12 @@ def start_compile_pool() -> None:
 
     The pool reads ``quiesce_async_compile_pool`` once, when it is built, so the setting is
     patched only around the build: as a config value it is part of every graph's cache key. The
-    first caller builds the one pool, so this must run before anything compiles. It warns when the
-    pool still retires, which happens if one was built first or the setting is forced from the
-    environment, and when another process compiles the graphs (`_warn_on_a_compile_subprocess`).
+    first caller builds the pool torch keeps, so this must run before anything compiles. Torch
+    drops its pool after a fork and in ``shutdown_compile_workers``, and builds another at the
+    next compile, so this is not done once per process: each call builds one where torch holds
+    none. It warns, once a pool, when the pool still retires, which happens if one was built first
+    or the setting is forced from the environment, and when another process compiles the graphs
+    (`_warn_on_a_compile_subprocess`).
     """
     import torch._inductor.config as inductor_config
     from torch._inductor.async_compile import AsyncCompile
@@ -86,8 +94,11 @@ def start_compile_pool() -> None:
         AsyncCompile.warm_pool()
     if not AsyncCompile.process_pool.cache_info().currsize:
         return  # one compile thread: no pool, nor in a compile subprocess, which decides it alike
-    _warn_on_a_compile_subprocess()
     pool = AsyncCompile.process_pool()
+    if pool in _checked_pools:
+        return
+    _checked_pools.add(pool)
+    _warn_on_a_compile_subprocess()
     if isinstance(pool, SubprocPool) and pool.timer is not None:
         logger.warning(
             "Inductor's compile pool retires after a minute without a compile, and a compile after "
@@ -99,15 +110,31 @@ def start_compile_pool() -> None:
 
 def _warn_on_a_compile_subprocess() -> None:
     """With ``TORCHINDUCTOR_FX_COMPILE_MODE=subprocess`` a child process compiles each graph, and
-    it builds a compile pool of its own from the config this process sends it, where the retire
-    is on: the patch around this process's build doesn't reach it. Turning the retire off in the
-    config this process keeps would move every graph's cache key, and an environment variable
-    set for the child would reach every process this one starts, so this only says so."""
+    it builds a compile pool of its own under the config this process keeps, so the retire is on
+    there unless it is off here: the patch around this process's build doesn't reach it.
+
+    The child's pool could be built under the same patch only by code that runs in the child
+    before its first graph, and torch 2.10 runs none of a caller's there. The child is a
+    ``SubprocPool(1, kind=SubprocKind.SPAWN)``, with the default pickler and no initializer
+    (``compile_fx_subproc.py`` lines 50-62); its sidecar and worker run only torch's own setup
+    and ``_async_compile_initializer`` before the jobs (``compile_worker/__main__.py`` lines
+    68-74, ``subproc_pool.py`` lines 437-446); and its job is ``_run_in_child_subprocess``, which
+    applies this process's config and compiles (``compile_fx_subproc.py`` lines 46-48 and 87-92,
+    ``compile_fx_ext.py`` lines 529-548). Turning the retire off in the config this process keeps
+    would move every graph's cache key. ``TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL=0`` set only
+    while torch starts the child (it builds that pool once and copies this process's environment
+    into it) would reach the child alone, but it means building torch's private pool from here,
+    with ``os.environ`` changed under every other thread of the process, so this only says so."""
+    import torch._inductor.config as inductor_config
+
     try:
         from torch._inductor import compile_fx
     except ImportError:  # then Inductor compiles nothing here either
         return
-    if getattr(getattr(compile_fx, "fx_compile_mode", None), "name", None) == "SUBPROCESS":
+    if (
+        getattr(getattr(compile_fx, "fx_compile_mode", None), "name", None) == "SUBPROCESS"
+        and inductor_config.quiesce_async_compile_pool  # the child's, from this process's config
+    ):
         logger.warning(
             "TORCHINDUCTOR_FX_COMPILE_MODE has Inductor compile in a child process, whose compile "
             "pool still retires after a minute without a compile, so a compile after that can hang "

@@ -99,7 +99,11 @@ from mstar.model.submodule_base import (
     StopPolicy,
     engine_step,
 )
-from mstar.platforms.compile import with_inductor_overrides
+from mstar.platforms.compile import (
+    install_inductor_fixes,
+    keep_split_scans_in_their_workspace,
+    with_inductor_overrides,
+)
 from mstar.profile.worker import ExecTimings
 from mstar.utils import knobs
 from mstar.utils.client_errors import client_error_text
@@ -705,6 +709,8 @@ class Engine:
         assert gpu_memory_fraction is None or 0 < gpu_memory_fraction <= 1, (
             f"gpu_memory_fraction is a fraction of the device, got {gpu_memory_fraction}"
         )
+        # before the first forward, which is when every engine- and model-owned torch.compile compiles and tunes
+        keep_split_scans_in_their_workspace()
         self._device = None
         self._device_capability = device_capability
         # nodes whose steps run beside the worker's chain (``EngineManager.build``)
@@ -780,6 +786,8 @@ class Engine:
         self._device = device
         if self._device_capability is None or self._device_capability.device != device:
             self._device_capability = DeviceCapability.of(device)
+        # an engine built without `EngineManager.build`, which installs them before its nodes load
+        install_inductor_fixes(compile_pool=self._device_capability.is_available)
         self._enable_nvtx = nvtx_enabled(self._enable_nvtx, device)
 
         node_names = set(submodules.keys())

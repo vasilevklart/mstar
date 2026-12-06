@@ -1,6 +1,6 @@
 """Inductor's compile pool is built without its idle retire, on every Python, before anything
-compiles: `EngineManager.build` installs the fixes before it loads a node
-(``mstar.platforms.compile.start_compile_pool`` says why).
+compiles: `EngineManager.build` installs the fixes before it loads a node, and `Engine.load_model`
+for an engine built alone (``mstar.platforms.compile.start_compile_pool`` says why).
 
 The pool checks run a real sidecar in a fresh process of their own, since torch keeps the first
 pool a process builds and the session has installed the fixes in this one already."""
@@ -15,10 +15,13 @@ import pytest
 from mstar.platforms import compile as compile_mod
 
 FORCE = "TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL"
+# what the pool and its warnings depend on, at torch's defaults (a SubprocPool, graphs compiled in
+# this process) unless a test sets them
+PINNED = (FORCE, "TORCHINDUCTOR_FX_COMPILE_MODE", "TORCHINDUCTOR_WORKER_START")
 
 
 def _run(code: str, env: dict[str, str] | None = None, timeout: float = 90) -> None:
-    base = {k: v for k, v in os.environ.items() if k != FORCE}  # unforced unless a test forces it
+    base = {k: v for k, v in os.environ.items() if k not in PINNED}
     proc = subprocess.Popen(
         [sys.executable, "-c", code], start_new_session=True,
         env={**base, "TORCHINDUCTOR_COMPILE_THREADS": "4", **(env or {})},
@@ -70,11 +73,38 @@ logging.getLogger(compile_mod.__name__).addHandler(handler)
 if {built_first}:
     AsyncCompile.warm_pool()  # something compiled first
 compile_mod.start_compile_pool()
+compile_mod.start_compile_pool()  # as the engine manager and then the engine do
 assert AsyncCompile.process_pool.cache_info().currsize == 1, "no pool"
 assert (AsyncCompile.process_pool().timer is not None) is {retires}, "the pool's retire"
-assert any("retires after a minute" in r.getMessage() for r in records) is {retires}, records
+said = [r.getMessage() for r in records if "retires after a minute" in r.getMessage()]
+assert len(said) == {int(retires)}, records  # once a pool
 os._exit(0)
 """, env=None if forced is None else {FORCE: forced})
+
+
+@pytest.mark.parametrize("dropped_by", ["shutdown", "fork"])
+def test_a_pool_torch_drops_is_built_again_without_the_retire(dropped_by):
+    # torch drops its pool in shutdown_compile_workers and in a forked child, and builds another,
+    # with the retire, at the next compile unless the fixes are installed again there
+    _run(f"""
+import os
+from torch._inductor.async_compile import AsyncCompile, shutdown_compile_workers
+from mstar.platforms import compile as compile_mod
+
+compile_mod.install_inductor_fixes(compile_pool=True)
+first = AsyncCompile.process_pool()
+if {dropped_by!r} == "shutdown":
+    shutdown_compile_workers()
+elif os.fork():
+    _, status = os.wait()
+    os._exit(os.waitstatus_to_exitcode(status))
+assert AsyncCompile.process_pool.cache_info().currsize == 0, "torch kept its pool"
+compile_mod.install_inductor_fixes(compile_pool=True)
+assert AsyncCompile.process_pool.cache_info().currsize == 1, "no pool"
+second = AsyncCompile.process_pool()
+assert second is not first and second.timer is None, "the pool built again retires"
+os._exit(0)
+""")
 
 
 @pytest.mark.parametrize("available", [True, False])
@@ -114,6 +144,30 @@ raise SystemExit("the node never loaded")
 """)
 
 
+@pytest.mark.parametrize("available", [True, False])
+def test_an_engine_built_alone_installs_the_fixes(available):
+    # outside EngineManager.build and the session's fixture: split scans as it is built, the pool as it loads
+    _run(f"""
+import os
+import torch
+from torch._inductor.async_compile import AsyncCompile
+from torch._inductor.runtime.coordinate_descent_tuner import CoordescTuner
+from mstar.distributed.communication import WorkerParallelGroups
+from mstar.engine.engine import Engine
+from mstar.utils.device import DeviceCapability
+
+tuned = CoordescTuner.value_too_small
+engine = Engine(graph_runtime=None)
+assert CoordescTuner.value_too_small is not tuned, "split scans unguarded"
+DeviceCapability.is_available = property(lambda self: {available})
+engine.load_model({{}}, [], WorkerParallelGroups(num_workers=1, global_rank=0), torch.device("cpu"), None)
+pools = AsyncCompile.process_pool.cache_info().currsize
+assert pools == {int(available)}, f"{{pools}} compile pools"
+assert not pools or AsyncCompile.process_pool().timer is None, "the pool retires"
+os._exit(0)
+""")
+
+
 @pytest.mark.parametrize("compile_pool", [True, False])
 def test_the_fixes_keep_split_scans_everywhere_and_start_the_pool_where_asked(monkeypatch, compile_pool):
     calls = []
@@ -142,11 +196,22 @@ os._exit(0)
 """, env={"TORCHINDUCTOR_COMPILE_THREADS": "1", "TORCHINDUCTOR_FX_COMPILE_MODE": "subprocess"})
 
 
-@pytest.mark.parametrize(("mode", "warns"), [("SUBPROCESS", True), ("NORMAL", False)])
-def test_a_compile_subprocess_is_named(monkeypatch, caplog, mode, warns):
-    from torch._inductor import compile_fx
+@pytest.mark.parametrize(
+    ("mode", "forced", "warns"), [("subprocess", None, True), ("subprocess", "0", False), (None, None, False)],
+    ids=["subprocess", "subprocess-retire-off", "in-process"],
+)
+def test_a_compile_subprocess_whose_pool_retires_is_named(mode, forced, warns):
+    # the child's pool takes the retire from this process's config, which the forced 0 turns off
+    _run(f"""
+import logging
+import os
+from mstar.platforms import compile as compile_mod
 
-    monkeypatch.setattr(compile_fx, "fx_compile_mode", compile_fx.FxCompileMode[mode])
-    with caplog.at_level("WARNING", logger=compile_mod.__name__):
-        compile_mod._warn_on_a_compile_subprocess()
-    assert ("compile pool still retires" in caplog.text) is warns
+records = []
+handler = logging.Handler()
+handler.emit = records.append
+logging.getLogger(compile_mod.__name__).addHandler(handler)
+compile_mod._warn_on_a_compile_subprocess()
+assert any("compile pool still retires" in r.getMessage() for r in records) is {warns}, records
+os._exit(0)
+""", env={k: v for k, v in (("TORCHINDUCTOR_FX_COMPILE_MODE", mode), (FORCE, forced)) if v is not None})
