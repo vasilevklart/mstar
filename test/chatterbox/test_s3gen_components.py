@@ -328,7 +328,8 @@ def test_graphed_solve_matches_eager_on_cuda(pair):
         rows.append(FlowRow(tokens=toks, ref=gref, finalize=final, noise=noise))
     eager = gpu.tokens_to_mel_rows(rows, n_timesteps=n_steps, frame_bucket=64)
     wav_eager = gpu.mel_to_wav(eager[0], generator=torch.Generator(device="cuda").manual_seed(8))
-    solver = gpu.enable_graphs(rows=(1, 2, 4))  # solve, encoder and vocoder graphs
+    # solve, encoder and vocoder graphs; the vocoder without options keys on exact lengths, as before buckets
+    solver = gpu.enable_graphs(rows=(1, 2, 4))
     graphed = gpu.tokens_to_mel_rows(rows, n_timesteps=n_steps, frame_bucket=64)
     again = gpu.tokens_to_mel_rows(rows, n_timesteps=n_steps, frame_bucket=64)
     assert solver.captures == 1 and solver.replays == 2  # three rows ride the 4-row graph, then replay
@@ -351,6 +352,64 @@ def test_graphed_solve_matches_eager_on_cuda(pair):
     wav_diff = (wav_eager - wav_graphed).abs().max().item()
     print(f"[{variant}] graphed vocoder vs eager: max {wav_diff:.3e}")
     assert wav_diff < 1e-3
+
+
+def _vocoder_options(variant: str) -> dict:
+    """``S3Gen.enable_graphs``'s vocoder options, as a streaming server of this
+    S3Gen runs them (``ChatterboxModel._s3gen_graph_options``), but every
+    bucket also captured without a cache, not only those a stream's first
+    chunk reaches."""
+    from mstar.model.chatterbox.chatterbox_model import vocoder_max_frames
+    from mstar.model.chatterbox.config import ChatterboxConfig
+
+    config = ChatterboxConfig.from_variant("turbo" if VARIANTS[variant][2] else "chatterbox")
+    return {
+        "vocoder_frame_bucket": config.s3gen_vocoder_frame_bucket, "vocoder_max_frames": vocoder_max_frames(config),
+        "vocoder_cache_samples": config.stream_mel_cache_frames * config.s3gen.hift.upsample_factor,
+    }
+
+
+def test_graphed_vocoder_matches_eager_on_cuda(pair):
+    """The vocoder's graphs, every bucket captured up front as a server does
+    at load, give the eager vocoder's waveform: for a whole mel, for one off
+    every bucket (65 frames) and for a short one behind a cache; no call
+    captures more. Padded, a conv may pick another algorithm, so the two agree
+    to rounding rather than bit for bit."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device")
+    import copy
+
+    from mstar.model.chatterbox.components.s3gen import FlowRow
+
+    variant, (_, mine, _, mine_ref, n_steps) = pair
+    torch.backends.cudnn.allow_tf32 = False
+    gpu = copy.deepcopy(mine).to("cuda")
+    gref = mine_ref.to("cuda")
+    tokens = _tokens(mine_ref)[0].to("cuda")
+    noise = torch.randn(1, 80, 2 * (gref.num_prompt_tokens + tokens.numel()), device="cuda",
+                        generator=torch.Generator(device="cuda").manual_seed(4))
+    mel = gpu.tokens_to_mel_rows([FlowRow(tokens=tokens, ref=gref, noise=noise)], n_timesteps=n_steps)[0]
+    options = _vocoder_options(variant)
+    step = options["vocoder_frame_bucket"]
+    cache = torch.randn(1, 1, options["vocoder_cache_samples"], device="cuda",
+                        generator=torch.Generator(device="cuda").manual_seed(5))
+    calls = [(mel, None), (mel[..., :65], None), (mel[..., :30], cache)]
+    assert step and mel.shape[-1] <= options["vocoder_max_frames"] and 65 % step and 30 % step
+
+    def vocode(m, c):
+        return gpu.vocode(m, generator=torch.Generator(device="cuda").manual_seed(8), cache_source=c)[0]
+
+    eager = [vocode(m, c) for m, c in calls]
+    gpu.enable_graphs(stages=("vocoder",), **options)
+    graphs = gpu.vocoder_graphs
+    assert gpu.warm_vocoder_graphs() == 2 * len(graphs.buckets()) == len(graphs.variants()) == graphs.captures
+    assert not graphs.failed
+    for (m, c), want in zip(calls, eager, strict=True):
+        got = vocode(m, c)
+        diff = (want - got).abs().max().item()
+        print(f"[{variant}] graphed vocoder vs eager at {m.shape[-1]} frames, cache {c is not None}: max {diff:.3e}")
+        assert got.shape == want.shape and diff < 1e-3
+    assert graphs.captures == 2 * len(graphs.buckets()) and graphs.replays == len(calls)
 
 
 def test_embed_reference_matches(pair):
