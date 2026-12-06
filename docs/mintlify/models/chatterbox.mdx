@@ -52,7 +52,7 @@ The multilingual extra installs the Japanese and Chinese preprocessing packages.
      {"file": "chatterbox_turbo_split.yaml", "gpus": 1, "name": "S3Gen apart", "layout": "S3Gen on a second worker on the same GPU, with mps: true and the same caps", "use": "More throughput at high concurrency, with a later first chunk."}]}
 ]} />
 
-The split configs help only because CUDA MPS lets the two workers' kernels overlap ([Share a GPU between workers](/serving#shared-gpu)).
+On NVIDIA, the split configs help only because CUDA MPS lets the two workers' kernels overlap ([Share a GPU between workers](/serving#shared-gpu)).
 
 ## Send a request {#request}
 
