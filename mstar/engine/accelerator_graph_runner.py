@@ -475,6 +475,14 @@ def _capture_thrown_away(
     # A capture that never ended, or any capture before torch 2.12, keeps its stream's cuBLAS
     # workspace in the pool. No real graph uses it yet.
     torch._C._cuda_clearCublasWorkspaces()
+    # That clears every thread's workspaces, this one's eager-stream workspace too (32 MiB on
+    # H200), which every warm peak leaves out as already held. Made again now, it is held when the
+    # plan reads free memory, as after any eager forward, even where a throwaway capture comes last
+    # (`size_lent_captures`' do), and serial steps (`step_threads: serial`) use it. Threaded steps
+    # make their own on the GPU thread. cuBLASLt shares it on CUDA; ROCm's hipBLASLt workspace is
+    # not made again.
+    if torch.cuda.is_initialized():
+        torch.cuda.current_blas_handle()
     torch.cuda.empty_cache()
     return None if taken is None else GraphMemory(taken, round(nodes * (executable.per_node or 0)))
 

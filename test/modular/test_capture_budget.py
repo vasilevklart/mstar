@@ -419,15 +419,17 @@ def _fails_in_capture_end(x: torch.Tensor) -> torch.Tensor:
 def test_a_throwaway_capture_frees_its_memory_pass_or_fail(forward, monkeypatch):
     """torch releases a graph's pool only for a capture that ended. One that
     failed in capture_end kept its pool, and the cuBLAS workspace the capture
-    stream took in it, for good: memory every later bucket was sized without."""
+    stream took in it, for good: memory every later bucket was sized without.
+    The eager stream keeps its workspace, which every eager step holds."""
     # a captured log record would keep the failed capture's frames, and its memory, alive
     monkeypatch.setattr(accelerator_graph_runner.logger, "disabled", True)
     device = torch.device("cuda")
     x = torch.randn(2048, 2048, device=device)
     # warmed up, as before any capture: cuBLAS can't make its handle inside one
     _succeeds(x)
-    # a failed capture drops every stream's workspace, so start with none
+    # start as a throwaway capture leaves it: the eager stream's workspace made again, no other stream's
     torch._C._cuda_clearCublasWorkspaces()
+    torch.cuda.current_blas_handle()
     torch.cuda.empty_cache()
     reserved = torch.cuda.memory_reserved(device)
 
@@ -646,6 +648,28 @@ def test_a_graph_whose_executable_memory_cannot_be_measured_is_left_unsized(monk
     )
 
     assert memory is None, "a graph whose executable memory went unmeasured must not be planned"
+
+
+def test_a_throwaway_capture_leaves_the_eager_streams_cublas_workspace_made(monkeypatch):
+    """Each throwaway capture clears every stream's cuBLAS workspace, and serial
+    steps hold the eager stream's while serving. Left cleared by the last capture
+    before the plan reads free memory (`size_lent_captures`' come right before it),
+    its 32 MiB (H200) read as free to the plan, and the first eager step after
+    capture took them past the floor."""
+    workspaces = []
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (0, 1))
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda *args, **kwargs: [])
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", lambda: workspaces.append("cleared"), raising=False)
+    monkeypatch.setattr(torch.cuda, "current_blas_handle", lambda: workspaces.append("made"))
+    monkeypatch.setattr(accelerator_graph_runner, "_graph_nodes", lambda graph: 0)
+    measured = ExecutableMemory()
+    measured.per_node = 0.0
+
+    accelerator_graph_runner._capture_thrown_away(lambda pool, keep_graph: (object(), {}), "decode", measured)
+
+    assert workspaces == ["cleared", "made"]
 
 
 def test_a_throwaway_capture_reads_its_pool_as_the_installed_torch_takes_it(monkeypatch):
