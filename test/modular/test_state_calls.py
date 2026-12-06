@@ -490,6 +490,24 @@ def test_at_last_token_reads_the_reads_resource_and_a_paged_read_reports_no_sett
              lambda: kernel_setting(h, "attn", "max_segments_per_step"))
 
 
+@pytest.mark.parametrize("capture", [False, True], ids=["eager", "capture"])
+def test_at_last_token_on_a_real_row_that_queries_nothing_is_refused(capture):
+    """Its row would take another row's last token, and sample from another request's hidden state."""
+    segments = [Segment(1, "main", TOKENS), Segment(2, "main", 0)]
+    h = _kv_handle()
+    padded = _ctx(capture=capture, rows=(1,))
+    padded.set_padded_rids((1, 2))
+    _begin(h, segments=segments, ctx=padded)
+    at_last_token(h, torch.arange(3.0))  # a row that pads the step takes any token, and the step drops its result
+    h.end_step(None)
+    _begin(h, segments=segments, ctx=_ctx(capture=capture, rows=(1, 2)))
+    if capture:
+        at_last_token(h, torch.arange(3.0))  # a capture samples for no request
+        return
+    _refused(r"Array 'kv': at_last_token on row 2, label 'main', whose segment has span 0 and so no token in this step",
+             lambda: at_last_token(h, torch.arange(3.0)))
+
+
 def test_sample_takes_the_steps_rows_padding_included():
     h = _sampler_handle()
     seen = []

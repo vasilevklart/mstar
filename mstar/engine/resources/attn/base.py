@@ -785,7 +785,7 @@ def captured_page_capacity(
 
 
 def one_token_rows(rows: int, tokens: int, force_prefill: bool) -> bool:
-    """Whether a step is the decode kernel's kind, every row querying one token: from a captured
-    bucket's shape (fixed for its graph) or an eager plan's."""
+    """Whether a captured bucket is the decode kernel's kind, every row querying one token: from its
+    shape, fixed for its graph. An eager step asks its pool, row by row (`KVPlanOutput.is_decode`)."""
     return not force_prefill and rows == tokens
 

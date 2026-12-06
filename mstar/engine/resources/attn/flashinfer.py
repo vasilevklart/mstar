@@ -455,7 +455,9 @@ class FlashInferManager(PlacedAttention):
                 num_rows = indptrs.qo_indptr.shape[0] - 1
                 wrapper = self._cg_wrapper(lease, label, num_rows, ctx.force_prefill)
             else:
-                is_decode = one_token_rows(len(indptrs.qo_indptr) - 1, int(indptrs.qo_indptr[-1]), ctx.force_prefill)
+                # the pool's own answer, row by row: as many tokens as rows isn't enough, since the decode kernel
+                # would read a [2, 0] step's second query against the next row's keys
+                is_decode = not ctx.force_prefill and kv_out.is_decode
                 wrapper = self._eager_wrapper(label, is_decode, ctx.slot)
 
             if self._placement is not None:
@@ -509,7 +511,9 @@ class FlashInferManager(PlacedAttention):
             # an eager step of one-token rows plans the decode wrapper, which
             # keeps no qo_indptr: each row is its own last token
             return hidden
-        last_token_indices = (qo_indptr_buf[1:] - 1).long()
+        # a row that queries nothing this step, which pads it (`at_last_token` refuses a real one), has no last
+        # token: one at the front would index -1, out of range
+        last_token_indices = (qo_indptr_buf[1:] - 1).clamp(min=0).long()
         return hidden.index_select(0, last_token_indices)
 
     def run(

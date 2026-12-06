@@ -625,7 +625,10 @@ def test_qwen3_5_vision_prompt_text_takes_its_embedding_delta_in_a_padded_step(t
     engine = SimpleNamespace(captured=False, request_ids=rids, resources={})
     H.plan([lora_pool], [(f"r{i}", "e", row.input_seq_len) for i, row in enumerate(rows)])
     step = engine_step(llm, "prefill_vision", rids, padded)
-    step.set_ctx(StepContext(request_ids=tuple(rids), graph_walk="prefill_vision", slot=0, capture=False))
+    # the bucket's dummy row pads the step, as the engine marks it (`set_padded_rids`)
+    ctx = StepContext(request_ids=tuple(rids[:3]), graph_walk="prefill_vision", slot=0, capture=False)
+    ctx.set_padded_rids(tuple(rids))
+    step.set_ctx(ctx)
     step.begin_calls()
     with torch.no_grad():
         llm._forward("prefill_vision", engine, **llm.preprocess("prefill_vision", engine, padded))

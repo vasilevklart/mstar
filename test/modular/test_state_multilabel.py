@@ -645,7 +645,10 @@ def test_at_last_token_over_every_row_of_one_label_takes_a_row_that_pads_the_ste
     h = _kv_handle(attn=attn)
     segments = [Segment(1, "main", 3), Segment(2, "main", 0)]
     attn.spans = [segment.span for segment in segments]
-    _begin(h, segments=segments, ctx=_ctx(rows=(1, 2)))
+    # row 2 pads the step: a real row with no token is refused (test_state_calls)
+    padded = _ctx(rows=(1,))
+    padded.set_padded_rids((1, 2))
+    _begin(h, segments=segments, ctx=padded)
     assert at_last_token(h, torch.arange(3.0)[:, None])[:, 0].tolist() == [2.0, 2.0], (
         "the padding row would not get what the plan selects for it"
     )
