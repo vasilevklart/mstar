@@ -22,7 +22,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from mstar.engine.accelerator_graph_config import PackedAcceleratorGraphConfig
+from mstar.engine.accelerator_graph_config import PackedAcceleratorGraphConfig, decode_rows_then_prompt
 from mstar.engine.resources.base import CGSlotSpec, EngineResourceInfo
 from mstar.engine.resources.linear_attn import (
     LinearAttnConfig,
@@ -110,7 +110,7 @@ def reference_row(q, k, v, a, b, a_log, dt_bias, h0, scale):
 
 
 def build(geometry=GQA, state_dtype=torch.float32, *, max_slots=MAX_SLOTS,
-          compute_dtype=torch.bfloat16, **config):
+          compute_dtype=torch.bfloat16, max_rows_in_combined=None, **config):
     spec = RecurrentStateSpec(
         POOL, {"llm"},
         RecurrentStateConfig(
@@ -124,17 +124,22 @@ def build(geometry=GQA, state_dtype=torch.float32, *, max_slots=MAX_SLOTS,
             BACKEND, {"llm"},
             LinearAttnConfig(recurrent_state=POOL, variant=LinearAttnVariant.GDN, **config),
         ),
-        EngineResourceInfo(device=DEV, dependencies={POOL: spec}, compute_dtype=compute_dtype),
+        EngineResourceInfo(
+            device=DEV, dependencies={POOL: spec}, compute_dtype=compute_dtype,
+            max_rows_in_combined=max_rows_in_combined or {},
+        ),
     )
     assert isinstance(manager._kernels, AiterGDNKernels)
     return pool, manager
 
 
 def plan_step(pool, manager, rows, *, walk, lease=None, capture=False, padding=(),
-              padding_span=0):
+              padding_span=0, resume=False):
     """``rows`` are (rid, span) for real requests; ``padding`` the rids a
     replay pads with, at the span `pad_inputs` gives them: 0 in a packed
-    prefill bucket, the template's 1 in a decode bucket."""
+    prefill bucket, the template's 1 in a decode bucket. Each row is ingested
+    as a new request, which drops a slot the pool holds for it, unless
+    ``resume``: then a row the pool holds keeps its slot and state."""
     real = [rid for rid, _ in rows]
     ctx = StepContext(
         request_ids=real, graph_walk=walk, slot=0, capture=capture, slot_lease=lease,
@@ -148,7 +153,8 @@ def plan_step(pool, manager, rows, *, walk, lease=None, capture=False, padding=(
     rstep = RecurrentStep(segments=segments)
     if not capture:
         for rid in real:
-            pool.ingest_request(rid)
+            if not (resume and rid in pool._slots):
+                pool.ingest_request(rid)
     assert pool.admit(rstep, ctx).ok
     ctx.plan_results[POOL] = pool.plan(rstep, ctx)
     manager.plan(LinearAttnStep(segments=segments), ctx)
@@ -643,3 +649,94 @@ def test_a_split_walks_mixed_step_matches_the_reference(bucket):
     check_rows(out[:real], state, before, rows, slots, carried, x, w, torch.float32, 128 ** -0.5)
     others = [s for s in range(MAX_SLOTS) if s not in slots and s != SINK_SLOT]
     assert torch.equal(state[others], before[others])
+
+
+QWEN35 = DeltaNetGeometry(num_k_heads=16, num_v_heads=32, head_k_dim=128, head_v_dim=128, conv_kernel_size=4)
+
+
+def decode_run(n: int) -> list[tuple[str, int]]:
+    return [(f"d{i}", 1) for i in range(n)]
+
+
+# Steps of Qwen3.5's mixed bucket, decode rows first, as the engine orders a split walk's rows
+MIXED_REPLAYS = [
+    [("p0", 700), ("p1", 1), ("p2", 900), ("p3", 447)],  # no run; a one-token prompt among four
+    [*decode_run(1), ("p0", 2047)],
+    [*decode_run(37), ("p0", 1000), ("p1", 11)],  # 1048 of the bucket's 2048 tokens
+    # a run past a chunk, and the most chunks the bucket holds: 5 + (2048 - 5) // 64 = 36
+    [*decode_run(65), ("p0", 65), ("p1", 65), ("p2", 65), ("p3", 1788)],
+    [*decode_run(123), ("p0", 64), ("p1", 129), ("p2", 1), ("p3", 1731)],
+    [*decode_run(127), ("p0", 1921)],  # the capture's own layout, on live rows
+]
+
+
+def test_a_captured_mixed_bucket_replays_decode_runs_it_never_saw():
+    """Qwen3.5's mixed bucket as the runner captures it on the chunked kernel:
+    128 rows and 2048 tokens on 129 slots, captured on `decode_rows_then_prompt`
+    (127 one-token rows and a 1921-token prompt). A step holds at most 4 prompt
+    rows (``max_rows_in_combined``), so the chunked half plans 5 rows on one
+    bucket schedule: the decode run as one sequence on the sink, then the
+    prompts. The bucket captures only because a mixed step fills it
+    (`note_capture_buckets`); past 512 tokens it would run eagerly otherwise.
+    Decode runs of 0 to 127 rows beside up to four prompts, one step at the
+    most chunks the bucket holds, replay with an eager prefill between them;
+    each row matches the reference, no other slot moves and the tail stays
+    zero."""
+    if (why := chunked_unsupported(QWEN35)) is not None:
+        pytest.skip(f"production captures the sequential kernel here: {why}")
+    max_slots, bs, tokens = 129, 128, 2048
+    split = CombinedSplit("mixed", prefill_walks=("prefill_text",))
+    pool, manager = build(QWEN35, max_slots=max_slots, splits=(split,), max_rows_in_combined={"prefill_text": 4})
+    bucket = BucketKey("mixed", bs=bs, num_tokens=tokens)
+    config = PackedAcceleratorGraphConfig(
+        capture_graph_walk="mixed", capture_token_lengths=[tokens], make_node_input=None,
+        token_layout=decode_rows_then_prompt,
+    )
+    spec = CGSlotSpec(bucket, 0, config)
+    manager.note_capture_buckets([spec], lambda spec: tokens)
+    assert manager.can_capture_step(LinearAttnStep(), spec)
+    manager.build_accelerator_graph_buffers([spec], max_bs=bs, max_seq_len=tokens)
+
+    w = weights(QWEN35)
+    lease = SlotLease(slot=0, bucket=bucket)
+    static = inputs(tokens, QWEN35, seed=99)
+    dummies = [f"__cg_{i}" for i in range(bs)]
+    for rid in dummies:
+        pool.ingest_request(rid)
+    plan_step(pool, manager, list(zip(dummies, decode_rows_then_prompt(tokens, bs), strict=True)),
+              walk="mixed", lease=lease, capture=True)
+    wrapper = manager.current_plan()
+    assert isinstance(wrapper, GDNMixedWrapper)
+    assert type(wrapper.halves[1]._kernel) is AiterCapturedChunkedPrefill
+    graph, out = capture(lambda: run(manager, pool, static, w))
+    torch.cuda.synchronize()
+
+    state = pool.block("state", 0)
+    for step, rows in enumerate(MIXED_REPLAYS):
+        # an eager prefill leaves each decode row a state to carry
+        prompts = [(rid, 2 + i % 5) for i, (rid, _) in enumerate(rows) if rid.startswith("d")]
+        if prompts:
+            rstep, ctx = plan_step(pool, manager, prompts, walk="prefill_text")
+            run(manager, pool, inputs(sum(s for _, s in prompts), QWEN35, seed=100 + step), w)
+            pool.commit(rstep, ctx)
+        rstep, ctx = plan_step(
+            pool, manager, rows, walk="mixed", lease=lease, padding=dummies[len(rows):], resume=True,
+        )
+        carried = [r.startswith("d") for r, _ in rows]
+        # the decode rows carry their states, so they are the run the decode half takes
+        assert int(manager.current_plan()._idx["dec_mask"].sum()) == sum(carried)
+        x = inputs(tokens, QWEN35, seed=step)
+        for name, t in static.items():
+            t.copy_(x[name])
+        before = state.clone()
+        graph.replay()
+        torch.cuda.synchronize()
+        real = sum(s for _, s in rows)
+        live = slots_of(pool, [r for r, _ in rows])
+        check_rows(out, state, before, rows, live, carried, x, w, torch.float32, 128 ** -0.5)
+        assert torch.equal(out[real:], torch.zeros_like(out[real:])), "tail must be zero"
+        others = [s for s in range(max_slots) if s not in live and s != SINK_SLOT]
+        assert torch.equal(state[others], before[others])
+        pool.commit(rstep, ctx)
+        for rid, _ in rows:
+            pool.remove_request(rid)
