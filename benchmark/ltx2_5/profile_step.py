@@ -20,6 +20,7 @@ import torch.distributed as dist
 
 from mstar.model.ltx2_5.config import LTX25_REPO, SNAPSHOT_PATTERNS, LTX25Config
 from mstar.model.ltx2_5.weight_loader import build_transformer
+from mstar.platforms.compile import install_inductor_fixes
 from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
 
@@ -98,6 +99,9 @@ def main():
     from mstar.model.ltx2_5.submodules import shape_from_metadata
 
     shape = shape_from_metadata(config, {"height": 544, "width": 960, "num_frames": 121, "fps": 24.0})
+    # in every rank, before anything compiles, as a worker installs them before its nodes load; the pool only
+    # where the run compiles
+    install_inductor_fixes(compile_pool=args.compile)
     dit = build_transformer(config, snapshot, device, comm_group=joint.tp_group)
     if args.compile:
         dit.forward = torch.compile(dit.forward, dynamic=False)

@@ -26,6 +26,9 @@ def install() -> None:
     waits.install()  # every clock and wait of the process, before anything binds them
     # Triton launches go through the interpreter's entry point, which triton_launch prices
     os.environ.setdefault("TRITON_INTERPRET", "1")
+    # torch.compile runs eagerly here (_no_compile), so no compile pool: mstar starts one where a GPU
+    # is, and its sidecar would install the whole emulator and idle. Set before Inductor's config reads it
+    os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
     # stand-ins for CUDA-only kernel libraries (flashinfer, ...) shadow the real ones
     if os.path.isdir(FAKE_LIBS) and FAKE_LIBS not in sys.path:
         sys.path.insert(0, FAKE_LIBS)
