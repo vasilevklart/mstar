@@ -25,6 +25,7 @@ sys.path.insert(0, ".")
 
 import pytest
 import torch
+import torch._dynamo.utils as dynamo_utils
 from torch.distributed import ReduceOp
 
 from mstar.distributed.communication import CommGroup, JointGroups
@@ -65,15 +66,27 @@ _PREFILL = _bucket("prefill_vision", 1, 16384)
 
 
 class _StubMeasuredRunner:
-    """`size_captures` over stub warm-ups of ``steps``, two slots each, in capture order."""
+    """`size_captures` over stub warm-ups of ``steps``, ``_num_slots`` slots each (2).
+
+    A bucket's forwards each peak at its step's ``peak``, or where ``peaks`` lists
+    the bucket, its n-th forward on any slot at the n-th entry (the last one past
+    them); the n-th forwards ``compiling`` lists for it count a frame Dynamo
+    compiled. ``forwards`` lists how many each warm-up ran."""
 
     size_captures = AcceleratorGraphRunner.size_captures
     size_lent_captures = AcceleratorGraphRunner.size_lent_captures
+    _sizing_order = AcceleratorGraphRunner._sizing_order
     NUM_WARMUP = AcceleratorGraphRunner.NUM_WARMUP
     _capture_stream = None
 
-    def __init__(self, device: torch.device, steps: dict[BucketKey, CaptureCost]):
+    def __init__(
+        self, device: torch.device, steps: dict[BucketKey, CaptureCost], peaks: dict[BucketKey, list[int]] = {},
+        compiling: dict[BucketKey, set[int]] = {},
+    ):
         self._steps = steps
+        self._peaks = peaks
+        self._compiling = compiling
+        self._ran: dict[BucketKey, int] = {}
         self._device = device
         self._autocast_dtype = None
         self._submodule_name = "Thinker"
@@ -88,16 +101,32 @@ class _StubMeasuredRunner:
         self.forwards: list[int] = []
 
     def prepare_for_capture(self):
-        return [CGSlotSpec(bucket=b, slot=s, config=SimpleNamespace()) for b in self._steps for s in (0, 1)]
+        return [
+            CGSlotSpec(bucket=b, slot=s, config=SimpleNamespace()) for b in self._steps for s in range(self._num_slots)
+        ]
 
     @contextmanager
-    def _warmed(self, spec, forwards):
+    def _warmed(self, spec, forwards, first=None, checked=0):
         self.warmed.append((spec.bucket, spec.slot))
-        self.forwards.append(forwards)
         step = self._steps[spec.bucket]
+        peaks = self._peaks.get(spec.bucket, [step.peak])
+        ran = []
+
+        def forward() -> int:
+            ran.append(spec)
+            n = self._ran[spec.bucket] = self._ran.get(spec.bucket, 0) + 1
+            if n in self._compiling.get(spec.bucket, ()):
+                dynamo_utils.curr_frame += 1
+            return peaks[min(n, len(peaks)) - 1]
+
+        peak = accelerator_graph_runner._warm_up(
+            forward, forwards, str(spec), first, checked,
+            lambda flag: accelerator_graph_runner._on_any_rank(self._comm_group, flag),
+        )
+        self.forwards.append(len(ran))
         yield WarmedSpec(
             run=lambda: step, static_inputs={}, static_input_keys=(), dummy_rids=[], dummy_metadata={},
-            peak=step.peak, returned=step.kept,
+            peak=peak, returned=step.kept,
         )
 
 
@@ -226,7 +255,7 @@ def test_a_plan_that_leaves_a_graph_out_sizes_each_bucket_by_its_own_capture(
 
     assert len(measured) == captured, "two captures size the walk while every graph fits, and each its own when not"
     assert plan.buckets["Code2Wav"] == set(list(walk)[-planned:])
-    assert runner.forwards[2 * len(walk):] == [0] * (captured - 2), "a later capture needs no second warm-up"
+    assert runner.forwards[len(walk):] == [0] * (captured - 2), "a later capture needs no second warm-up"
 
 
 @pytest.mark.parametrize(
@@ -241,8 +270,8 @@ def test_a_tp_group_sizes_its_buckets_again_together(measured, wanted, peer_want
         _bucket("decode", bs, bs): CaptureCost(bs * _MIB, 2 * bs * _MIB, 0, 2) for bs in (16, 8, 4, 2)
     }
     runner = _StubMeasuredRunner(torch.device("cpu"), walk)
-    runner._comm_group.instance = _PeerGroup([peer_wanted])
     runner.size_captures()
+    runner._comm_group.instance = _PeerGroup([peer_wanted])
 
     costs = _sized(runner.size_lent_captures(wanted))
 
@@ -279,13 +308,13 @@ def test_every_slot_is_warmed_before_any_capture(measured):
 
     runner.size_captures()
 
-    assert runner.warmed == [(_DECODE, 0), (_DECODE, 1)], "every slot must be warmed before the plan reads free memory"
+    assert runner.warmed == [(_DECODE, 1), (_DECODE, 0)], "every slot must be warmed before the plan reads free memory"
 
 
 def test_a_spec_is_warmed_up_to_size_it_and_not_again_to_capture_it(measured, monkeypatch):
-    """Sizing runs every spec's forward twice. Capture ran each twice more
-    before its real capture, as it had to when nothing ran before it: 5 s of
-    the 10 s sizing added to Bagel's 66 s boot."""
+    """Sizing runs each slot's forward once, slot 0 last. Capture ran each twice
+    more before its real capture, as it had to when nothing ran before it: 5 s
+    of the 10 s sizing added to Bagel's 66 s boot."""
     runner = _StubMeasuredRunner(torch.device("cuda", 0), {_DECODE: CaptureCost(_GIB, 2 * _GIB, 0, 2)})
     runner._memory_pool = None
     runner._build_slot_from_capture = lambda **slot: slot
@@ -298,7 +327,140 @@ def test_a_spec_is_warmed_up_to_size_it_and_not_again_to_capture_it(measured, mo
     for spec in runner.prepare_for_capture():
         AcceleratorGraphRunner._capture_one(runner, spec, forwards=0)
 
-    assert runner.forwards == [2, 2, 0, 0], "a spec sizing warmed up is captured without another forward"
+    assert runner.forwards == [1, 1, 0, 0], "a spec sizing warmed up is captured without another forward"
+
+
+def _decode_walk() -> dict[BucketKey, CaptureCost]:
+    """Four decode buckets, largest first, whose eager peaks and graphs nest: 1 MiB a row and 2."""
+    return {_bucket("decode", bs, bs): CaptureCost(bs * _MIB, 2 * bs * _MIB, 0, 2) for bs in (16, 8, 4, 2)}
+
+
+def test_each_slot_runs_one_forward_and_slot_0_last(measured):
+    """GLM-5.3-Flash at TP4 on H200 ran four eager forwards a bucket to size it,
+    two a slot: 40 s of a 100 s boot, for 110 buckets of two slots. A second
+    slot's first forward compiled nothing the first slot's had not, on it or on
+    Qwen3-8B, so slot 0's runs warm after the other's. One slot runs two, as before."""
+    walk = _decode_walk()
+    runner = _StubMeasuredRunner(torch.device("cuda", 0), walk)
+
+    runner.size_captures()
+
+    assert runner.warmed == [(bucket, slot) for bucket in walk for slot in (1, 0)], "slot 0 runs warm, last"
+    assert runner.forwards == [1, 1] * len(walk)
+
+    alone = _StubMeasuredRunner(torch.device("cuda", 0), walk)
+    alone._num_slots = 1
+    alone.size_captures()
+    assert alone.warmed == [(bucket, 0) for bucket in walk]
+    assert alone.forwards == [2] * len(walk)
+
+
+def test_sizing_sees_a_fullgraph_compile():
+    """Parakeet's step compiles with ``fullgraph=True``, which Dynamo's
+    ``counters["frames"]`` leaves out: a slot 0 that compiled one has to show it
+    all the same, and a cached one has to show nothing."""
+    region = torch.compile(lambda x: torch.relu(x) + 1, backend="eager", fullgraph=True, dynamic=False)
+    before = accelerator_graph_runner._dynamo_frames()
+    region(torch.ones(3))
+    compiled = accelerator_graph_runner._dynamo_frames()
+    region(torch.ones(3))
+
+    assert compiled != before
+    assert accelerator_graph_runner._dynamo_frames() == compiled
+
+
+def test_a_slot_0_that_compiles_after_all_runs_a_forward_more_to_size_its_bucket(measured):
+    """Each slot plans its own dummy rows, and a compiled forward can guard on
+    them: Pi05's batched forward keys its actions by request id. Its slot 0
+    then compiles too, and a compiling forward can peak above a warm one or
+    below it (near 2 GB autotuning against 10 MiB after on Qwen3.5-9B's
+    decode, 320 against 384 MiB on Qwen3-8B), so the forward after it alone
+    sizes the bucket."""
+    mixed, decode = _bucket("mixed", 128, 4096), _bucket("decode", 64, 64)
+    runner = _StubMeasuredRunner(
+        torch.device("cuda", 0),
+        {mixed: CaptureCost(384 * _MIB, 0, 0, 2), decode: CaptureCost(95 * _MIB, 0, 0, 2)},
+        {mixed: [320 * _MIB, 2 * _GIB, 384 * _MIB]},
+        {mixed: {1, 2}, decode: {1}},
+    )
+
+    costs = runner.size_captures()
+
+    assert runner.forwards == [1, 2, 1, 1], "only the slot 0 that compiled runs a forward more"
+    assert (costs[mixed].peak, costs[decode].peak) == (384 * _MIB, 95 * _MIB)
+
+
+@pytest.mark.parametrize("slots", [2, 1])
+def test_a_bucket_is_sized_at_a_warm_forward_not_its_compiling_one(measured, slots):
+    """A first forward compiles and autotunes, and may peak below a later one.
+    Qwen3-8B's mixed step of 128 rows and 4096 tokens peaked at 320 MiB compiling
+    and 384 MiB after: sized by the compiling forward, it would have been 64 MiB short."""
+    mixed = _bucket("mixed", 128, 4096)
+    runner = _StubMeasuredRunner(
+        torch.device("cuda", 0), {mixed: CaptureCost(384 * _MIB, 0, 0, slots)}, {mixed: [320 * _MIB, 384 * _MIB]},
+    )
+    runner._num_slots = slots
+
+    assert runner.size_captures()[mixed].peak == 384 * _MIB
+
+
+@pytest.mark.parametrize("slots", [2, 1])
+def test_a_peak_only_a_compiling_forward_reaches_leaves_the_floor_alone(measured, slots):
+    """With nothing cached, Qwen3.5-9B's decode steps of 2 and 4 rows peaked near
+    2 GB on their first forward, autotuning, and at 10 MiB after; its largest warm
+    step took 544 MiB. Every bucket has compiled before graphs take memory, so that
+    peak never comes back beside them: counted, it would have taken 1.4 GB from them."""
+    prefill, decode = _bucket("prefill_vision", 4, 4096), _bucket("decode", 4, 4)
+    runner = _StubMeasuredRunner(
+        torch.device("cuda", 0),
+        {prefill: CaptureCost(544 * _MIB, 0, 0, slots), decode: CaptureCost(10 * _MIB, 0, 0, slots)},
+        {decode: [2004 * _MIB, 10 * _MIB]},
+    )
+    runner._num_slots = slots
+
+    costs = runner.size_captures()
+
+    assert costs[decode].peak == 10 * _MIB
+    assert plan_captures({"LLM": costs}, free=8 * _GIB).floor == 544 * _MIB
+
+
+def test_the_check_fails_the_boot_where_a_skipped_forward_peaks_above_the_size(measured, monkeypatch, caplog):
+    """MSTAR_CHECK_CAPTURE_SIZING=1 runs slot 0's forwards that sizing skips, and
+    fails the boot where one peaks above what the bucket was sized at by more than
+    the allocator's unsplit blocks explain: a step that allocates more on a later
+    call than on the one sizing it would get a floor below it. Qwen3.5-9B's vision
+    blocks of 2048 tokens peaked at 68 MiB and then 69 on equal forwards, which
+    passes. It logs each bucket it checked, so a boot under it shows it ran."""
+    monkeypatch.setenv("MSTAR_CHECK_CAPTURE_SIZING", "1")
+    walk = _decode_walk()
+    smallest = list(walk)[-1]
+
+    runner = _StubMeasuredRunner(torch.device("cuda", 0), walk)
+    with caplog.at_level("INFO", logger=accelerator_graph_runner.logger.name):
+        costs = runner.size_captures()
+    assert runner.forwards == [1, 2] * len(walk), "slot 0 runs its skipped forward under the check"
+    assert costs[smallest].peak == 2 * _MIB, "the check's forward sizes nothing"
+    assert sum("MSTAR_CHECK_CAPTURE_SIZING" in r.getMessage() for r in caplog.records) == len(walk)
+
+    rounded = _StubMeasuredRunner(torch.device("cuda", 0), walk, {smallest: [2 * _MIB, 2 * _MIB, 3 * _MIB]})
+    assert rounded.size_captures()[smallest].peak == 2 * _MIB, "1 MiB over is an unsplit block, not a short size"
+
+    heavier = _StubMeasuredRunner(torch.device("cuda", 0), walk, {smallest: [2 * _MIB, 2 * _MIB, 5 * _MIB]})
+    with pytest.raises(RuntimeError, match=r"decode\[bs=2,tokens=2\] slot=0: .*peaked 3.00 MiB above the 2.00 MiB"):
+        heavier.size_captures()
+
+
+@pytest.mark.parametrize("here", ["1", "0"])
+def test_the_ranks_of_a_group_check_and_fail_together(measured, monkeypatch, here):
+    """A rank that failed alone would leave its peers' next collective waiting,
+    and so would one that skipped the check's forwards, which may hold
+    collectives, where only its peer set MSTAR_CHECK_CAPTURE_SIZING."""
+    monkeypatch.setenv("MSTAR_CHECK_CAPTURE_SIZING", here)
+    runner = _StubMeasuredRunner(torch.device("cuda", 0), _decode_walk())
+    runner._comm_group.instance = _PeerGroup([True])
+
+    with pytest.raises(RuntimeError, match=r"decode\[bs=16,tokens=16\] slot=0: .* on another rank"):
+        runner.size_captures()
 
 
 def test_a_sizing_step_that_fails_fails_the_boot(measured):
@@ -307,13 +469,13 @@ def test_a_sizing_step_that_fails_fails_the_boot(measured):
     of the plan would bring the floor to 0."""
     runner = _StubMeasuredRunner(torch.device("cuda", 0), {_DECODE: CaptureCost(_GIB, 2 * _GIB, 0, 2)})
 
-    def dead_context(spec, forwards):
+    def dead_context(spec, forwards, first=None, checked=0):
         raise RuntimeError("CUDA error: unknown error")
 
     runner._warmed = dead_context
     engine = make_engine(_device=torch.device("cuda", 0), _submodules={"Thinker": _NO_PRECISION})
 
-    with pytest.raises(RuntimeError, match="slot=0 eagerly to size its capture, with 51200 MiB free before it: CUDA"):
+    with pytest.raises(RuntimeError, match="slot=1 eagerly to size its capture, with 51200 MiB free before it: CUDA"):
         engine._plan_captures({"Thinker": runner}, {"Thinker": {}})
 
 
