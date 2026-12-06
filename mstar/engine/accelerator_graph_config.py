@@ -318,6 +318,19 @@ def _trim(ladder: list[int], tokens: int | None, at_least: int = 0) -> list[int]
     return rungs[:held + 1]
 
 
+def replayed_step_tokens(
+    config: AcceleratorGraphConfig, step_tokens: Callable[[str, int], int | None],
+    batch_sizes: Callable[[AcceleratorGraphConfig], list[int]],
+) -> int | None:
+    """The most tokens the scheduler gives a step that replays ``config``'s
+    captures: ``step_tokens`` of each of its replay walks at the capture's
+    widest batch (of ``batch_sizes``), None where any walk's steps have no
+    bound."""
+    rows = max(batch_sizes(config))
+    bounds = [step_tokens(walk, rows) for walk in config.replay_graph_walks]
+    return None if None in bounds else max(bounds)
+
+
 def apply_token_ladders(
     node: str, configs: list[AcceleratorGraphConfig], ladders: Mapping[str, Any],
     step_tokens: Callable[[str, int], int | None],
@@ -363,9 +376,7 @@ def apply_token_ladders(
             )
             continue
         for config in targets:
-            rows = max(batch_sizes(config))
-            bounds = [step_tokens(w, rows) for w in config.replay_graph_walks]
-            bound = None if None in bounds else max(bounds)
+            bound = replayed_step_tokens(config, step_tokens, batch_sizes)
             trimmed, top, dropped = {}, 0, []
             for k, rungs in sorted(ladders_by_batch_size(ladder).items()):
                 trimmed[k] = _trim(rungs, bound, top)

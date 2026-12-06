@@ -482,6 +482,28 @@ def test_a_captured_prefill_bucket_replays_layouts_it_never_saw(kind, bucket):
     replay_bucket(pool, manager, bucket, REPLAYS[bucket], CAPTURED[kind])
 
 
+LONG_REPLAYS = {
+    (4, 4096): [
+        [("a", 3000), ("b", 700)],
+        [("c", 1), ("d", 1), ("e", 1), ("f", 4093)],
+        [("g", 4096)],
+        [("h", 1024), ("i", 1024), ("j", 1024), ("k", 1024)],
+    ],
+    (1, 8192): [[("a", 8192)], [("b", 5000)], [("c", 129)]],
+}
+
+
+@pytest.mark.parametrize("bucket", list(LONG_REPLAYS), ids=lambda b: f"bs{b[0]}x{b[1]}")
+def test_a_long_chunked_prefill_bucket_replays_layouts_it_never_saw(bucket):
+    """With no bound set, the chunked kernel captures every text-prefill and
+    mixed bucket a step fills (`AiterGDNKernels.captured_prefill_bound`): up
+    to 8192 tokens on the model's own ladder where a deployment raises the
+    step budget or turns chunking off, so its schedule must hold rows of many
+    more chunks than 512 tokens make."""
+    pool, manager = build_captured("chunked")
+    replay_bucket(pool, manager, bucket, LONG_REPLAYS[bucket], AiterCapturedChunkedPrefill)
+
+
 def test_where_the_chunked_stages_dont_serve_a_captured_bucket_runs_the_sequential_kernel():
     """On a GPU production keeps off the chunked kernel (one without FlyDSL's
     prepare build, or without flydsl), the bucket it picks warms up, captures

@@ -69,9 +69,14 @@ class LinearAttnConfig:
     splits: tuple[CombinedSplit, ...] = ()
 
     # The largest prefill capture bucket, in tokens, of a backend whose
-    # captured prefill is bounded (AITER's: a schedule fixed per bucket, or a
-    # sequential kernel); larger buckets run eagerly. None takes the backend's
-    # own bound. FlashInfer's chunked prefill captures as is and ignores this.
+    # captured prefill may be bounded (AITER's); larger buckets run eagerly.
+    # A set bound holds for both of AITER's captured kernels. None takes each
+    # kernel's default: for a bucket the chunked kernel serves, the longest
+    # bucket a step of a mixed step's walks replays (`splits`, up to the step
+    # budget) and never under 512, and 512 for one the sequential kernel
+    # serves or where no split is captured
+    # (`AiterGDNKernels.captured_prefill_bound`).
+    # FlashInfer's chunked prefill captures as is and ignores this.
     max_captured_prefill_tokens: int | None = None
 
 

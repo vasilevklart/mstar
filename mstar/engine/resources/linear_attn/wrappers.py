@@ -553,6 +553,12 @@ class GDNMixedWrapper(GDNWrapper):
     Both halves run the resource's ``GDNKernels``.
     """
 
+    @staticmethod
+    def prefill_rows(max_prefill_rows: int) -> int:
+        """The rows a captured split's prefill half plans: one sequence more
+        than the prompt rows, the decode run's."""
+        return max_prefill_rows + 1
+
     def __init__(
         self,
         device: torch.device,
@@ -581,10 +587,9 @@ class GDNMixedWrapper(GDNWrapper):
         self._staged = kernels.stages_prefill_inputs
         if not self._staged:
             kernels = kernels.without_qk_l2norm()
-        # one sequence more than the prompt rows: the decode run's
         self._prefill = GDNPrefillWrapper(
             device=device, pad_slot_id=pad_slot_id,
-            num_tokens=num_tokens, bs=max_prefill_rows + 1 if accelerator_graph else None,
+            num_tokens=num_tokens, bs=self.prefill_rows(max_prefill_rows) if accelerator_graph else None,
             has_sink_state=has_sink_state, accelerator_graph=accelerator_graph,
             null_slot_id=null_slot_id, kernels=kernels,
         )

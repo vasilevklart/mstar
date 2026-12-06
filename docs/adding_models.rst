@@ -1328,15 +1328,23 @@ The spec types are:
        ``backend`` selects the GDN kernels: ``LinearAttnBackend.AUTO`` (the default:
        AITER's on an AMD GPU, FlashInfer's elsewhere), ``FLASHINFER`` or ``AITER``.
        Mamba-2 runs M*'s own Triton kernels under every backend. AITER's chunked prefill
-       builds its schedule on the host, so ``GDNManager.can_capture_step`` refuses a prefill
-       capture bucket larger than ``max_captured_prefill_tokens`` (512 by default), which
-       runs eagerly while the config's other buckets capture; smaller ones capture it on a
-       chunk schedule the bucket bounds (bf16 activations, K = V = 128 on gfx942/gfx950
-       with FlyDSL installed, and no more rows than the pool has slots), or else a
-       sequential kernel whose cost grows with the longest row. A config whose every bucket
-       is refused (``max_captured_prefill_tokens: 0`` refuses every prefill bucket) is not
-       dropped as KDA's is: its buckets are still warmed up, so their eager peak is sized,
-       and it still caps its walk's batch.
+       builds its schedule on the host, so a captured prefill bucket runs it on a chunk
+       schedule the bucket bounds (bf16 activations, K = V = 128 on gfx942/gfx950 with
+       FlyDSL installed, and no more rows than the pool has slots), or else a sequential
+       kernel whose cost grows with the longest row. ``GDNManager.can_capture_step``
+       refuses a prefill capture bucket larger than ``max_captured_prefill_tokens``, which
+       runs eagerly while the config's other buckets capture. Unset, the bound depends on
+       the kernel that serves the bucket: for the chunked one, the longest bucket a step
+       of a mixed step's walks replays (its ``splits``, up to the step budget; the graph
+       runner gives every bucket and that budget first, through
+       ``Resource.note_capture_buckets``), so every text-prefill and mixed bucket a step
+       fills is captured, and a longer one, or a longer media-prompt bucket, runs eagerly
+       (never under 512); 512 for the sequential one, or where no split is captured. A set
+       bound holds for both kernels; it
+       can pay past 512 for the sequential kernel where steps are host-bound, as on a MoE.
+       A config whose every bucket is refused (``max_captured_prefill_tokens: 0`` refuses
+       every prefill bucket) is not dropped as KDA's is: its buckets are still warmed up,
+       so their eager peak is sized, and it still caps its walk's batch.
    * - ``LoraSpec`` (built from ``lora_roots``)
      - Per-request LoRA adapters on the node's LoRA-capable linears: a pool of device
        slots, a pinned host tier, and the per-step addressing a LoRA kernel reads.
@@ -3413,7 +3421,9 @@ that a misspelled setting is never silently ignored:
    * - ``LinearAttnSpec``
      - ``backend`` (``auto`` / ``flashinfer`` / ``aiter``; ``auto`` is the platform's
        default), ``max_captured_prefill_tokens`` (AITER only: the largest prefill
-       capture bucket; larger buckets run eagerly)
+       capture bucket, for both kernels; larger buckets run eagerly. Unset: the longest
+       bucket of a mixed step's walks where the chunked kernel serves a bucket, 512 where
+       the sequential one does)
    * - ``SeqShardSpec``
      - ``min_tokens``, ``exchange`` (``auto`` / ``none`` / ``ulysses`` / ``all_gather`` /
        ``ring``; see **Sequence and context parallelism** below)
