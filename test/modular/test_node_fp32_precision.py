@@ -7,7 +7,9 @@ node that needed full fp32 had to flip the process-wide flags inside its own
 forward; these tests drive a real ``Engine`` on CPU and read the flags from
 inside the forward, so they fail on a build whose engine ignores the setting.
 """
+import re
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -428,6 +430,15 @@ def test_cudnn_benchmark_does_nothing_on_rocm(before, torch_flag, monkeypatch) -
     with cudnn_benchmark(True):
         assert torch.backends.cudnn.benchmark is before
     assert torch.backends.cudnn.benchmark is before
+
+
+def test_only_set_cudnn_benchmark_sets_the_flag():
+    """The ROCm rule lives in its one setter: code under mstar/ that set the flag itself would
+    start MIOpen's exhaustive search on ROCm, as Qwen3-Omni's Code2Wav load once did."""
+    root = Path(fp32_precision.__file__).resolve().parents[1]
+    setters = sorted(path.relative_to(root.parent).as_posix() for path in root.rglob("*.py")
+                     if re.search(r"cudnn\.benchmark\s*=(?!=)", path.read_text()))
+    assert setters == ["mstar/engine/fp32_precision.py"]
 
 
 def test_capture_cudnn_benchmark_covers_sizing_only(monkeypatch):

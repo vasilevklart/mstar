@@ -59,6 +59,18 @@ def node_fp32_precision(node_name: str, submodule) -> Fp32Precision | None:
     return Fp32Precision(matmul, cudnn)
 
 
+def set_cudnn_benchmark(enabled: bool) -> bool:
+    """Set ``torch.backends.cudnn.benchmark`` for the process and return what it was: the one
+    place M* sets it (a test checks), so every caller gets the ROCm rule. On ROCm it is never
+    turned on: there torch passes the flag to MIOpen's find as its exhaustive search, which tunes
+    every solver for each new conv shape, hours for a conv-heavy model
+    (docs/mintlify/cold-start.mdx, compile-cache)."""
+    previous = torch.backends.cudnn.benchmark
+    if not (enabled and current_platform.is_rocm()):
+        torch.backends.cudnn.benchmark = enabled
+    return previous
+
+
 @contextlib.contextmanager
 def cudnn_benchmark(enabled: bool):
     """Within the block, let cuDNN time its conv algorithms per new shape
@@ -66,20 +78,16 @@ def cudnn_benchmark(enabled: bool):
     process-wide flag on exit. Not safe against convs on other threads, like
     the scope below: the engine applies it around a node's capture sizing
     (``NodeSubmodule.capture_cudnn_benchmark``), and the VAE decoders around
-    their forward on the worker's one GPU thread.
-
-    On ROCm it changes nothing: there torch passes the flag to MIOpen's find as its exhaustive
-    search, which tunes every solver for each new conv shape, hours for a conv-heavy model
-    (docs/mintlify/cold-start.mdx, compile-cache)."""
-    if not enabled or current_platform.is_rocm():
+    their forward on the worker's one GPU thread. On ROCm it changes nothing
+    (:func:`set_cudnn_benchmark`)."""
+    if not enabled:
         yield
         return
-    previous = torch.backends.cudnn.benchmark
-    torch.backends.cudnn.benchmark = True
+    previous = set_cudnn_benchmark(True)
     try:
         yield
     finally:
-        torch.backends.cudnn.benchmark = previous
+        set_cudnn_benchmark(previous)
 
 
 def fp32_precision_scope(precision: Fp32Precision | None):

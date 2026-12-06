@@ -40,6 +40,7 @@ from transformers import AutoTokenizer
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL, PartitionDefinition
+from mstar.engine.fp32_precision import set_cudnn_benchmark
 from mstar.engine.precision import NodePrecision, apply_precision, materialize
 from mstar.engine.state import (
     Array,
@@ -110,7 +111,6 @@ from mstar.model.qwen3_omni.video_reader import header_charged, install_budgeted
 from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.model.utils import Operation, TextOutput, WeightConverter, load_generation_defaults
-from mstar.platforms import current_platform
 from mstar.streaming.chunk_policy import FixedChunkPolicy
 from mstar.streaming.topology import (
     Connection,
@@ -1444,10 +1444,8 @@ class Qwen3OmniModel(Model):
         # counts where cuDNN's default heuristic picks a sub-optimal algo.
         # benchmark=True autotunes per shape on the warm-up call, before
         # CUDA-graph capture, so the chosen algo is baked into the graph.
-        # Not on ROCm, where torch passes it to MIOpen's find as an exhaustive
-        # search (see `cudnn_benchmark`).
-        if not current_platform.is_rocm():
-            torch.backends.cudnn.benchmark = True
+        # Not on ROCm (see `set_cudnn_benchmark`).
+        set_cudnn_benchmark(True)
 
         code2wav_model = Qwen3OmniMoeCode2Wav(self.config.code2wav)
         load_weights_from_hf_shards(

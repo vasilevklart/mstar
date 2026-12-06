@@ -28,6 +28,7 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseConfigType,
     apply_token_ladders,
 )
+from mstar.engine.fp32_precision import set_cudnn_benchmark
 from mstar.engine.resources import BucketKey, CGSlotSpec, KVStep, Resource, SlotLease, StepContext, StepRunner
 from mstar.engine.resources.resident import ResidentPlanner
 from mstar.engine.resources.step import PIECEWISE_WALK, lean_subsets
@@ -207,8 +208,7 @@ def capture_into_graph(
     # benchmark off, so cuDNN searches in the warm-up and not in here: a conv
     # whose cached plan can't get its workspace would search again, timing
     # candidates and emptying the allocator's cache, which fails the capture
-    benchmark = torch.backends.cudnn.benchmark
-    torch.backends.cudnn.benchmark = False
+    benchmark = set_cudnn_benchmark(False)
     try:
         with torch.compiler.set_stance("fail_on_recompile"), \
                 autocast_scope(autocast_dtype, backend.device_type):
@@ -219,7 +219,7 @@ def capture_into_graph(
         backend.recover_failed_capture(pool, prev_stream)
         raise
     finally:
-        torch.backends.cudnn.benchmark = benchmark
+        set_cudnn_benchmark(benchmark)
     backend.synchronize()
     pool.on_success()
     return graph, output

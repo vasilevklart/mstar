@@ -732,6 +732,7 @@ def test_loading_code2wav_turns_on_the_cudnn_search_except_on_rocm(monkeypatch, 
     """Off ROCm the load turns cuDNN's algorithm search on for the process, as it always did;
     on ROCm torch would pass it to MIOpen's find as an exhaustive search of every conv shape."""
     import mstar.model.utils as model_utils
+    from mstar.engine import fp32_precision
     from mstar.model.qwen3_omni import qwen3_omni_model, submodules
 
     class _Vocoder:
@@ -747,7 +748,7 @@ def test_loading_code2wav_turns_on_the_cudnn_search_except_on_rocm(monkeypatch, 
     monkeypatch.setattr(code2wav_module, "Qwen3OmniMoeCode2Wav", _Vocoder)
     monkeypatch.setattr(model_utils, "load_weights_from_hf_shards", lambda **kwargs: None)
     monkeypatch.setattr(submodules, "Code2WavSubmodule", lambda **kwargs: "code2wav")
-    monkeypatch.setattr(qwen3_omni_model, "current_platform", SimpleNamespace(is_rocm=lambda: rocm))
+    monkeypatch.setattr(fp32_precision, "current_platform", SimpleNamespace(is_rocm=lambda: rocm))
     monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
     model = qwen3_omni_model.Qwen3OmniModel.__new__(qwen3_omni_model.Qwen3OmniModel)
     model.config, model.local_dir = Qwen3OmniModelConfig(), "unused"
