@@ -452,8 +452,8 @@ class AiterChunkedPrefill(GDNPrefillKernel):
     """``chunk_gated_delta_rule_opt_vk`` with in-place pool slots, for eager
     steps."""
 
-    # its own L2 norm reads q and k as contiguous rows, which the caller's
-    # normalisation hands it anyway
+    # the caller normalises q and k (compiled, in GDNManager.run) where the
+    # model asks for it, so AITER's own L2 norm stays off
     qk_l2norm_in_kernel = False
     takes_strided_inputs = False
 
@@ -483,6 +483,13 @@ class AiterChunkedPrefill(GDNPrefillKernel):
         assert q.shape[0] == plan.real_tokens, (q.shape, plan.real_tokens)
         self._fresh.zero(state)
         g, beta = gdn_gates(a, b, a_log, dt_bias)
+        # AITER's output stage (Triton, whichever prepare and hidden-state
+        # stages run) reads q and k as packed rows, a row stride of heads x K,
+        # and its Triton prepare and hidden-state stages read k that way. The
+        # caller's L2 norm hands over copies;
+        # with qk_l2norm off they are still the projection's column views,
+        # and only those are copied here.
+        q, k = q.contiguous(), k.contiguous()
         # the token `plan` gave each zero-span row, past the real ones
         if plan.borrowed:
             q, k, v, g, beta = (

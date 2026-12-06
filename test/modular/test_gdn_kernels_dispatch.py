@@ -1055,14 +1055,8 @@ def test_fresh_rows_read_zeros_and_carried_rows_keep_their_state():
     assert torch.equal(state[untouched], torch.ones(5, 2, 2, 2))
 
 
-@pytest.mark.parametrize("rows, hip", [(8, True), (16, False)])
-def test_an_eager_prefill_of_more_rows_than_the_state_has_keeps_off_aiters_hip_stage(
-    monkeypatch, rows, hip,
-):
-    """AITER 0.1.25's HIP hidden-state stage requires ``initial_state.size(0) >=
-    rows``, indexed or not. A bucket the pool refuses to capture warms up on the
-    eager kernel with all its rows on the sink: on an 8-row state, 16 rows take
-    the Triton stage and 8 keep the HIP one."""
+def _fake_aiter_prefill(monkeypatch) -> list[dict]:
+    """AITER's eager prefill entry points, recording each call's arguments."""
     calls = []
 
     def chunk_gated_delta_rule_opt_vk(**kwargs):
@@ -1073,7 +1067,37 @@ def test_an_eager_prefill_of_more_rows_than_the_state_has_keeps_off_aiters_hip_s
     aiter_gdn.build_gated_delta_rule_prefill_metadata = lambda *args, **kwargs: None
     aiter_gdn.chunk_gated_delta_rule_opt_vk = chunk_gated_delta_rule_opt_vk
     monkeypatch.setitem(sys.modules, aiter_gdn.__name__, aiter_gdn)
+    return calls
 
+
+def test_the_eager_prefill_hands_aiter_packed_q_and_k(monkeypatch):
+    """With qk_l2norm off, q and k reach the eager prefill as column views of
+    the fused projection. AITER's output stage reads them as packed rows, so
+    the kernel hands it contiguous copies of the same values."""
+    calls = _fake_aiter_prefill(monkeypatch)
+    kernel = AiterChunkedPrefill(_aiter_kernels())
+    plan = _prefill_plan((5, 3), [1, 2], [False, False])
+    kernel.plan(plan)
+    tokens, heads = 8, 2
+    fused = torch.randn(tokens, 3 * heads * 128, dtype=torch.bfloat16)
+    q, k, v = (t.view(tokens, heads, 128) for t in fused.split(heads * 128, dim=1))
+    assert not q.is_contiguous() and not k.is_contiguous()
+    gate = torch.zeros(tokens, heads, dtype=torch.bfloat16)
+    kernel.run(plan, q, k, v.contiguous(), gate, gate, torch.zeros(8, 1), torch.zeros(heads), torch.zeros(heads))
+    got = calls[0]
+    assert got["q"].is_contiguous() and got["k"].is_contiguous()
+    assert torch.equal(got["q"].squeeze(0), q) and torch.equal(got["k"].squeeze(0), k)
+
+
+@pytest.mark.parametrize("rows, hip", [(8, True), (16, False)])
+def test_an_eager_prefill_of_more_rows_than_the_state_has_keeps_off_aiters_hip_stage(
+    monkeypatch, rows, hip,
+):
+    """AITER 0.1.25's HIP hidden-state stage requires ``initial_state.size(0) >=
+    rows``, indexed or not. A bucket the pool refuses to capture warms up on the
+    eager kernel with all its rows on the sink: on an 8-row state, 16 rows take
+    the Triton stage and 8 keep the HIP one."""
+    calls = _fake_aiter_prefill(monkeypatch)
     kernel = AiterChunkedPrefill(_aiter_kernels())  # K = V = 128
     plan = _prefill_plan((4,) * rows, [0] * rows, [False] * rows)
     kernel.plan(plan)

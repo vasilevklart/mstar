@@ -324,6 +324,53 @@ def test_eager_prefill_with_a_zero_span_row():
     assert torch.equal(state[others], before[others])
 
 
+@pytest.mark.parametrize("prepare", ["flydsl", "triton"])
+def test_eager_prefill_without_qk_l2norm_reads_the_models_column_views(prepare, monkeypatch):
+    """With qk_l2norm off nothing normalises q and k before the kernel, so they
+    arrive as column views of the fused projection, each token's row strided
+    by its whole width. AITER's output stage reads q and k as packed rows, and
+    its Triton prepare, where its own check declines FlyDSL's (``triton``),
+    reads k that way. q and k are unit rows already, which the reference's own
+    norm leaves as they are."""
+    from aiter.ops.flydsl import linear_attention_prefill_kernels as prepare_kernels
+
+    if prepare == "flydsl" and not gdn_kernels_aiter._flydsl_prepares(DEV):
+        pytest.skip("AITER's own check declines FlyDSL's prepare on this GPU")
+    if prepare == "triton":
+        monkeypatch.setattr(prepare_kernels, "_is_cdna_mfma_arch", lambda: False)
+    # which prepare AITER ran, and what layout of q and k the kernel was handed
+    prepared, handed = [], []
+    flydsl_prepare, kernel_run = prepare_kernels.gdn_prepare_fwd_flydsl, AiterChunkedPrefill.run
+
+    def prepare_spy(*args, **kwargs):
+        prepared.append(True)
+        return flydsl_prepare(*args, **kwargs)
+
+    def run_spy(self, plan, q, k, *rest):
+        handed.append((q.is_contiguous(), k.is_contiguous()))
+        return kernel_run(self, plan, q, k, *rest)
+
+    monkeypatch.setattr(prepare_kernels, "gdn_prepare_fwd_flydsl", prepare_spy)
+    monkeypatch.setattr(AiterChunkedPrefill, "run", run_spy)
+    pool, manager = build(qk_l2norm=False)
+    w = weights()
+    rows = [("r0", 37), ("r1", 130), ("r2", 64)]
+    plan_step(pool, manager, rows, walk="prefill")
+    assert isinstance(manager.current_plan()._kernel, AiterChunkedPrefill)
+    x = inputs(sum(s for _, s in rows))
+    x["q"], x["k"] = l2norm(x["q"]).to(torch.bfloat16), l2norm(x["k"]).to(torch.bfloat16)
+    x = fused_views(x)
+    assert not x["q"].is_contiguous() and not x["k"].is_contiguous()
+    state = pool.block("state", 0)
+    before = state.clone()
+    out = run(manager, pool, x, w)
+    torch.cuda.synchronize()
+    assert handed == [(False, False)], "q and k reached the kernel already copied"
+    assert bool(prepared) is (prepare == "flydsl")
+    check_rows(out, state, before, rows, slots_of(pool, [r for r, _ in rows]), [False] * len(rows),
+               x, w, torch.float32, 128 ** -0.5)
+
+
 # --- the prefills a captured bucket runs -------------------------------------------
 
 CAPTURED = {"chunked": AiterCapturedChunkedPrefill, "sequential": AiterSequentialPrefill}
