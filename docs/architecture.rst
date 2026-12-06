@@ -55,6 +55,19 @@ outright cannot leave workers behind holding GPU memory. The conductor watches t
 server the same way, so an API server that is killed outright takes the whole deployment
 down with it. SIGINT and SIGTERM shutdowns are unaffected.
 
+Compile pool
+------------
+
+Inductor compiles in a pool of worker processes. By default it retires the pool after a
+minute without a compile, and starts a new one for the next compile. On Python before
+3.12.8, and on 3.13.0, a worker of the new pool that starts while the old pool shuts down
+can wait forever, and so does the compile that gave it a job
+(`pytorch/pytorch#200848 <https://github.com/pytorch/pytorch/issues/200848>`_). On those
+versions, each M* worker with a GPU starts its pool before it loads its model, without the
+retire. The pool then keeps up to ``TORCHINDUCTOR_COMPILE_THREADS`` idle processes and
+their host memory for the life of the worker. Lowering that variable keeps fewer of them,
+and doesn't change any compile-cache key.
+
 Core design principles
 ----------------------
 
