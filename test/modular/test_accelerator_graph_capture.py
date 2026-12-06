@@ -504,7 +504,7 @@ def test_a_required_region_fails_startup_on_every_cause_but_no_graph_backend(cau
         fail_if_required_regions_dropped(regions)
         return
     with pytest.raises(RuntimeError, match=(
-        rf"^required regions have no graph for {cause}: hift vocode bs=2 total_tokens=8, and no eager path"
+        rf"^required regions have shapes with no graph \({cause}: hift vocode bs=2 total_tokens=8\), and no eager path"
     )):
         fail_if_required_regions_dropped(regions)
 

@@ -349,8 +349,8 @@ def fail_if_required_regions_dropped(regions: Mapping[str, Mapping[str, "Piecewi
     }
     if missing:
         raise RuntimeError(
-            f"required regions have no graph for {_by_cause(missing)}, and no eager path serves them: "
-            "free GPU memory, or capture fewer of their shapes"
+            f"required regions have shapes with no graph ({_by_cause(missing)}), and no eager path serves "
+            "them: free GPU memory, or capture fewer of their shapes"
         )
 
 

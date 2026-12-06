@@ -117,7 +117,7 @@ Per-model knobs, read when the model or its submodule is built.
 | Variable | Default | Meaning |
 |----|----|----|
 | `MSTAR_COMPILE_LEVEL` | `1` | Compile tuning level for captured forwards. `mstar serve -O` sets this variable. [Compile levels](/cold-start#compile-levels) |
-| `MSTAR_REQUIRE_ACCELERATOR_GRAPHS` | `0` | `1` fails startup when a requested graph bucket has no graph on the worker; the error names each bucket's cause. Otherwise the worker logs them and serves those steps eagerly or from a larger bucket's graph. |
+| `MSTAR_REQUIRE_ACCELERATOR_GRAPHS` | `0` | `1` fails startup when a requested graph bucket has no graph on the worker; the error names each bucket's cause. Otherwise the worker logs them and serves those steps eagerly or from a larger bucket's graph. A model's required region fails startup on any cause but no graph backend, whatever this is set to. |
 | `MSTAR_RECOMPILE_LIMIT` | `84` | Dynamo's recompile limit, clamped to \[8, 256\]. Raise it if the logs show `hit config.recompile_limit`. |
 | `MSTAR_KERNEL_TABLES` | unset | Search directories for kernel tuning tables, separated by the platform path separator. Use the same tables on all ranks. |
 | `MSTAR_COMPILE_DETERMINISTIC` | config's `knobs: compile_deterministic`, else `0` | Enable deterministic Inductor mode for Qwen3.5 decode captures. Its prefill, mixed and vision captures already use this mode. |

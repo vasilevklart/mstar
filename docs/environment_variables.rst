@@ -41,7 +41,8 @@ Communication
        graph bucket has no graph on it, instead of serving its steps eagerly
        at 10-20x the latency or from a larger bucket's graph. The error names
        each bucket's cause. Off by default: the worker logs them and keeps
-       running.
+       running. A model's required region fails startup on any cause but no
+       graph backend, whatever this is set to.
    * - ``MSTAR_DEPLOYMENT_TOKEN``
      - random per launch
      - Mixed into the namespace of the SHM tensor files and arena segments,
