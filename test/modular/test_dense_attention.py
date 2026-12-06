@@ -239,9 +239,9 @@ class TestPrefixGather:
 
 
 class TestBackendSelection:
-    def test_dense_spec_builds_dense_when_fa3_is_there(self):
-        """...and degrades to the paged backend when it is not: the two are
-        drop-in for each other, so a missing wheel costs speed, not serving."""
+    def test_a_dense_spec_on_a_cpu_device_degrades_to_the_paged_backend(self):
+        """on any host, since no varlen kernel takes CPU tensors: the two are
+        drop-in for each other, so the CPU tests serve through FlashInfer's."""
         spec = AttentionSpec(
             resource_key="attn",
             nodes={"llm"},
@@ -260,11 +260,8 @@ class TestBackendSelection:
                 },
             ),
         )
-        expected = (
-            DenseAttentionManager if _fa3_unavailable_reason(device) is None
-            else FlashInferManager
-        )
-        assert isinstance(manager, expected)
+        assert _fa3_unavailable_reason(device) == "no varlen kernel takes CPU tensors"
+        assert type(manager) is FlashInferManager
         assert manager.depends_on() == {"kv"}
 
     def _build_on_cuda(self, monkeypatch, fa3_reason, flashinfer_reason, flashinfer_backend="auto"):

@@ -83,6 +83,8 @@ def _fa3_has_kernel(capability: tuple[int, int]) -> bool:
 def _fa3_unavailable_reason(device: torch.device | None = None) -> str | None:
     """why no varlen kernel can run on ``device`` (the current GPU if None): none
     imported (fa3-fwd, and AITER on ROCm), or fa3-fwd has none for its capability"""
+    if platform_of(device).is_cpu():
+        return "no varlen kernel takes CPU tensors"
     if _VARLEN_IMPORT_ERROR is not None:
         return _VARLEN_IMPORT_ERROR
     capability = current_platform.cuda_capability(device)
