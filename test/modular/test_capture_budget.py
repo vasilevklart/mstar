@@ -35,6 +35,7 @@ from mstar.engine.accelerator_graph_runner import (
     plan_captures,
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, SubmoduleStep
+from mstar.platforms import current_platform
 from mstar.testing_utils.engine import make_engine, make_mgmt
 
 _GIB = 2**30
@@ -418,7 +419,7 @@ def _fails_in_capture_end(x: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize("forward", [
     _succeeds, _runs_out_of_memory,
     pytest.param(_fails_in_capture_end, marks=pytest.mark.skipif(
-        torch.version.hip is not None,
+        current_platform.is_rocm(),
         reason="HIP doesn't refuse the unjoined side stream at capture_end: the matmul on it never returns, "
                "a hang in C that pytest-timeout can't stop")),
 ])
@@ -449,9 +450,9 @@ def test_a_throwaway_capture_frees_its_memory_pass_or_fail(forward, monkeypatch)
 @requires_cuda
 @pytest.mark.gpu_exclusive
 @pytest.mark.xfail(
-    torch.version.hip is not None, strict=True,
-    reason="sizing reads executable memory through libcuda, so it counts none on ROCm; "
-           "these 8 HIP graphs take ~16 MiB on an MI300X that it doesn't count")
+    not current_platform.is_cuda(), strict=True, raises=AssertionError,
+    reason="sizing measures a graph's executable memory through libcuda and counts it only on CUDA "
+           "(`_capture_thrown_away`), so the capture plan leaves it out on ROCm: a plan gap, issue to file")
 def test_graphs_take_no_more_executable_memory_than_sizing_counts():
     """A graph's executable memory is outside the allocator, so no pool shows
     it. On Qwen3-Omni, 162 graphs held 724 MiB beyond their pools, and capture
