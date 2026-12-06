@@ -51,6 +51,7 @@ MESSAGE = 0xBEEF
 FRAME = 1920  # Qwen3-TTS samples per codec frame (24 kHz)
 SCHEDULE = (1, 3, 8, 16)  # the codec's first windows, in frames
 CHUNK = 25  # frames per window after the ramp
+CAPTURE_LENGTHS = tuple(f * FRAME for f in sorted({*SCHEDULE, CHUNK}))  # samples, a window each
 CAPTURE_BATCH_SIZES = (1, 2, 4, 8, 16, 32)  # the codec's
 RESAMPLED_RATES = (16000, 48000)  # copies the detector must still find the mark in
 
@@ -128,13 +129,16 @@ class _NoResources:
         pass
 
 
-def captured_runners(wmk: AudioSealWatermarker, batch_sizes=CAPTURE_BATCH_SIZES) -> dict:
-    """The engine's captures of the codec's watermark lengths, as Qwen3-TTS's
+def captured_runners(
+    wmk: AudioSealWatermarker, lengths=CAPTURE_LENGTHS, batch_sizes=CAPTURE_BATCH_SIZES,
+) -> dict:
+    """The engine's captures of the watermark at ``lengths`` (samples) and
+    ``batch_sizes``, by default the codec's, as Qwen3-TTS's
     ``get_piecewise_accelerator_graph_configs`` declares them (CUDA only)."""
     from mstar.engine.accelerator_graph_backend import get_accelerator_graph_backend
     from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunner
 
-    configs = wmk.piecewise_configs([f * FRAME for f in {*SCHEDULE, CHUNK}], batch_sizes)
+    configs = wmk.piecewise_configs(list(lengths), batch_sizes)
     pool = get_accelerator_graph_backend(wmk.device).graph_pool_handle()
     runners = {}
     for label, config in configs.items():

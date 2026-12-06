@@ -346,40 +346,23 @@ def test_calls_that_miss_the_captures_say_so_once(caplog):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph capture needs CUDA")
 def test_engine_captures_replay_the_eager_watermark_bit_for_bit():
     """The engine's piecewise runner captures ``_mark_pcm16`` per length and
-    batch bucket. At a bucket's batch size a replay gives the eager call's
-    samples and caches exactly, step after step; a batch padded up to its
+    batch bucket, built and captured by ``audio_watermark_check``'s own
+    ``captured_runners``. At a bucket's batch size a replay gives the eager
+    call's samples and caches exactly, step after step; a batch padded up to its
     bucket, or a final chunk padded to a captured length, convolves another
     shape, which cuDNN may run with another TF32 algorithm: within 2 steps of
     PCM16 on Hopper, up to 14 on an A100, so other GPUs get 1e-3 of full scale.
     Detection is unchanged either way."""
-    from mstar.engine.accelerator_graph_backend import get_accelerator_graph_backend
-    from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunner
     from mstar.platforms import current_platform
 
+    check = pytest.importorskip("benchmark.audio_watermark_check")
     padded_bound = 2 if current_platform.has_cuda_capability(9, 0) else 33
-
-    class NoResources:
-        def build_accelerator_graph_buffers(self, *args, **kwargs):
-            pass
-
-        def ingest_capture_row(self, rid):
-            pass
-
     frame = 320 * 6
     wmk = AudioSealWatermarker(_random_generator().cuda(), AudioWatermarkConfig(enabled=True, message=0xBEEF),
                                import_audioseal()[1])
-    configs = wmk.piecewise_configs([frame, 3 * frame], [1, 2, 4])
-    pool = get_accelerator_graph_backend(wmk.device).graph_pool_handle()
-    runners = {}
-    for label, config in configs.items():
-        runner = PiecewiseAcceleratorGraphRunner(
-            label=label, config=config, resources={}, step_runner=NoResources(), device=wmk.device,
-            autocast_dtype=None, num_slots=1, memory_pool=pool,
-        )
-        runner.warmup_and_capture(None)  # no plan: every bucket
-        assert runner.any_graphs and not runner.dropped_shapes
-        runners[label] = runner
-    pcm = [(_speechlike(7 * frame, seed=s).clamp(-1, 1) * 32767).to(torch.int16).cuda() for s in range(30, 34)]
+    runners = check.captured_runners(wmk, [frame, 3 * frame], [1, 2, 4])  # refuses a dropped shape
+    assert len(runners) == 2 and all(runner.any_graphs for runner in runners.values())
+    pcm =[(_speechlike(7 * frame, seed=s).clamp(-1, 1) * 32767).to(torch.int16).cuda() for s in range(30, 34)]
 
     def steps(streams_used, exact):
         replayed, eager = [WatermarkStream() for _ in streams_used], [WatermarkStream() for _ in streams_used]
