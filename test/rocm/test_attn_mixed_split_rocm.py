@@ -3,8 +3,8 @@
 `FlashInferMixedWrapper` plans the one-token rows on the decode wrapper and
 the prompt rows on the prefill wrapper, with the backend and decode
 tensor-core choice ``flashinfer_kwargs`` gives ROCm (fa2). Checked eagerly and
-as the engine runs it: planned at capture, captured, then replanned for other
-mixes and replayed.
+as the engine runs it: planned at capture, captured, then replanned directly
+for other mixes and replayed.
 
     pytest test/rocm/test_attn_mixed_split_rocm.py
 """
@@ -152,6 +152,10 @@ def test_captured_mixed_step_replays_other_mixes():
     for i, rows in enumerate(REPLAY_ROWS):
         plan = _layout(rows)
         mixed.plan(causal=True, dtype=torch.bfloat16, **plan)
+        # replanned on FlashInfer's planner directly (`_plan_direct`): on a build it wasn't
+        # checked against, each half would fall back to plan() with only a warning
+        assert mixed._prefill._planner_args is not None, "the prompt rows' replan should be direct"
+        assert mixed._decode._planner_args is not None, "the decode rows' replan should be direct"
         q = torch.randn(BUCKET_TOKENS, QO_HEADS, DIM, generator=torch.Generator(device=DEV).manual_seed(i),
                         device=DEV).to(torch.bfloat16)
         q_buf.copy_(q)

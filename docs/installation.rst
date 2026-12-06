@@ -325,7 +325,8 @@ nothing at install time:
 
 Its kernels compile with ``hipcc`` on first use, into ``~/.cache/flashinfer``
 (``FLASHINFER_WORKSPACE_BASE`` moves it). The fork supports ``gfx942`` and ``gfx950`` GPUs
-only.
+only. Use the ``v0.6.18+amd.2`` tag: M* plans captured attention faster on it, and on
+another tag it falls back to FlashInfer's own planner with a warning.
 
 omnivoice (OmniVoice)
 ---------------------

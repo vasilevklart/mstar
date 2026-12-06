@@ -67,7 +67,7 @@ def test_every_cuda_seam_mstar_reaches_is_emulated():
         import flashinfer  # under the emulator, the whole package is the stand-in
         assert "fake_libs" in flashinfer.__file__, flashinfer.__file__
         from mstar.engine.resources.attn import wrappers  # mstar's pin moves, so must the stand-in
-        assert flashinfer.__version__ in wrappers.DIRECT_PLAN_FLASHINFER_VERSIONS, flashinfer.__version__
+        assert flashinfer.__version__ == wrappers.DIRECT_PLAN_FLASHINFER_VERSIONS["cuda"], flashinfer.__version__
 
         def resolves(name):
             obj = importlib.import_module(name.split(".")[0])

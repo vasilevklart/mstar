@@ -35,30 +35,37 @@ logger = logging.getLogger(__name__)
 # (vLLM's fast_plan_decode over FlashInfer's fast_decode_plan, SGLang's
 # fast_prefill_plan) with FlashInfer pinned to one version, because the
 # direct call restates FlashInfer's planner arguments and per-plan state.
-# So it runs only on the versions here, which test_flashinfer_direct_plan.py
-# and test_attn_mixed_split.py have compared with ``plan()`` on a GPU; on any
-# other, a captured wrapper plans with ``plan()``. pyproject.toml pins the
-# same version.
-DIRECT_PLAN_FLASHINFER_VERSIONS = frozenset({"0.7.2"})
+# So it runs only on the one version checked for each platform here; on any
+# other, a captured wrapper plans with ``plan()``. NVIDIA's is the release
+# pyproject.toml pins. ROCm's is AMD's build the install docs name: its
+# prefill and decode planners take 0.7.2's arguments (the prefill module's,
+# which tensor-core decode also plans with, through
+# ``_plan_with_upstream_signature``), and its plan keeps the row count as a
+# view of the qo_indptr it was given (``_pin_row_count``). Before changing a
+# version, run on that platform's GPU test_flashinfer_direct_plan.py, which
+# compares the direct path with ``plan()``, and the captured mixed step's
+# replans: test_attn_mixed_split.py on NVIDIA, test/rocm/
+# test_attn_mixed_split_rocm.py on ROCm.
+DIRECT_PLAN_FLASHINFER_VERSIONS = {"cuda": "0.7.2", "rocm": "0.6.18+amd.2"}
 
 
 @functools.cache
 def _direct_plan_supported() -> bool:
     import flashinfer
 
+    rocm = current_platform.is_rocm()
+    checked = DIRECT_PLAN_FLASHINFER_VERSIONS["rocm" if rocm else "cuda"]
     # a stand-in module (CPU tests) has no version: not a checked one
     version = getattr(flashinfer, "__version__", None)
-    if version in DIRECT_PLAN_FLASHINFER_VERSIONS:
+    if version == checked:
         return True
-    checked = ", ".join(sorted(DIRECT_PLAN_FLASHINFER_VERSIONS))
     logger.warning(
-        "FlashInfer %s is not a version the attention wrappers' direct planner calls were "
+        "FlashInfer %s is not the version the attention wrappers' direct planner calls were "
         "checked against (%s), so captured wrappers plan with FlashInfer's plan(), which is "
-        "slower. Install the pinned version (pip install flashinfer-python==%s) to use them.",
-        version, checked, max(
-            DIRECT_PLAN_FLASHINFER_VERSIONS,
-            key=lambda v: tuple(int(p) for p in v.split(".") if p.isdigit()),
-        ),
+        "slower. Install %s to use them.",
+        version, checked,
+        f"AMD's FlashInfer v{checked} (installation docs)" if rocm
+        else f"the pinned version (pip install flashinfer-python=={checked})",
     )
     return False
 
@@ -347,7 +354,6 @@ class FlashInferPrefillWrapper(PagedKernel):
             finally:
                 # also on a raise: copies already issued still read the pinned buffers
                 self._pinned_done.record()
-            self._pin_row_count()
             return
         self.dtype = dtype
         self._workspace.plan(
@@ -417,6 +423,9 @@ class FlashInferPrefillWrapper(PagedKernel):
             seq_lens=kv_lens,
             window_left=window_left,
         )
+        # before the planner arguments take it: AMD's build keeps it as a view of the staging buffer,
+        # which every plan rewrites
+        self._pin_row_count()
         self._planner_args = self._direct_planner_args(causal)
         self._planner_key = None if self._planner_args is None else key
 
@@ -451,7 +460,8 @@ class FlashInferPrefillWrapper(PagedKernel):
         """What FlashInfer's ``plan`` does per step on the path
         ``_direct_planner_args`` checked: its checks, the four index copies
         into the captured buffers, the per-step lengths it keeps, then its
-        planner. Not its ``_kv_lens_buffer`` copy, which fa2/fa3 do not read."""
+        planner. Not its ``_kv_lens_buffer`` copy, which fa2/fa3 do not read
+        (nor does AMD's fa2 paged run, which takes it and drops it)."""
         w = self.attn_wrapper
         n = indices.shape[0]
         qo = qo_indptr.numpy()
@@ -466,7 +476,9 @@ class FlashInferPrefillWrapper(PagedKernel):
         w._paged_kv_indptr_buf.copy_(kv_indptr, non_blocking=True)
         w._paged_kv_last_page_len_buf.copy_(last_page_len, non_blocking=True)
         w._paged_kv_indices_buf[:n].copy_(indices, non_blocking=True)
-        w._qo_indptr_last = total
+        # FlashInfer 0.7.2's plan keeps the step's row count; AMD's build has no such state
+        if hasattr(w, "_qo_indptr_last"):
+            w._qo_indptr_last = total
         w._max_q_len = int((qo[1:] - qo[:-1]).max())
         w._max_kv_len = int(kv_lens.numpy().max())
         args = self._planner_args
@@ -734,8 +746,10 @@ class FlashInferDecodeWrapper(PagedKernel):
         """Whether a resident step can fill this wrapper's paged arrays in its
         graph (``gather_resident``) and leave the host only the schedule:
         ``plan_schedule`` stands for a full plan once the first plan took the
-        path ``_plan_direct`` reproduces."""
-        return self._planner_args is not None
+        path ``_plan_direct`` reproduces. Not on ROCm: AMD's build plans
+        directly, but resident steps (and the repeats that need them) are
+        unchecked there."""
+        return self._planner_args is not None and not current_platform.is_rocm()
 
     def plan_schedule(self, indptr: torch.Tensor, kv_lens: torch.Tensor) -> None:
         """FlashInfer's planner alone, from the host indptr and lengths, for a
