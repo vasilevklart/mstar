@@ -55,6 +55,35 @@ outright cannot leave workers behind holding GPU memory. The conductor watches t
 server the same way, so an API server that is killed outright takes the whole deployment
 down with it. SIGINT and SIGTERM shutdowns are unaffected.
 
+Compile pool
+------------
+
+Inductor compiles in a pool of worker processes. By default it retires the pool after a
+minute without a compile, and starts a new one for the next compile. A worker of the new
+pool that starts while the old pool shuts down can wait forever, and so does the compile
+that gave it a job (`pytorch/pytorch#200848
+<https://github.com/pytorch/pytorch/issues/200848>`_). Python 3.12.8 and 3.13.1 shortened
+that window but didn't close it, so on every Python each M* worker with a GPU starts the
+pool's sidecar process without the retire as it builds its engine, before it loads its
+model. With ``TORCHINDUCTOR_COMPILE_THREADS=1`` there is no pool, and nothing starts.
+Otherwise the sidecar starts ``TORCHINDUCTOR_COMPILE_THREADS`` compile processes at its
+first wakeup, which Inductor sends as the worker's first compile starts, or at its first
+job; a worker that never compiles keeps only the sidecar. The compile processes then stay,
+idle between compiles, with their host memory, for the life of the worker. Unset, that
+variable is the smaller of 32 and the number of CPUs the worker may use, so eight GPU
+workers on one host keep eight sidecars and up to 256 compile processes. Lowering it keeps
+fewer, and doesn't change any compile-cache key. With
+``TORCHINDUCTOR_FX_COMPILE_MODE=subprocess``, Inductor compiles in a child process whose
+own pool still retires; M* warns when it is set, unless
+``TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL=0`` turns that retire off. ``TORCH_WARM_POOL=0``,
+torch's switch for no pool before the first compile, has M* start none either: the pool
+Inductor builds at the first compile then retires, unless
+``TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL=0`` turns the retire off, and M* warns of it.
+
+One way to the hang remains, and it isn't new: when a compile process dies (killed for
+memory, or a crash), the sidecar starts a new pool at once, while the broken one may still be
+shutting down. Torch 2.10 to 2.14 do this; 2.15 waits for the broken pool first.
+
 Core design principles
 ----------------------
 
