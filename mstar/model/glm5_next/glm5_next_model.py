@@ -148,13 +148,14 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             self.config.moe_quant_kernel = str(kwargs["moe_quant_kernel"])
         if "mtp_num_draft_tokens" in kwargs:
             k = kwargs["mtp_num_draft_tokens"]
+            whole = not isinstance(k, bool) and isinstance(k, int) and k >= 0
+            if whole:
+                self.config.mtp_num_draft_tokens = k
             # a prompt leaves two verify blocks of the context free: k must leave room for both
-            if (isinstance(k, bool) or not isinstance(k, int) or k < 0
-                    or self.config.context_limit - 2 * (k + 1) < 1):
+            if not whole or self.config.prompt_limit < 1:
                 raise ValueError(
                     f"mtp_num_draft_tokens must be an integer from 0 (off) to "
                     f"{(self.config.context_limit - 3) // 2}, got {k!r}")
-            self.config.mtp_num_draft_tokens = k
         if "prefill_graphs" in kwargs:
             # bool("false") is True
             if not isinstance(kwargs["prefill_graphs"], bool):
@@ -197,7 +198,8 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         # The most tokens one image, and one whole video, is resized to, never past the processors' own budgets
         # (`_budget`). Unset, half the context window (1024 of 2048), so an attachment at it leaves the other half
         # to the rest of the prompt and the reply. One the prompt can't hold would turn every large attachment
-        # into a 400, so it is refused here.
+        # into a 400, so it is refused here; one under that still has to leave room for the text and the
+        # attachment's own tokens, which the deployment knows and this check doesn't.
         window, limit = self.config.context_limit, self.config.prompt_limit
         self._media_budgets: dict[str, int] = {}
         for modality, key in (("image", "max_image_tokens"), (VIDEO, "max_video_tokens")):
@@ -210,8 +212,9 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             if budget > limit:
                 raise ValueError(
                     f"{key} is {budget}, past the {limit} tokens a prompt holds in GLM-5.3-Flash's {window}-token "
-                    f"window, so every attachment resized to it would get a 400; set at most {limit}, or leave it "
-                    f"unset for {min(window // 2, limit)}"
+                    f"window, so every attachment resized to it would get a 400; leave it unset for "
+                    f"{min(window // 2, limit)}, or set one that leaves room for the prompt's text and each "
+                    "attachment's own tokens (its two sentinels, and a video's frame stamps)"
                 )
             self._media_budgets[modality] = budget
         self._image_processor = None

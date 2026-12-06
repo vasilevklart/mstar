@@ -420,6 +420,12 @@ def test_budgets_cap_an_image_and_a_whole_video():
     model._video_processor = Glm5NextVideoProcessor()
     image = model._image_intake(_image(560, 840, 6), {})
     assert sum(image.tokens) <= 16 and sum(_model()._image_intake(_image(560, 840, 6), {}).tokens) > 16
+    # within the processor's own budget, which the checkpoint's config may set lower
+    wide = Glm5NextModel("x", config_variant="reduced", vision=True, kda_conv_dtype=torch.float32, max_image_tokens=32)
+    wide._image_processor = _image_processor()
+    assert sum(wide._image_intake(_image(560, 840, 6), {}).tokens) > 20
+    wide._image_processor.max_image_tokens = 20
+    assert sum(wide._image_intake(_image(560, 840, 6), {}).tokens) <= 20
     meta = {"total_num_frames": 8, "fps": 4.0, "width": 336, "height": 224, "duration": 2.0,
             "video_backend": "torchcodec", "frames_indices": list(range(8))}
     torch.manual_seed(7)

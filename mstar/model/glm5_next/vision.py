@@ -26,8 +26,9 @@ class Glm5NextVisionEncoderSubmodule(PackedBlockLoopEncoder):
     """The tower's block loop replays as a captured region per patch bucket; the patch embed and the merge and
     projector run eagerly around it. A step's requests pack into one replay (`PackedBlockLoopEncoder`)."""
 
-    # A replay's patch counts. An image of the processor's default 8000-token budget is 32000 patches, past the
-    # top one, so it runs the block loop eagerly.
+    # A replay's patch counts. One image always fits one: its budget is at most the 2046 tokens a prompt holds
+    # (`Glm5NextModel.__init__`), 8184 patches. Only a step that packs several can go past the top one, and runs
+    # the block loop eagerly.
     BLOCK_LOOP_PATCH_BUCKETS = [256, 512, 1024, 2048, 4096, 8192, 16384]
     # Requests per step: their patches and position ids pack by concatenation, and the output is cut back apart
     # by `spatial_merge_size`.
