@@ -9,6 +9,7 @@ sys.path.insert(0, ".")
 
 import pytest
 import torch
+import triton.language as tl
 
 from mstar.kernels import DeviceKey, registry, table
 from mstar.platforms import current_platform
@@ -68,6 +69,66 @@ def test_a_row_without_its_tiles_is_refused(tuned_table):
     _write(tuned_table, {"*": None})
     with pytest.raises(ValueError, match="needs its tiles"):
         kernels.get_config(M=4, E=8, N=64, K=32, top_k=2)
+
+
+TILE = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 1}
+
+
+@pytest.mark.parametrize("missing", ["num_warps", "num_stages"])
+def test_a_row_with_hip_options_but_not_its_warps_and_stages_is_refused(tuned_table, missing):
+    """Its options launch in a config of their own, which takes the warps and stages too. The down
+    GEMM's come from its gate/up's."""
+    row = {**TILE, "num_warps": 4, "num_stages": 2}
+    _write(tuned_table, {"*": {**row, "down": {"waves_per_eu": 2}}})
+    assert kernels.get_config(M=4, E=8, N=64, K=32, top_k=2)[1]["waves_per_eu"] == 2
+
+    del row[missing]
+    _write(tuned_table, {"*": {**row, "kpack": 2}})
+    registry.reset_lookups()
+    kernels._TILE_ROWS.clear()
+    with pytest.raises(ValueError, match="needs num_warps and num_stages"):
+        kernels.get_config(M=4, E=8, N=64, K=32, top_k=2)
+
+
+def test_a_rows_hip_options_launch_in_a_config_and_plain_rows_at_the_launch(monkeypatch):
+    """HIP options passed at a traced launch never reach triton.compile, so a row with them
+    launches fused_moe_kernel under a one-config autotune that carries them with the row's warps
+    and stages, one per set of options; a plain row launches the kernel itself, warps and stages
+    at the launch."""
+    launches = []
+
+    class Kernel:
+        def __init__(self, name):
+            self.name = name
+
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launches.append((self.name, kwargs))
+
+    wrapped = []
+    real = kernels._with_launch_options
+    monkeypatch.setattr(kernels, "fused_moe_kernel", Kernel("kernel"))
+    monkeypatch.setattr(kernels, "_with_launch_options", lambda options: (wrapped.append(options), Kernel("tuned"))[1])
+    m, e, n, k, top_k = 4, 8, 64, 32, 2
+    ids = torch.zeros(m, top_k, dtype=torch.int32)
+    tensors = (torch.zeros(m, k), torch.zeros(e, n, k), torch.zeros(m * top_k, n), torch.zeros(m, top_k), ids,
+               torch.zeros(64, dtype=torch.int32), torch.zeros(4, dtype=torch.int32), torch.zeros(1, dtype=torch.int32))
+    hip = {"num_warps": 8, "num_stages": 2, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "kpack": 2}
+    for options in (hip, {"num_warps": 4, "num_stages": 2}):
+        kernels.invoke_fused_moe_kernel(*tensors, False, top_k, {**TILE, **options}, tl.bfloat16)
+
+    assert wrapped == [tuple(hip.items())]
+    (tuned, tuned_kwargs), (plain, plain_kwargs) = launches
+    assert (tuned, plain) == ("tuned", "kernel")
+    assert tuned_kwargs.keys().isdisjoint(hip) and tuned_kwargs.items() >= TILE.items()
+    assert plain_kwargs.items() >= {**TILE, "num_warps": 4, "num_stages": 2}.items()
+
+    monkeypatch.undo()
+    autotuner = real(tuple(hip.items()))
+    assert real(tuple(hip.items())) is autotuner
+    assert autotuner.fn is kernels.fused_moe_kernel and len(autotuner.configs) == 1
+    config = autotuner.configs[0]
+    assert (config.kwargs, config.num_warps, config.num_stages) == (
+        {name: hip[name] for name in kernels.HIP_OPTIONS}, 8, 2)
 
 
 @CUDA
@@ -199,7 +260,7 @@ def test_compiled_fused_experts_is_one_graph():
 
 # Launch options only Triton's HIP backend takes. An eager CUDA launch raises on them
 # ("Keyword argument ... was specified but unrecognised").
-HIP_LAUNCH_OPTIONS = frozenset({"waves_per_eu", "matrix_instr_nonkdim", "kpack"})
+HIP_LAUNCH_OPTIONS = frozenset(kernels.HIP_OPTIONS)
 
 
 def _tuned_on_amd(path) -> bool:

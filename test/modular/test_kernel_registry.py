@@ -339,6 +339,7 @@ def test_on_amd_a_moe_gemm_row_takes_hip_options_timed_for_each_gemm(monkeypatch
     result = sweep.run_bucket(512, None)
 
     up, down = sweep.tiles(result.best)
+    assert tuple(moe_gemm.AMD_OPTIONS) == moe_gemm.kernels.HIP_OPTIONS  # the options a launch carries
     assert set(moe_gemm.AMD_OPTIONS) <= set(up) and set(moe_gemm.AMD_OPTIONS) <= set(down)
     assert (up["waves_per_eu"], down["waves_per_eu"]) == (2, 0)
     assert up in timed["up"] and down in timed["down"]

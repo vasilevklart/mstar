@@ -5,13 +5,19 @@ MoE with default tiles and with every tuned config shipped for this GPU,
 each vs an fp32 torch MoE at Qwen3-Omni's expert sizes (E=128, Thinker
 hidden 2048 / inter 768 / top-8, Talker 1024 / 384 / top-6) and, where the
 MI300X's table has them, Qwen3.5-35B-A3B's (E=256, hidden 2048 / inter 512 /
-top-8). Eager and graph replay. The table checks fail on an AMD GPU other than the MI300X
-and the MI325X, the two Qwen3-Omni's tables ship for.
+top-8). Eager and graph replay, and a row's HIP options in the kernels it compiles to, eagerly
+and under torch.compile. The table checks skip on an AMD GPU other than the MI300X and the
+MI325X, the two Qwen3-Omni's tables ship for.
 
     pytest test/rocm/test_fused_moe.py
 """
 
 from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -195,9 +201,9 @@ def _this_gpu() -> str:
 
 
 def _require_a_table_gpu() -> str:
-    """The name device_key gives this GPU, one the tables ship for. Another AMD GPU skips, told
-    apart by its PCI id, by which device_key names an MI300X or MI325X that libdrm can't: one of
-    those it mis-named fails, and so does a GPU whose PCI id sysfs doesn't give."""
+    """The name device_key gives this GPU, which must be one the tables ship for. Any other AMD GPU
+    skips, told apart by its PCI id. device_key names an MI300X or MI325X by that id when libdrm
+    can't, so one it mis-named fails here, as does a GPU whose PCI id sysfs doesn't give."""
     from mstar.kernels import table
 
     name = table.device_key().name
@@ -239,6 +245,143 @@ def test_every_shipped_config_matches_reference(monkeypatch):
             _assert_matches(out, _reference(x, w1, w2, weights, ids))
         except AssertionError as e:
             raise AssertionError(f"dims {dims} M={m} config {cfg}: {e}") from e
+
+
+# Triton's HIP backend's defaults, which a launch that lost a row's option compiles with
+_HIP_DEFAULTS = {"waves_per_eu": 0, "matrix_instr_nonkdim": 0, "kpack": 1}
+_LAUNCH_NAMES = ("num_warps", "num_stages", *_HIP_DEFAULTS)
+
+
+def _shows(configs) -> set[str]:
+    """What a row's (gate/up, down) launch options would show lost: each HIP option off its
+    default, and a down GEMM whose HIP options differ from its gate/up's."""
+    shown = {name for name, default in _HIP_DEFAULTS.items() if any(c.get(name, default) != default for c in configs)}
+    if any(configs[0].get(name) != configs[1].get(name) for name in _HIP_DEFAULTS):
+        shown.add("down's own options")
+    return shown
+
+
+def _hip_rows():
+    """(dims, M, get_config's pick) for each row of this GPU's tables with HIP options, the ones that
+    show the most first."""
+    from mstar.utils.fused_moe import kernels
+
+    assert set(_HIP_DEFAULTS) == set(kernels.HIP_OPTIONS)
+    _require_a_table_gpu()
+    return sorted((row for row in _shipped_tables() if any(name in row[2][0] for name in _HIP_DEFAULTS)),
+                  key=lambda row: -len(_shows(row[2])))
+
+
+def _rows_with_hip_options():
+    """Rows of :func:`_hip_rows` that together show any option lost and a down GEMM given its
+    gate/up's options."""
+    picked, shown = [], set()
+    for row in _hip_rows():
+        if _shows(row[2]) - shown:
+            picked.append(row)
+            shown |= _shows(row[2])
+    missing = {*_HIP_DEFAULTS, "down's own options"} - shown
+    assert not missing, f"no row with HIP options in this GPU's tables shows {sorted(missing)} ({_this_gpu()})"
+    return picked
+
+
+# Runs fused_experts at each [E, inter, hidden, top_k, M] of argv 1 (JSON), eagerly or compiled
+# (argv 2), and prints the launch options (argv 3) of each fused_moe_kernel in TRITON_CACHE_DIR.
+_LAUNCH_OPTIONS_SEEN = """
+import glob, json, os, sys
+import torch
+from mstar.utils.fused_moe import fused_experts
+
+run = fused_experts if sys.argv[2] == "eager" else torch.compile(fused_experts, dynamic=False)
+for e, inter, hidden, top_k, m in json.loads(sys.argv[1]):
+    g = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(m, hidden, device="cuda", dtype=torch.bfloat16, generator=g)
+    w1 = torch.randn(e, 2 * inter, hidden, device="cuda", dtype=torch.bfloat16, generator=g) * 0.02
+    w2 = torch.randn(e, hidden, inter, device="cuda", dtype=torch.bfloat16, generator=g) * 0.02
+    weights, ids = torch.softmax(torch.randn(m, e, device="cuda", generator=g), -1).topk(top_k, dim=-1)
+    run(x, w1, w2, weights.bfloat16(), ids)
+torch.cuda.synchronize()
+seen = set()
+for path in glob.glob(os.path.join(os.environ["TRITON_CACHE_DIR"], "*", "*.json")):
+    meta = json.load(open(path))
+    if meta.get("name") == "fused_moe_kernel":
+        seen.add(tuple(meta[name] for name in sys.argv[3].split(",")))
+print(json.dumps(sorted(seen)))
+"""
+
+
+@pytest.mark.parametrize("mode", ["eager", "compiled"])
+def test_a_rows_hip_options_reach_the_compiled_kernel(mode, tmp_path):
+    """The grouped GEMMs compile with their row's launch options, HIP options included, both in
+    an eager launch, which the sweep times, and under torch.compile, which the engine serves.
+    HIP options passed at a traced launch never reached triton.compile. Each mode runs in a
+    fresh process with empty caches, so the kernel metadata Triton writes there is what it
+    compiled."""
+    rows = _rows_with_hip_options()
+    env = {**os.environ, "TRITON_CACHE_DIR": str(tmp_path / "triton"),
+           "TORCHINDUCTOR_CACHE_DIR": str(tmp_path / "inductor")}
+    shapes = json.dumps([[*dims, m] for dims, m, _ in rows])
+    run = subprocess.run([sys.executable, "-c", _LAUNCH_OPTIONS_SEEN, shapes, mode, ",".join(_LAUNCH_NAMES)],
+                         env=env, capture_output=True, text=True, timeout=900, check=False)
+    assert run.returncode == 0, run.stderr[-3000:]
+    seen = [tuple(options) for options in json.loads(run.stdout.splitlines()[-1])]
+    want = sorted({tuple(config[name] for name in _LAUNCH_NAMES) for _, _, configs in rows for config in configs})
+    assert seen == want, f"{_LAUNCH_NAMES}: compiled {seen}, the rows at {shapes} {want}"
+
+
+def _moe_gemm_launch_options(graph) -> list[tuple]:
+    """The launch options of each fused_moe_kernel launch in a dynamo graph: its kernel's one
+    config, as kernel_side_table holds it, which is what Inductor compiles from."""
+    from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+    from triton.runtime.autotuner import Autotuner
+
+    from mstar.utils.fused_moe import kernels
+
+    out = []
+    for node in graph.graph.nodes:
+        if node.op != "call_function" or "triton_kernel_wrapper" not in str(node.target):
+            continue
+        kernel = kernel_side_table.get_kernel(node.kwargs["kernel_idx"])
+        if (kernel.fn if isinstance(kernel, Autotuner) else kernel) is not kernels.fused_moe_kernel:
+            continue
+        options = {}
+        if isinstance(kernel, Autotuner):
+            assert len(kernel.configs) == 1, kernel.configs
+            config = kernel.configs[0]
+            options = {**config.kwargs, "num_warps": config.num_warps, "num_stages": config.num_stages}
+        out.append(tuple(options.get(name) for name in _LAUNCH_NAMES))
+    return sorted(out)
+
+
+def test_a_rows_hip_options_reach_the_traced_launch():
+    """Traced as the engine compiles (dynamic=None: the batch static, then symbolic from its
+    second size), each GEMM launches with its row's options in the config Inductor compiles from,
+    in one graph per compile. Dynamo gives a plain launch's warps and stages a config of its own,
+    with no kwargs, so HIP options passed at the launch are gone."""
+    from mstar.utils.fused_moe import align, fused_experts, kernels
+
+    assert align._cuda_op_available(), "the align op did not build, so fused_experts takes the default tiles"
+
+    def spans_two_sizes(row):  # M and M - 1 read the row, and dynamo keeps a batch of 0 or 1 static
+        (e, inter, hidden, top_k), m, configs = row
+        return m >= 3 and kernels.get_config(M=m - 1, E=e, N=2 * inter, K=hidden, top_k=top_k) == configs
+    rows = [row for row in _hip_rows() if spans_two_sizes(row)]
+    assert rows, "no row with HIP options takes two batch sizes of 2 tokens or more"
+    dims, m, configs = rows[0]
+    want = sorted(tuple(config.get(name) for name in _LAUNCH_NAMES) for config in configs)
+    graphs = []
+
+    def backend(graph, example_inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    torch._dynamo.reset()
+    run = torch.compile(lambda *a: fused_experts(*a) * 2, backend=backend, dynamic=None)
+    for compiles, num_tokens in enumerate((m, m - 1), start=1):
+        x, w1, w2, weights, ids = _inputs(dims, num_tokens)
+        run(x, w1, w2, weights.bfloat16(), ids)
+        assert len(graphs) == compiles, f"M={num_tokens}: {len(graphs)} graphs in {compiles} compiles, a graph break"
+        assert _moe_gemm_launch_options(graphs[-1]) == want, f"dims {dims} M={num_tokens}"
 
 
 # ---------------------------------------------------------------------------

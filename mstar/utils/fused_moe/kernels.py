@@ -275,6 +275,27 @@ def _grid_rows(sorted_token_ids: torch.Tensor, topk_ids: torch.Tensor, block_m: 
     return min(sorted_token_ids.shape[0], topk_ids.numel() * block_m)
 
 
+# Triton's HIP compiler options, which an AMD GPU's moe_gemm rows carry (the sweep tunes them).
+HIP_OPTIONS = ("waves_per_eu", "matrix_instr_nonkdim", "kpack")
+_LAUNCH_OPTIONS = ("num_warps", "num_stages", *HIP_OPTIONS)
+_OPTION_KERNELS: dict[tuple, Any] = {}
+
+
+@torch.compiler.assume_constant_result
+def _with_launch_options(options: tuple) -> Any:
+    """:func:`fused_moe_kernel` under a one-config ``triton.autotune`` that carries ``options``, a
+    row's ``(name, value)`` launch options with HIP options among them. Passed at a traced launch,
+    the HIP options are lost: dynamo moves the warps and stages into a config of its own, and
+    Inductor passes on only the kernel's arguments. On HIP, Inductor gives ``triton.compile`` the
+    HIP options of a config's kwargs. One wrapper per set of options, a constant to dynamo."""
+    if options not in _OPTION_KERNELS:
+        opts = dict(options)
+        config = triton.Config({name: opts[name] for name in HIP_OPTIONS if name in opts},
+                               num_warps=opts["num_warps"], num_stages=opts["num_stages"])
+        _OPTION_KERNELS[options] = triton.autotune(configs=[config], key=[])(fused_moe_kernel)
+    return _OPTION_KERNELS[options]
+
+
 def invoke_fused_moe_kernel(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -332,7 +353,11 @@ def invoke_fused_moe_kernel(
 
     K = B.shape[2]
     even_Ks = (K % config["BLOCK_SIZE_K"]) == 0
-    fused_moe_kernel[grid](
+    kernel = fused_moe_kernel
+    if any([name in config for name in HIP_OPTIONS]):
+        kernel = _with_launch_options(tuple([(name, config[name]) for name in _LAUNCH_OPTIONS if name in config]))
+        config = {name: value for name, value in config.items() if name not in _LAUNCH_OPTIONS}
+    kernel[grid](
         A,
         B,
         C,
@@ -746,6 +771,9 @@ def _entry_tiles(entry: TableEntry) -> tuple:
         up = dict(choice.config)
         down_overrides = up.pop("down", {})
         down = {**up, **down_overrides, "BLOCK_SIZE_M": up["BLOCK_SIZE_M"]}
+        for config in (up, down):
+            if any([name in config for name in HIP_OPTIONS]) and not {"num_warps", "num_stages"} <= config.keys():
+                raise ValueError(f"{entry.source}: a moe_gemm row with HIP options needs num_warps and num_stages")
         if m is not None:
             bounds.append(m)
         configs.append((tuple(up.items()), tuple(down.items())))
