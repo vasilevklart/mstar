@@ -109,20 +109,179 @@ one for the encoders and decoder, and two for the LLM.
    cd /mstar-workspace/mstar
    mstar serve bagel --config configs/bagel_xpu_tp2.yaml
 
-Attention on AMD GPUs (ROCm)
-----------------------------
+.. _rocm-flashinfer:
 
-On a ROCm build of PyTorch, attention runs on AMD's libraries, which are not mstar
-dependencies. Install ``amd-aiter`` (AITER) for the default paged, cross and ragged
-attention, and ``amd-flashinfer`` (AMD's FlashInfer build) for what AITER's kernels do
-not cover. ``AUTO`` builds AMD's FlashInfer at a power-of-two page size up to 64, and for an
-attention with a sliding window (declared, or kept by its cache), an ``sm_scale``, a
-``context_parallel`` cache or a node whose steps split over SP ranks; for these the server
-stops at startup with an error naming ``amd-flashinfer`` when it is missing. Two cases need
-it only once they run, so a missing build stops them at capture warmup if their walk is
-captured, and otherwise at the first request that reaches them: a non-causal step with
-several queries per row (a DiT denoise, a prefix-LM prompt), which AITER's paged attention
-hands to AMD's FlashInfer build, and block-causal ragged attention.
+Install on AMD ROCm
+-------------------
+
+The AMD backend is still being built, so build current main from source. These steps install
+the stack M* runs on AMD Instinct MI300X (``gfx942``):
+
+- ROCm 7.2 on the host, with ``hipcc``. AITER, AMD's FlashInfer fork and one of M*'s
+  mixture-of-experts kernels build with it at run time.
+- Python 3.12 on x86-64. AITER's wheel isn't built for the other Python versions M* supports,
+  or for aarch64.
+- PyTorch 2.12.1 built for ROCm 7.2, from PyTorch's ROCm wheel index.
+- AITER 0.1.25 (``amd-aiter``), AMD's kernel library, from the wheel on its GitHub release,
+  with FlyDSL 0.3.4.1, the kernel language some of its kernels are written in.
+- AMD's fork of FlashInfer, 0.6.18+amd.2, which autoregressive models use for RMSNorm, RoPE
+  and sampling. It and NVIDIA's FlashInfer both install as ``flashinfer``.
+- pybind11 3.0. AITER refuses a module built against another pybind11 ABI, and 3.1 changed it.
+- torchcodec 1.0.0 from PyTorch's CPU wheel index, which decodes video and compressed audio on
+  the CPU, with FFmpeg's shared libraries. Any FFmpeg from 4 to 9 works if it has an AV1 decoder
+  (``libdav1d`` or ``libaom``), since the repo's test video is AV1. The block takes FFmpeg 7 from
+  conda-forge.
+
+You also need `uv <https://docs.astral.sh/uv/>`_, `rustup <https://rustup.rs/>`_ and a C/C++
+compiler. Run these from an empty directory. The first line names the host's ROCm 7.2
+directory, so change it if yours is elsewhere. A host with one ROCm version also has it at
+``/opt/rocm``.
+
+.. code-block:: bash
+
+   export ROCM_PATH=/opt/rocm-7.2.0
+   export PATH=$ROCM_PATH/bin:$PATH
+   git clone https://github.com/mstar-project/mstar.git
+   cd mstar
+   uv venv --python 3.12 --seed
+   source .venv/bin/activate
+   # the ROCm 7.2 index has no torchaudio 2.12, and its 2.11.0 loads beside PyTorch 2.12
+   uv pip install torch==2.12.1 torchvision==0.27.1 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/rocm7.2
+
+   # keep the ROCm builds of PyTorch and Triton, and leave out what ROCm doesn't use (listed below)
+   printf '%s\n' 'torch==2.12.1+rocm7.2' 'torchvision==0.27.1+rocm7.2' 'torchaudio==2.11.0+rocm7.2' \
+     'triton-rocm==3.7.1' 'pybind11==3.0.4' > ../rocm-constraints.txt
+   printf '%s; sys_platform == "never"\n' fa3-fwd flashinfer-python triton mooncake-transfer-engine torchcodec \
+     > ../rocm-overrides.txt
+   uv pip install -c ../rocm-constraints.txt --overrides ../rocm-overrides.txt -e '.[all,qwen3_tts]'
+   uv pip install --no-deps "qwen-tts==0.1.1"
+   # torchcodec's CPU build, matched to PyTorch 2.12, decodes video and compressed audio
+   uv pip install --no-deps "torchcodec==1.0.0" --index-url https://download.pytorch.org/whl/cpu
+
+   # AITER's release wheel, with its kernels prebuilt for gfx942 and gfx950, next to the checkout
+   cd ..
+   uv pip install -c rocm-constraints.txt pybind11 ninja pandas einops psutil packaging 'flydsl==0.3.4.1'
+   WHEEL=amd_aiter-0.1.25+rocm7.2.manylinux.2.28-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+   curl -fsSL -o "$WHEEL" "https://github.com/ROCm/aiter/releases/download/v0.1.25/${WHEEL/+/%2B}"
+   echo "544469800fdfd81a31493f7f635472d9c05ca4b14c69202fa91394076eea1333  $WHEEL" | sha256sum -c - &&
+     python -m pip install --no-deps "$WHEEL" && rm "$WHEEL"
+
+   # AMD's FlashInfer
+   git clone --branch 'v0.6.18+amd.2' https://github.com/AMD-Ecosystem/flashinfer.git amd-flashinfer
+   # the version override skips a slow walk over every git tag
+   SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER=0.6.18+amd.2 \
+     uv pip install -c rocm-constraints.txt --overrides rocm-overrides.txt ./amd-flashinfer
+   python -c 'import aiter, flashinfer.rocm, torchaudio'
+
+   # FFmpeg 7's shared libraries for torchcodec, from conda-forge, with micromamba 2.10.0 (change it only after testing)
+   curl -fsSL https://micro.mamba.pm/api/micromamba/linux-64/2.10.0 | tar -xj bin/micromamba
+   MAMBA_ROOT_PREFIX=$PWD/mamba bin/micromamba create -q -y -p $PWD/ffmpeg --override-channels -c conda-forge 'ffmpeg=7'
+   export LD_LIBRARY_PATH=$PWD/ffmpeg/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+   python -c 'from mstar.model.media_limits import ffmpeg_unavailable as why; assert why() is None, why()'
+
+   # the two Rust components
+   cd mstar
+   uv pip install maturin
+   maturin develop --release -m rust/Cargo.toml
+   cargo build --release --manifest-path rust/server/Cargo.toml
+
+The block installs the ``all`` and ``qwen3_tts`` extras. To install less, replace
+``all,qwen3_tts`` with the extra of the model you serve, and add ``pytest``, which the tests
+below need and ``all`` brings. Leave out ``asr``, which pins PyTorch 2.10, so the constraints
+file refuses it. Whisper serves from ``all``. Check the install on the GPU. The ROCm tests
+compare the AMD kernels with PyTorch references:
+
+.. code-block:: bash
+
+   python -c "from mstar.platforms import current_platform; print(current_platform, current_platform.arch())"
+   # RocmPlatform() gfx942
+   python -m pytest test/rocm -q
+
+Whenever you change extras, pass the constraints and overrides files to ``uv pip install``
+again, or it replaces AMD's FlashInfer with NVIDIA's, and run both checks again.
+
+In every shell that serves, activate ``.venv``, set the same ``ROCM_PATH`` and ``PATH``, and put
+the block's ``ffmpeg/lib``, as an absolute path, in front of ``LD_LIBRARY_PATH``. AMD
+FlashInfer, AITER and the mixture-of-experts kernel find ``hipcc`` through ``ROCM_PATH`` and
+``PATH`` the first time a kernel builds, and AMD FlashInfer caches its builds in
+``~/.cache/flashinfer``. torchcodec finds FFmpeg through ``LD_LIBRARY_PATH``. If it finds none,
+WAV, FLAC, OGG and MP3 uploads still decode through soundfile, but video inputs and other audio
+formats are refused. ``ffmpeg/lib`` also holds conda-forge's libstdc++ and zlib, which then
+load before the system's in every program in that shell, so set it in the shells that run M*
+rather than in a shell profile. If ``ulimit -n`` prints 1024, raise the open-file limit in
+those shells too, for example with ``ulimit -n 16384``, since Inductor's autotuning can run
+out of file descriptors at 1024.
+
+:ref:`amd-models` lists the models that serve from main on one MI300X.
+
+What replaces the packages left out on ROCm
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+
+   * - Left out
+     - Why
+     - On ROCm
+   * - ``fa3-fwd``
+     - Built for NVIDIA GPUs
+     - AITER's ``flash_attn_varlen_func`` runs dense attention
+   * - ``flashinfer-python``
+     - Built for NVIDIA GPUs
+     - ``amd-flashinfer``
+   * - ``triton``
+     - It would replace the ``triton-rocm`` that ROCm PyTorch depends on
+     - ``triton-rocm``
+   * - ``mooncake-transfer-engine``
+     - Its wheel links CUDA's runtime
+     - The ``SHM`` transport, the default for ``mstar serve``, on one node
+   * - ``torchcodec``
+     - PyPI's wheel links CUDA 13's ``libnvrtc.so.13``, so it doesn't import beside ROCm PyTorch
+     - Its CPU build from PyTorch's index, installed by the block with ``--no-deps``, with FFmpeg's
+       shared libraries
+
+.. _aiter-cache:
+
+AITER's builds in a shared or read-only environment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+AITER builds a module its wheel doesn't ship the first time a model needs it, which can take
+minutes of ``hipcc``. It builds into its package directory, or into a copy of it at
+``~/.aiter/jit`` if the package directory is read-only, and some kernels into
+``~/.aiter/build``. The ``~/.aiter`` paths don't name the AITER version, so after an upgrade
+AITER keeps loading the old version's modules from them.
+
+Give each AITER version and GPU architecture its own directories instead. Once
+``AITER_JIT_DIR`` is set, AITER loads modules only from there, so copy the wheel's prebuilt
+modules in first:
+
+.. code-block:: bash
+
+   C=$HOME/.cache/aiter/0.1.25-rocm7.2/gfx942
+   export AITER_JIT_DIR=$C/jit AITER_ROOT_DIR=$C/root FLYDSL_RUNTIME_CACHE_DIR=$C/flydsl
+   AITER_PKG=$(python -c "import importlib.util, os; print(os.path.dirname(importlib.util.find_spec('aiter').origin))")
+   mkdir -p "$AITER_JIT_DIR" "$AITER_ROOT_DIR" "$FLYDSL_RUNTIME_CACHE_DIR"
+   cp -n "$AITER_PKG"/jit/*.so "$AITER_JIT_DIR"/
+   cp -rn "$AITER_PKG"/jit/flydsl_cache/. "$FLYDSL_RUNTIME_CACHE_DIR"/
+
+Export the same three variables wherever M* runs. To skip the builds on a new machine or a
+cluster job, save the modules a warm run built as a tarball named for the AITER version and
+the architecture, and unpack it into ``AITER_JIT_DIR`` before M* starts.
+``--skip-old-files`` keeps the modules already there:
+
+.. code-block:: bash
+
+   tar -cf aiter-jit-0.1.25+rocm7.2-gfx942.tar -C "$AITER_JIT_DIR" .   # once, after a warm run
+   tar --skip-old-files -xf aiter-jit-0.1.25+rocm7.2-gfx942.tar -C "$AITER_JIT_DIR"
+
+Which attention steps need AMD FlashInfer
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+AITER runs paged, cross and ragged attention for the cases it supports. AMD FlashInfer is
+needed for power-of-two page sizes up to 64, windowed or scaled paged attention, context
+parallelism and sequence-parallel split steps. Non-causal multi-query paged steps and
+block-causal ragged attention may need it too. If they do, you'll see it at warmup or on the
+first request that uses them.
 
 Optional dependencies
 ---------------------
@@ -299,33 +458,6 @@ The GPU model families depend on:
 Apart from ``flash-attn`` and ``flash-attn-4``, these are installed by the extras above. Your
 installed ``torch`` must match your system CUDA toolkit — ``--torch-backend=auto`` handles
 that for you (next section).
-
-.. _rocm-flashinfer:
-
-AMD GPUs (ROCm): amd-flashinfer
--------------------------------
-
-On AMD GPUs M* runs RMSNorm, the fused add and RMSNorm, RoPE and sampling on
-``amd-flashinfer``, AMD's FlashInfer fork, so every autoregressive model needs it there. It
-installs as the same ``flashinfer`` package as ``flashinfer-python``, which several extras pin
-(``bagel`` and others at 0.7.2), so it goes in place of ``flashinfer-python``: install the
-extras with that one left out (a uv overrides file whose never-true marker drops it from the
-resolution), or the extras replace the fork. The fork is Python plus HIP sources and compiles
-nothing at install time:
-
-.. code-block:: bash
-
-   echo 'flashinfer-python; sys_platform == "never"' > rocm-overrides.txt
-   # <extras>: the extras of the models you serve
-   uv pip install --overrides rocm-overrides.txt -e ".[<extras>]"
-   git clone --branch "v0.6.18+amd.2" https://github.com/ROCm/flashinfer.git amd-flashinfer
-   # the version override skips a slow walk over every git tag
-   SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER=0.6.18+amd.2 uv pip install ./amd-flashinfer
-   python -c "import flashinfer.rocm"   # only the fork has this module
-
-Its kernels compile with ``hipcc`` on first use, into ``~/.cache/flashinfer``
-(``FLASHINFER_WORKSPACE_BASE`` moves it). The fork supports ``gfx942`` and ``gfx950`` GPUs
-only.
 
 omnivoice (OmniVoice)
 ---------------------
