@@ -129,9 +129,9 @@ The [AMD backend](/hardware#amd) is still being built, so build current main fro
 - AITER 0.1.25 (`amd-aiter`), AMD's kernel library, from the wheel on its GitHub release, with FlyDSL 0.3.4.1, the kernel language some of its kernels are written in.
 - AMD's fork of FlashInfer, 0.6.18+amd.2, which autoregressive models use for RMSNorm, RoPE and sampling. It and NVIDIA's FlashInfer both install as `flashinfer`.
 - pybind11 3.0. AITER refuses a module built against another pybind11 ABI, and 3.1 changed it.
-- torchcodec 1.0.0 from PyTorch's CPU wheel index, which decodes video and compressed audio on the CPU, with FFmpeg's shared libraries. Any FFmpeg from 4 to 9 works if it has an AV1 decoder (`libdav1d` or `libaom`), since the repo's test video is AV1. The block takes FFmpeg 7 from conda-forge.
+- torchcodec 1.0.0 from PyTorch's CPU wheel index, which decodes video and compressed audio on the CPU, with FFmpeg's shared libraries. Any FFmpeg from 4 to 9 works if it has an AV1 decoder (`libdav1d` or `libaom`), since the repo's test video is AV1. The block takes FFmpeg 7 from conda-forge, which uses the host's OpenSSL 3 if the host has it and conda-forge's otherwise.
 
-You also need [uv](https://docs.astral.sh/uv/), [rustup](https://rustup.rs/), a C/C++ compiler, `git`, `curl` and `bzip2`. Save the block as `install-rocm.sh` in an empty directory and run `bash install-rocm.sh` there. Its first line stops it at the first command that fails, such as a wheel whose checksum doesn't match. The `ROCM_PATH` line names the host's ROCm 7.2 directory, so change it if yours is elsewhere. A host with one ROCm version also has it at `/opt/rocm`.
+You also need [uv](https://docs.astral.sh/uv/), [rustup](https://rustup.rs/), a C/C++ compiler, `git`, `curl`, `bzip2` and the `openssl` command. Save the block as `install-rocm.sh` in an empty directory and run `bash install-rocm.sh` there. Its first line stops it at the first command that fails, such as a wheel whose checksum doesn't match. The `ROCM_PATH` line names the host's ROCm 7.2 directory, so change it, and the same line in the serving-shell block below, if yours is elsewhere. A host with one ROCm version also has it at `/opt/rocm`.
 
 ```bash
 set -eo pipefail
@@ -175,6 +175,23 @@ curl -fsSL https://micro.mamba.pm/api/micromamba/linux-64/2.10.0 | tar -xj bin/m
 # create ffmpeg/ the first time, and update it rather than replace it on a rerun
 if [ -d ffmpeg/conda-meta ]; then mm=install; else mm=create; fi
 MAMBA_ROOT_PREFIX="$PWD/mamba" bin/micromamba "$mm" -q -y -p "$PWD/ffmpeg" --override-channels -c conda-forge 'ffmpeg=7'
+# FFmpeg uses the host's OpenSSL 3 if a 64-bit process here loads it from outside ffmpeg/ (on Rocky Linux 9, conda-forge's on LD_LIBRARY_PATH stops the host's openssl from starting)
+if env -u LD_LIBRARY_PATH python - "$(pwd -P)/ffmpeg/" <<'EOF'
+import ctypes, sys
+try:
+    for name in ("libssl.so.3", "libcrypto.so.3"):
+        ctypes.CDLL(name)
+except OSError:
+    sys.exit(1)  # no OpenSSL 3 the host can load, whatever ldconfig's cache lists
+# the sixth field of a line in maps is the file's path, which can hold spaces
+paths = [line.rstrip("\n").split(maxsplit=5)[5] for line in open("/proc/self/maps") if "/libssl.so.3" in line or "/libcrypto.so.3" in line]
+sys.exit(not paths or any(path.startswith(sys.argv[1]) for path in paths))
+EOF
+then
+  rm -f ffmpeg/lib/libssl.so* ffmpeg/lib/libcrypto.so*
+else
+  echo "keeping conda-forge's OpenSSL in ffmpeg/lib" >&2
+fi
 export LD_LIBRARY_PATH="$PWD/ffmpeg/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 python -c 'from mstar.model.media_limits import ffmpeg_unavailable as why; assert why() is None, why()'
 
@@ -204,12 +221,18 @@ Then check the install on the GPU. The first `python` line stops if PyTorch does
 cd mstar
 python -c "from mstar.platforms import current_platform as p; assert p.is_rocm(), p; print(p, p.arch())"
 # RocmPlatform() gfx942
+# on Rocky Linux 9, openssl fails to start here if conda-forge's OpenSSL is back in ffmpeg/lib
+openssl version
 python -m pytest -q test/rocm/test_attention_aiter.py test/rocm/test_rope.py test/rocm/test_sampler.py
 ```
 
 Whenever you change extras, pass the constraints and overrides files to `uv pip install` again, or it replaces AMD's FlashInfer with NVIDIA's, and run the check again.
 
-AMD FlashInfer, AITER and the mixture-of-experts kernel find `hipcc` through `ROCM_PATH` and `PATH` the first time a kernel builds, and AMD FlashInfer caches its builds in `~/.cache/flashinfer`. torchcodec finds FFmpeg through `LD_LIBRARY_PATH`. If it finds none, WAV, FLAC, OGG and MP3 uploads still decode through soundfile and Cosmos3 decodes video through PyAV, but other models refuse video and the other audio formats. `ffmpeg/lib` also holds conda-forge's libstdc++ and zlib, which then load before the system's in every program in that shell, so set it in the shells that run M\* rather than in a shell profile. If `ulimit -n` prints 1024, raise the open-file limit in those shells too, for example with `ulimit -n 16384`, since Inductor's autotuning can run out of file descriptors at 1024.
+AMD FlashInfer, AITER and the mixture-of-experts kernel find `hipcc` through `ROCM_PATH` and `PATH` the first time a kernel builds, and AMD FlashInfer caches its builds in `~/.cache/flashinfer`. torchcodec finds FFmpeg through `LD_LIBRARY_PATH`. If it finds none, WAV, FLAC, OGG and MP3 uploads still decode through soundfile and Cosmos3 decodes video through PyAV, but other models refuse video and the other audio formats. `ffmpeg/lib` also holds conda-forge's libstdc++ and zlib, which then load before the system's in every program in that shell, so set it in the shells that run M\* rather than in a shell profile.
+
+If a 64-bit process on the host loads OpenSSL 3's `libssl.so.3` and `libcrypto.so.3` from outside `ffmpeg`, the block deletes conda-forge's copies from `ffmpeg/lib`, so FFmpeg loads the host's. On Rocky Linux 9, with conda-forge's first on `LD_LIBRARY_PATH`, the host's `openssl` fails to start (on some of its hosts `curl` and `git` over HTTPS too), and PyTorch Inductor, which runs `openssl`, can't build CPU kernels. A host that can't load OpenSSL 3, even one whose `ldconfig` cache still lists it, keeps conda-forge's copy, which FFmpeg needs there and the host's own programs don't load. The block says when it keeps the copy, which it also does if `python` can't start without `LD_LIBRARY_PATH`. A later `micromamba` command in `ffmpeg` that reinstalls or upgrades its `openssl` package puts conda-forge's OpenSSL back, so after one, run the block's OpenSSL lines (from `if env` to `fi`) again from the directory the script ran in, with the environment active. On Rocky Linux 9 the `openssl` check fails until you do.
+
+If `ulimit -n` prints 1024, raise the open-file limit in every shell that runs M\*, for example with `ulimit -n 16384`, since Inductor's autotuning can run out of file descriptors at 1024.
 
 [Models on AMD](/models#amd-models) lists what each model did on one MI300X.
 
