@@ -19,7 +19,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from flashinfer_reference import reference_attention, reference_flashinfer
+from flashinfer_reference import cpu_reference_specs, reference_attention, reference_flashinfer
 
 from mstar.distributed import communication
 from mstar.distributed.communication import CommGroup, JointGroups, gather_sequence, sp_seq_split
@@ -612,7 +612,11 @@ def test_a_shard_that_never_splits_plans_every_step_copied():
                                               num_qo_heads=1, context_parallel=True)),
             AttentionSpec("attn", {"n"}, AttentionConfig(kv_cache="kv")),
             SeqShardSpec("shard", {"n"}, ("main",), 0),
-            RaggedAttentionSpec("ragged", {"n"}, RaggedAttentionConfig(2, 2, 8), labels={"main"}),
+            # FlashInfer's manager, which keeps the head count it plans with, on every platform (AUTO is
+            # AITER's on ROCm, which reads it from q)
+            RaggedAttentionSpec(
+                "ragged", {"n"}, RaggedAttentionConfig(2, 2, 8, backend=RaggedAttnBackend.FLASHINFER), labels={"main"},
+            ),
         ]
         apply_yaml_overrides(specs, {"resources": {} if choice is None else {"shard": {"exchange": choice}}})
         by_key = resolve_spec_dependencies(specs)
@@ -625,8 +629,7 @@ def test_a_shard_that_never_splits_plans_every_step_copied():
             device=torch.device("cpu"), joint_comm_group=joint, compute_dtype=torch.bfloat16,
             dependencies={"shard": spec}, replicated_over_sp=True,
         ))
-        # the config every ragged manager keeps, sharded to the heads it plans (AITER's has no _kwargs)
-        assert ragged._config.num_qo_heads == (1 if splits else 2)
+        assert ragged._kwargs["num_qo_heads"] == (1 if splits else 2)
 
 
 def test_a_resident_step_on_a_node_with_a_shard_is_not_refused_a_repeat():
@@ -1081,7 +1084,7 @@ def _wan_step(rank, world, grid):
     against the same DiT on one rank attending through SDPA."""
     import sys
 
-    from mstar.engine.resources import RaggedAttentionConfig, StepRunner
+    from mstar.engine.resources import StepRunner
     from mstar.engine.resources.base import build_resource
     from mstar.engine.state.adapters import node_handles, node_resources
     from mstar.model.submodule_base import NodeInputs, engine_step
@@ -1102,12 +1105,7 @@ def _wan_step(rank, world, grid):
         torch.nn.init.normal_(param, std=0.2)
     model = Wan22Model(model_path_hf="test/wan22", skip_weight_loading=True)
     model.config = config
-    specs = resolve_spec_dependencies(node_resources(model))
-    for spec in specs.values():
-        if isinstance(getattr(spec, "config", None), RaggedAttentionConfig):
-            # the CPU reference above on every platform: AUTO on ROCm is AITER's GPU kernel, even for a CPU device
-            spec.config.dtype, spec.config.workspace_mb = torch.float32, 1
-            spec.config.backend = RaggedAttnBackend.FLASHINFER
+    specs = cpu_reference_specs(resolve_spec_dependencies(node_resources(model)))
     group = _group(rank, world)
     info = EngineResourceInfo(
         device=torch.device("cpu"), compute_dtype=torch.float32,
