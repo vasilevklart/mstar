@@ -170,7 +170,7 @@ def test_dense_without_a_varlen_kernel_falls_back_to_autos_backend(monkeypatch, 
     assert "using the paged 'flashinfer' backend" in caplog.text
 
 
-class _FakeCudaPlatform:
+class _FakeCudaPlatform(CudaPlatform):
     def __init__(self, capability):
         self.capability = capability
 
@@ -187,7 +187,7 @@ class _FakeCudaPlatform:
 def test_dense_needs_a_kernel_for_the_gpus_capability(capability, has_kernel, monkeypatch):
     """fa3-fwd imports on any NVIDIA GPU but has kernels only for sm_80 and sm_90a."""
     monkeypatch.setattr(dense_module, "_VARLEN_IMPORT_ERROR", None)
-    monkeypatch.setattr(dense_module, "current_platform", _FakeCudaPlatform(capability))
+    monkeypatch.setattr(platforms, "resolve_platform", lambda: _FakeCudaPlatform(capability))
     dense_module._fa3_unavailable_reason.cache_clear()
     try:
         reason = dense_module._fa3_unavailable_reason(torch.device("cuda", 0))
@@ -240,14 +240,16 @@ def _clear_fa3_caches():
     ],
 )
 def test_explicit_ragged_dense_builds_when_the_kernel_is_present(spec_class, manager_class, monkeypatch):
+    """on a GPU whose capability fa3-fwd has kernels for; a CPU device takes none (below)"""
     monkeypatch.setattr(dense_module, "_VARLEN_IMPORT_ERROR", None)
+    monkeypatch.setattr(platforms, "resolve_platform", lambda: _FakeCudaPlatform((9, 0)))
     _clear_fa3_caches()
     try:
         spec = spec_class(
             resource_key="ragged", nodes={"node"},
             config=ragged_config(backend=RaggedAttnBackend.DENSE),
         )
-        manager = build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
+        manager = build_resource(spec, EngineResourceInfo(device=GPU, compute_dtype=torch.bfloat16))
     finally:
         _clear_fa3_caches()
     assert type(manager) is manager_class
@@ -276,6 +278,25 @@ def test_explicit_ragged_dense_falls_back_when_the_kernel_is_missing(
         _clear_fa3_caches()
     assert type(manager) is manager_class
     assert "running it on FlashInfer's ragged prefill" in caplog.text
+
+
+@pytest.mark.parametrize("platform", [RocmPlatform, lambda: _FakeCudaPlatform((9, 0))], ids=["rocm", "cuda"])
+def test_explicit_ragged_dense_on_a_cpu_device_falls_back_on_any_host(platform, monkeypatch, caplog):
+    """the varlen kernels (fa3-fwd, AITER's) take no CPU tensors, though they import on the host"""
+    monkeypatch.setattr(dense_module, "_VARLEN_IMPORT_ERROR", None)
+    monkeypatch.setattr(platforms, "resolve_platform", platform)
+    _clear_fa3_caches()
+    try:
+        spec = RaggedAttentionSpec(
+            resource_key="ragged", nodes={"node"},
+            config=ragged_config(backend=RaggedAttnBackend.DENSE),
+        )
+        with caplog.at_level(logging.WARNING, logger="mstar.engine.resources.attn.ragged.dense"):
+            manager = build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
+    finally:
+        _clear_fa3_caches()
+    assert type(manager) is FlashInferRaggedManager
+    assert "no varlen kernel takes CPU tensors" in caplog.text
 
 
 def test_block_causal_dense_falls_back_even_with_the_kernel_present(monkeypatch, caplog):
@@ -543,6 +564,13 @@ def test_aiter_is_refused_off_rocm(monkeypatch):
     monkeypatch.setattr(platforms, "resolve_platform", CudaPlatform)
     with pytest.raises(RuntimeError, match="runs on AMD GPUs"):
         AttentionManager.build(attention_spec(backend=AttnBackend.AITER), kv_info(paged(128), GPU))
+
+
+def test_aiter_is_refused_for_a_cpu_device_on_rocm(rocm):
+    """AITER's kernels don't take CPU tensors, so a ROCm host refuses it at build, not at the first plan."""
+    rocm()
+    with pytest.raises(RuntimeError, match="device cpu is on cpu"):
+        AttentionManager.build(attention_spec(backend=AttnBackend.AITER), kv_info(paged(128), CPU))
 
 
 def test_aiter_refuses_what_its_kernel_was_not_checked_for(rocm):
