@@ -181,6 +181,14 @@ def _outside_steps(submodule_mgmt) -> Iterator[None]:
         yield
 
 
+def _runs_forwards_after_capture(submodule: object) -> bool:
+    """Whether a node's `NodeSubmodule.warmup_compiles` is its own, which runs
+    the node's forwards once the engine has captured (Cosmos3's runs a denoise
+    step), rather than the default, which runs nothing."""
+    default = NodeSubmodule.warmup_compiles
+    return getattr(type(submodule), "warmup_compiles", default) is not default
+
+
 def _common_dtype(dtypes: Iterable[torch.dtype | None]) -> torch.dtype | None:
     """The one dtype a resource's nodes compute in (``NodePrecision.compute_dtype``),
     or None if they differ or one has none."""
@@ -1309,9 +1317,8 @@ class Engine:
                         for label, runner in piecewise[node_name].items()
                         for bucket, cost in size(runner).items()
                     }
-            # The thread that runs steps makes BLAS workspaces of its own after the plan, on the
-            # chain's stream and on each side lane's (`StepPipeline._launch_side`); sizing's go.
-            workspaces = clear_blas_workspaces(self._device) * (1 + len(self._side_stream_nodes))
+            # sizing's BLAS workspaces go, and the plan keeps room for those made after it
+            workspaces = clear_blas_workspaces(self._device) * self._blas_streams()
             torch.cuda.empty_cache()
             free, total = torch.cuda.mem_get_info(self._device)
             reusable = None
@@ -1355,6 +1362,19 @@ class Engine:
                     plan.predicted[pool] / 2**20, plan.outside[pool] / 2**20,
                 )
         return plan
+
+    def _blas_streams(self) -> int:
+        """How many streams make BLAS workspaces once the plan has read free
+        memory, each its own (`clear_blas_workspaces`): the step thread's, on
+        the chain's stream and on each side lane's (`StepPipeline._launch_side`),
+        and this thread's, where a node's `NodeSubmodule.warmup_compiles` runs
+        forwards after capture while steps run on another thread (``knobs:
+        step_threads``). With ``serial`` steps, this thread is the step thread
+        and its stream the chain's."""
+        after_capture = knobs.step_threads() == "threaded" and any(
+            _runs_forwards_after_capture(submodule_mgmt.submodule) for submodule_mgmt in self._submodules.values()
+        )
+        return 1 + len(self._side_stream_nodes) + after_capture
 
     @contextmanager
     def _capture_into(self, plan: CapturePlan | None, pool: str) -> Iterator[set | None]:

@@ -1205,15 +1205,39 @@ def test_a_throwaway_capture_says_what_outlived_it_in_its_pool(monkeypatch, capl
     assert "holds the pool's 35 MiB of segments" in caplog.text, "its segments can't be released while it lives"
 
 
-@pytest.mark.parametrize("side", [frozenset(), frozenset({"Codec"})], ids=["chain", "side_lane"])
-def test_the_plan_keeps_room_for_the_blas_workspaces_of_every_stream_that_runs_steps(monkeypatch, side):
+class _WarmsUpAfterCapture:
+    """A node whose `warmup_compiles` runs its forwards after capture, as
+    Cosmos3's runs a denoise step."""
+
+    capture_cudnn_benchmark = False
+
+    def warmup_compiles(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("side", "node", "steps", "streams"),
+    [
+        (frozenset(), _NO_PRECISION, "threaded", 1),
+        (frozenset({"Codec"}), _NO_PRECISION, "threaded", 2),
+        (frozenset(), make_mgmt(_WarmsUpAfterCapture()), "threaded", 2),
+        (frozenset(), make_mgmt(_WarmsUpAfterCapture()), "serial", 1),
+    ],
+    ids=["chain", "side_lane", "warm_up_after_capture", "warm_up_on_the_step_thread"],
+)
+def test_the_plan_keeps_room_for_the_blas_workspaces_of_every_stream_that_runs_steps(
+    monkeypatch, side, node, steps, streams,
+):
     """torch keeps a BLAS workspace for each thread and stream, made at its
     first GEMM (32 MiB on H200), and a warm peak counts none. The plan read
     free memory with the sizing thread's held, or with every stream's cleared
     by a throwaway capture right before the read, and the GPU thread's steps
     (``step_threads: threaded``, the default) made their own past the floor
     either way. Now every stream's go before the plan reads free memory, and
-    it keeps one stream's for the chain and for each side lane."""
+    it keeps one stream's for the chain and for each side lane, and for this
+    thread where a node's `warmup_compiles` runs forwards after capture while
+    another thread runs the steps: Cosmos3's left its 32 MiB uncounted."""
+    monkeypatch.setenv("MSTAR_STEP_THREADS", steps)
     # sizing's thread holds its stream's 32 MiB until every stream's are cleared
     free = {"now": 8 * _GIB - 32 * _MIB}
 
@@ -1230,13 +1254,11 @@ def test_the_plan_keeps_room_for_the_blas_workspaces_of_every_stream_that_runs_s
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (free["now"], 80 * _GIB))
     costs = {bs: CaptureCost(2 * _GIB, _GIB, _GIB, 1) for bs in range(8)}
     talker = SimpleNamespace(size_captures=lambda: costs, size_lent_captures=lambda wanted: costs)
-    engine = make_engine(
-        _device=torch.device("cuda", 0), _submodules={"Talker": _NO_PRECISION}, _side_stream_nodes=side,
-    )
+    engine = make_engine(_device=torch.device("cuda", 0), _submodules={"Talker": node}, _side_stream_nodes=side)
 
     engine._plan_captures({"Talker": talker}, {"Talker": {}})
 
-    assert read == [8 * _GIB - (1 + len(side)) * 33 * _MIB] * 2, "free memory, read after the clear, less a stream's"
+    assert read == [8 * _GIB - streams * 33 * _MIB] * 2, "free memory, read after the clear, less a stream's each"
 
 
 def test_measuring_a_streams_blas_workspaces_needs_no_room_beside_the_ones_held(monkeypatch):
