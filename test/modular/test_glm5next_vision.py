@@ -544,21 +544,25 @@ def test_media_tokens_count_what_the_intakes_resize_to():
 
 
 def test_a_set_budget_counts_against_the_others_share():
-    """A photo under a set `max_image_tokens` takes up to it, so a video beside it with no budget shares only what
-    the photo leaves of half the window, and the prompt still leaves the other half to the reply."""
+    """A photo under a set `max_image_tokens` takes up to it, and an icon under it only the 16 tokens it needs, so a
+    video beside them with no budget shares what they take, not twice the budget, of half the window, and the
+    prompt still leaves the other half to the reply."""
     model = _full_model(max_image_tokens=600)
     meta = {"total_num_frames": 4, "fps": 2.0, "width": 448, "height": 448, "duration": 2.0,
             "video_backend": "torchcodec", "frames_indices": [0, 1, 2, 3]}
     torch.manual_seed(11)
     video = torch.randint(0, 256, (4, 3, 448, 448), dtype=torch.uint8)  # 2 groups of 256 tokens unresized
-    parts = [PromptPart(modality="image", index=0, role="user"), PromptPart(modality=VIDEO, index=0, role="user"),
-             PromptPart(modality=TEXT, text="?", role="user")]
+    parts = [PromptPart(modality="image", index=0, role="user"), PromptPart(modality="image", index=1, role="user"),
+             PromptPart(modality=VIDEO, index=0, role="user"), PromptPart(modality=TEXT, text="?", role="user")]
     out = model.process_prompt(
-        "?", ["image", VIDEO, TEXT], ["text"], {"image_inputs": [_image(1080, 1920, 8)], "video_inputs": [video]},
+        "?", ["image", "image", VIDEO, TEXT], ["text"],
+        {"image_inputs": [_image(1080, 1920, 8), _image(28, 28, 20)], "video_inputs": [video]},
         prompt_parts=parts, input_metadata={"video_inputs": [meta]},
     )
-    photo, *groups = out.metadata[MEDIA_LAYOUT]["tokens"]
-    assert 500 < photo <= 600 and len(groups) == 2 and out.metadata[PROMPT_LEN] <= 1024
+    photo, icon, *groups = out.metadata[MEDIA_LAYOUT]["tokens"]
+    assert 500 < photo <= 600 and icon == 16 and out.metadata[PROMPT_LEN] <= 1024
+    # what the photo and the icon leave, where counting each at its budget left the video its floor
+    assert len(groups) == 2 and sum(groups) >= 300, groups
 
 
 def test_a_long_video_takes_a_token_for_each_frame_group_past_its_share():

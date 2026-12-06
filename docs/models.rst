@@ -620,8 +620,8 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   together to leave half of it to the reply: each takes a fair share of what the text,
   the sentinels and the frame stamps leave of 1024 tokens, or less where it needs less at
   full resolution, and what the small ones leave goes to the rest (five icons beside a
-  photo take 16 tokens each and the photo the rest). None takes less than 16 tokens or
-  one per frame group (the checkpoint's own budgets are 8000 and 240000).
+  photo take 16 tokens each and the photo the rest). No attachment is sized to under 16
+  tokens or one per frame group (the checkpoint's own budgets are 8000 and 240000).
   ``max_image_tokens`` and ``max_video_tokens`` set a fixed budget for each attachment
   instead (a video still gets a token for each frame group), which the others' share
   counts, and one past the prompt's room is refused at startup. A prompt past the window is a 400. A video under half a second, from which the

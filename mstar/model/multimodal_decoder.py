@@ -127,6 +127,14 @@ class MediaPrompt(NamedTuple):
     inputs: NameToTensorList
 
 
+def attachment_metadata(input_metadata: Mapping[str, list[dict]] | None, modality: str, index: int) -> dict:
+    """The loader metadata of a request's ``index``-th ``modality`` attachment
+    (``input_metadata``, as `media_intake` takes it), ``{}`` when it came with
+    none."""
+    given = (input_metadata or {}).get(f"{modality}_inputs") or ()
+    return given[index] if index < len(given) else {}
+
+
 def media_intake(
     name: str,
     intakes: Sequence[MediaIntake],
@@ -169,19 +177,14 @@ def media_intake(
     raw = {m: (tensors or {}).get(f"{m}_inputs", []) for m in media}
     # always, or a named but unsent attachment is quietly dropped
     check_attachments(parts, {m: len(r) for m, r in raw.items()})
-    loaded = input_metadata or {}
-
-    def metadata(m: str, i: int) -> dict:
-        given = loaded.get(f"{m}_inputs") or ()
-        return given[i] if i < len(given) else {}
-
     ids = prompt_ids(parts, raw)
     # before any attachment is prepared: user text that spells a placeholder
     # (per pad id, which intakes may share)
     want: dict[int, int] = {}
     for m, intake in media.items():
         want[intake.pad] = want.get(intake.pad, 0) + sum(
-            1 if intake.runs is None else intake.runs(raw[m][i], metadata(m, i)) for i in range(len(raw[m]))
+            1 if intake.runs is None else intake.runs(raw[m][i], attachment_metadata(input_metadata, m, i))
+            for i in range(len(raw[m]))
         )
     for pad, n in want.items():
         found = int((ids == pad).sum())
@@ -202,7 +205,9 @@ def media_intake(
         intake = media.get(part.modality)
         if intake is None:
             continue
-        prepared = intake.prepare(raw[part.modality][part.index], metadata(part.modality, part.index))
+        prepared = intake.prepare(
+            raw[part.modality][part.index], attachment_metadata(input_metadata, part.modality, part.index),
+        )
         grids = [()] * len(prepared.tokens) if prepared.grids is None else prepared.grids
         pad_runs[intake.pad] += [
             MediaRun(n, intake.encoder.output, grid) for n, grid in zip(prepared.tokens, grids, strict=True)

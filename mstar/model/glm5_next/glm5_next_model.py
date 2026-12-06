@@ -68,7 +68,13 @@ from mstar.model.multimodal import (
     messages_from_parts,
     vision_encoder,
 )
-from mstar.model.multimodal_decoder import MediaIntake, MediaPrompt, PreparedMedia, media_intake
+from mstar.model.multimodal_decoder import (
+    MediaIntake,
+    MediaPrompt,
+    PreparedMedia,
+    attachment_metadata,
+    media_intake,
+)
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import (
     ByteLevelTextOutput,
@@ -571,17 +577,17 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         modality sets no budget, water-filled into what the rest of the prompt leaves of `_media_half`, so the
         prompt leaves the other half to the reply however many it holds. Each takes its fair share, or what it
         needs at full resolution where that is less, and what the small ones leave goes to the rest: the share is
-        the highest at which their tokens (`_media_tokens`, never under `_budget`'s floor) fit. The rest is
-        ``ids``, rendered with one pad a run (the text, the template's tokens, each attachment's two sentinels and
-        a video's frame stamps), and each attachment of a modality that sets a budget, at what it takes under it.
-        Where even the floors don't fit, the share is 0 and each attachment gets its floor."""
+        the highest at which their tokens fit (`_media_tokens`, each sized to the share or `_budget`'s floor,
+        whichever is more). The rest is ``ids``, rendered with one pad a run (the text, the template's tokens, each
+        attachment's two sentinels and a video's frame stamps), and each attachment of a modality that sets a
+        budget, at what it takes under it, which for a small one is less than the budget. Where even the floors
+        don't fit, the share is 0 and each attachment is sized to its floor."""
         pads = int((ids == self.vision_config.image_token_id).sum())
         left = self._media_half - (ids.numel() - pads)
         shared = []
         for modality, attachments in raw.items():
-            given = metadata.get(f"{modality}_inputs") or ()
             for i, attachment in enumerate(attachments):
-                tokens = self._media_tokens(modality, attachment, given[i] if i < len(given) else {})
+                tokens = self._media_tokens(modality, attachment, attachment_metadata(metadata, modality, i))
                 if self._media_budgets[modality] is None:
                     shared.append(tokens)
                 else:
