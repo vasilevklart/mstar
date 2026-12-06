@@ -270,8 +270,9 @@ def fail_if_graphs_required(missing: list[str]) -> None:
     if not missing or required != "1":
         return
     raise RuntimeError(
-        "accelerator graph capture failed for " + ", ".join(missing)
-        + " and accelerator graphs are required"
+        f"accelerator graphs are required (MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1), but {len(missing)} "
+        f"bucket{'' if len(missing) == 1 else 's'} would run eagerly (refused by a resource, left out of "
+        "the capture plan, or failed to capture; refusals and failures are logged above): " + ", ".join(missing)
     )
 
 
@@ -792,7 +793,8 @@ class AcceleratorGraphRunner:
         self._twins: dict[BucketKey, dict[frozenset[str], BucketKey]] = {}
 
         self._memory_pool: AcceleratorGraphPool | None = None
-        # buckets that failed to capture (here or on a peer rank) and run eagerly
+        # buckets that run eagerly: refused by a resource, left out of the capture plan, or failed to
+        # capture (here or on a peer rank)
         self.dropped_buckets: list[BucketKey] = []
         self._blocked_buckets: list[BucketKey] = []
         # the configs a resource blocked, which capture nothing, so they neither replay a walk nor cap its batch

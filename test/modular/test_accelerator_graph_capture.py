@@ -460,6 +460,22 @@ def test_required_graphs_turn_a_dropped_bucket_into_a_startup_failure(monkeypatc
         fail_if_graphs_required(["node decode[bs=1]"])
 
 
+def test_required_graphs_dont_call_every_dropped_bucket_a_failed_capture(monkeypatch):
+    """A dropped bucket may be one a resource refused or the capture plan left
+    out, here or on a peer rank, so the error counts them and names every way
+    a bucket is dropped, not only a failed capture."""
+    monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
+    with pytest.raises(RuntimeError) as raised:
+        fail_if_graphs_required(["LLM decode[bs=8]", "LLM attn bs=4 total_tokens=512"])
+    assert str(raised.value) == (
+        "accelerator graphs are required (MSTAR_REQUIRE_ACCELERATOR_GRAPHS=1), but 2 buckets would run "
+        "eagerly (refused by a resource, left out of the capture plan, or failed to capture; refusals and "
+        "failures are logged above): LLM decode[bs=8], LLM attn bs=4 total_tokens=512"
+    )
+    with pytest.raises(RuntimeError, match=r"but 1 bucket would run eagerly \("):
+        fail_if_graphs_required(["LLM decode[bs=8]"])
+
+
 def test_accelerator_graph_requirement_can_be_disabled_explicitly(monkeypatch):
     monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "0")
     fail_if_graphs_required(["node decode[bs=1]"])
