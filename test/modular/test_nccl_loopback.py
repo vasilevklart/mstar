@@ -132,10 +132,11 @@ def _rank(rank: int, store_port: int, backend: str, queue) -> None:
     dist.destroy_process_group()
 
 
-def _run_two_ranks(backend: str) -> None:
+def _run_two_ranks(backend: str, conductor_default: bool = True) -> None:
     import torch.distributed as dist
 
-    keep_bootstrap_sockets_on_loopback()
+    if conductor_default:
+        keep_bootstrap_sockets_on_loopback()
     # The store listens before the ranks spawn: a port probed free and closed
     # could be taken by another test before rank 0 bound it.
     store = dist.TCPStore("127.0.0.1", 0, 2, is_master=True, wait_for_workers=False)
@@ -158,6 +159,14 @@ def _run_two_ranks(backend: str) -> None:
 
 def test_gloo_listens_on_loopback_only(clean_env):
     _run_two_ranks("gloo")
+
+
+def test_ranks_a_test_spawns_listen_on_loopback():
+    """conftest.py gives the session the conductor's default, so ranks a test spawns itself
+    reach each other wherever the hostname resolves."""
+    if os.environ.get("GLOO_SOCKET_IFNAME", "lo") != "lo":
+        pytest.skip("GLOO_SOCKET_IFNAME names another interface")
+    _run_two_ranks("gloo", conductor_default=False)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 CUDA GPUs")
