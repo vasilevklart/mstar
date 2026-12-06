@@ -99,7 +99,7 @@ from mstar.model.submodule_base import (
     StopPolicy,
     engine_step,
 )
-from mstar.platforms.compile import keep_split_scans_in_their_workspace, with_inductor_overrides
+from mstar.platforms.compile import install_inductor_fixes, with_inductor_overrides
 from mstar.profile.worker import ExecTimings
 from mstar.utils import knobs
 from mstar.utils.client_errors import client_error_text
@@ -706,7 +706,7 @@ class Engine:
             f"gpu_memory_fraction is a fraction of the device, got {gpu_memory_fraction}"
         )
         # before the first forward, which is when every engine- and model-owned torch.compile compiles and tunes
-        keep_split_scans_in_their_workspace()
+        install_inductor_fixes()
         self._device = None
         self._device_capability = device_capability
         # nodes whose steps run beside the worker's chain (``EngineManager.build``)
