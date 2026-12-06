@@ -7,6 +7,8 @@ the platform's GPU before changing its version in
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 import torch
@@ -97,11 +99,11 @@ def test_direct_plan_matches_flashinfer_plan(monkeypatch, use_tensor_cores, qo, 
     cache = torch.randn(PAGES, 2, PAGE, kv, HD, dtype=torch.bfloat16, device="cuda")
     for step in range(12):
         batch = _batch(rng)
-        full._planner_args = None  # forget the direct planner: a full FlashInfer plan
+        full._direct.drop()  # forget the direct planner: a full FlashInfer plan
         full.plan(dtype=torch.bfloat16, **batch)
         direct.plan(dtype=torch.bfloat16, **batch)
         if step == 0:
-            assert direct._planner_args is not None, "this configuration should take the direct path"
+            assert direct._direct.args is not None, "this configuration should take the direct path"
             calls, direct_full_plans = _record_planner(monkeypatch, full, direct), _full_plans(monkeypatch, direct)
         else:
             _check_direct_step(calls, direct_full_plans)
@@ -170,18 +172,18 @@ def test_prefill_direct_plan_matches_flashinfer_plan(monkeypatch, backend, causa
     cache = torch.randn(PAGES, 2, PAGE, KV, HD, dtype=torch.bfloat16, device="cuda")
     for step in range(12):
         batch = _prefill_batch(rng, short=step % 2 == 1)
-        full._planner_key = None  # forget the direct planner: a full FlashInfer plan
+        full._direct.drop()  # forget the direct planner: a full FlashInfer plan
         full.plan(causal=causal, dtype=torch.bfloat16, **batch)
         direct.plan(causal=causal, dtype=torch.bfloat16, **batch)
         if step == 0:
             resolved = direct.attn_wrapper._backend
             assert backend in ("auto", resolved), f"{backend!r} resolved to {resolved!r}"
-            assert (direct._planner_args is not None) == (resolved in ("fa2", "fa3")), (
+            assert (direct._direct.args is not None) == (resolved in ("fa2", "fa3")), (
                 f"{backend!r} resolved to {resolved!r}: the direct path is fa2's and fa3's"
             )
             if not current_platform.is_rocm():
                 assert resolved in ("fa2", "fa3"), f"{backend!r} resolved to {resolved!r}: no direct path on CUDA"
-            elif direct._planner_args is None:
+            elif direct._direct.args is None:
                 pytest.skip(f"{backend!r} resolved to {resolved!r}: no planner to call directly")
             calls, direct_full_plans = _record_planner(monkeypatch, full, direct), _full_plans(monkeypatch, direct)
         else:
@@ -219,15 +221,17 @@ def test_a_full_plan_drops_the_direct_planner(backend):
 
 
 def test_an_unchecked_flashinfer_version_plans_with_flashinfer(monkeypatch):
-    monkeypatch.setattr(wrappers, "DIRECT_PLAN_FLASHINFER_VERSIONS", {"cuda": "0.0.0", "rocm": "0.0.0"})
-    wrappers._direct_plan_supported.cache_clear()
+    monkeypatch.setattr(wrappers, "DIRECT_PLAN_FLASHINFER_VERSIONS", {
+        p: dataclasses.replace(c, version="0.0.0") for p, c in wrappers.DIRECT_PLAN_FLASHINFER_VERSIONS.items()
+    })
+    wrappers._checked_flashinfer.cache_clear()
     try:
         w = _wrapper()
         for batch in (_batch(np.random.default_rng(s)) for s in range(3)):
             w.plan(dtype=torch.bfloat16, **batch)
-        assert w._planner_args is None
+        assert w._direct.args is None
     finally:
-        wrappers._direct_plan_supported.cache_clear()
+        wrappers._checked_flashinfer.cache_clear()
 
 
 def test_direct_plan_only_takes_host_lengths_and_indptr(monkeypatch):
@@ -246,6 +250,7 @@ def test_direct_plan_only_takes_host_lengths_and_indptr(monkeypatch):
         ({"paged_kv_indptr": indptr.cuda()}, False),
     ):
         calls.clear()
-        wrapper._planner_args = []  # as if the first plan resolved to the direct path
+        # as if the first plan resolved to the direct path
+        wrapper._direct.arm((torch.bfloat16, -1, indptr.dtype), ([], (4, 5)))
         wrapper.plan(dtype=torch.bfloat16, **{**batch, **change})
         assert bool(calls) == direct, change

@@ -2,6 +2,7 @@
 padding and custom op's manager registry, and the paged FlashInfer wrappers'
 graph mode and direct planner, against stand-ins for FlashInfer's wrappers."""
 
+import dataclasses
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -200,13 +201,13 @@ def amd_prefill(monkeypatch):
         __version__="0.6.18+amd.2", BatchPrefillWithPagedKVCacheWrapper=_AmdFa2Prefill,
     ))
     monkeypatch.setattr(wrappers, "current_platform", SimpleNamespace(is_rocm=lambda: True))
-    wrappers._direct_plan_supported.cache_clear()
+    wrappers._checked_flashinfer.cache_clear()
     yield lambda: FlashInferPrefillWrapper(
         workspace_buffer=Workspace(torch.empty(8, dtype=torch.uint8), "test"),
         num_qo_heads=2, num_kv_heads=2, head_dim=64, page_size=16, batch_size=2,
         max_total_tokens=32, max_num_pages=8, device=torch.device("cpu"), accelerator_graph=True,
     )
-    wrappers._direct_plan_supported.cache_clear()
+    wrappers._checked_flashinfer.cache_clear()
 
 
 def test_a_direct_prefill_plan_restates_a_full_plan(amd_prefill):
@@ -221,7 +222,7 @@ def test_a_direct_prefill_plan_restates_a_full_plan(amd_prefill):
     # each wrapper's staging buffer, rewritten in place for each plan, as `_stage_pinned` does
     staged = [(full, _i32(0, 0, 0)), (direct, _i32(0, 0, 0))]
     for step_qo in ((0, 16, 32), (0, 3, 5), (0, 7, 9)):
-        full._planner_key = None  # forget the direct planner: a full FlashInfer plan
+        full._direct.drop()  # forget the direct planner: a full FlashInfer plan
         for wrapper, qo in staged:
             qo.copy_(_i32(*step_qo))
             wrapper._plan_staged(qo, kv, indices, last, lens, causal=True, dtype=torch.bfloat16)
@@ -288,6 +289,29 @@ def test_a_failed_later_prefill_plan_keeps_the_captured_row_count(amd_prefill):
     assert wrapper.attn_wrapper._max_total_num_rows == 8
 
 
+@pytest.mark.parametrize("keeps", [False, True])
+def test_a_direct_prefill_plan_restates_the_row_count_only_where_its_build_keeps_one(
+    amd_prefill, monkeypatch, keeps,
+):
+    """FlashInfer 0.7.2's plan keeps the step's row count (``_qo_indptr_last``)
+    and AMD's build keeps none: the direct path restates it exactly where the
+    checked build's entry says its plan keeps it, so checking another build
+    and recording that in its entry is all it takes."""
+    from mstar.engine.resources.attn import wrappers
+
+    checked = wrappers.DIRECT_PLAN_FLASHINFER_VERSIONS["rocm"]
+    monkeypatch.setitem(
+        wrappers.DIRECT_PLAN_FLASHINFER_VERSIONS, "rocm", dataclasses.replace(checked, keeps_qo_indptr_last=keeps),
+    )
+    wrappers._checked_flashinfer.cache_clear()
+    wrapper = amd_prefill()
+    kv, last, lens, indices = _i32(0, 1, 2), _i32(16, 16), _i32(16, 16), _i32(3, 5)
+    for qo in (_i32(0, 16, 32), _i32(0, 3, 5)):
+        wrapper._plan_staged(qo, kv, indices, last, lens, causal=True, dtype=torch.bfloat16)
+    assert wrapper.attn_wrapper.full_plans == 1, "the second plan should take the direct path"
+    assert getattr(wrapper.attn_wrapper, "_qo_indptr_last", None) == (5 if keeps else None)
+
+
 @pytest.mark.parametrize("rocm", [False, True])
 def test_each_platform_plans_directly_on_its_own_flashinfer_only(monkeypatch, caplog, rocm):
     """NVIDIA's release and AMD's build were each checked on their own
@@ -296,39 +320,52 @@ def test_each_platform_plans_directly_on_its_own_flashinfer_only(monkeypatch, ca
     from mstar.engine.resources.attn import wrappers
 
     monkeypatch.setattr(wrappers, "current_platform", SimpleNamespace(is_rocm=lambda: rocm))
+    own = wrappers.DIRECT_PLAN_FLASHINFER_VERSIONS["rocm" if rocm else "cuda"]
     try:
         for version, direct in (("0.7.2", not rocm), ("0.6.18+amd.2", rocm), (None, False)):
             monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(__version__=version))
-            wrappers._direct_plan_supported.cache_clear()
+            wrappers._checked_flashinfer.cache_clear()
             caplog.clear()
-            assert wrappers._direct_plan_supported() is direct, version
+            assert wrappers._checked_flashinfer() is (own if direct else None), version
             install = "AMD's FlashInfer v0.6.18+amd.2" if rocm else "pip install flashinfer-python==0.7.2"
             assert (install in caplog.text) is not direct, caplog.text
     finally:
-        wrappers._direct_plan_supported.cache_clear()
+        wrappers._checked_flashinfer.cache_clear()
 
 
+@pytest.mark.parametrize("resident", [False, True])
 @pytest.mark.parametrize("rocm", [False, True])
-def test_a_direct_decode_plan_leaves_resident_gather_off_on_rocm(monkeypatch, rocm):
+def test_resident_gather_follows_what_was_checked_on_the_build(monkeypatch, rocm, resident):
     """A decode wrapper that plans directly lets a resident step write its
-    paged arrays in its graph, and a tensor-core one replays repeats. AMD's
-    build plans directly too, but neither is checked on ROCm, so both stay
-    off there, as before it planned directly."""
+    paged arrays in its graph, and a tensor-core one replays repeats, on a
+    build whose entry records resident steps as checked: NVIDIA's release, not
+    yet AMD's. Checking them on AMD's build and recording it lifts the gate,
+    with nothing else to change."""
     from mstar.engine.resources.attn import wrappers
 
+    platform = "rocm" if rocm else "cuda"
+    checked = dataclasses.replace(wrappers.DIRECT_PLAN_FLASHINFER_VERSIONS[platform], resident=resident)
+    monkeypatch.setitem(wrappers.DIRECT_PLAN_FLASHINFER_VERSIONS, platform, checked)
     native = Mock(return_value=SimpleNamespace(plan=Mock()))
-    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(BatchDecodeWithPagedKVCacheWrapper=native))
-    wrapper = FlashInferDecodeWrapper(
-        workspace_buffer=Workspace(torch.empty(8, dtype=torch.uint8), "test"),
-        num_qo_heads=2, num_kv_heads=2, head_dim=64, page_size=16,
-        batch_size=2, max_num_pages=4, device=torch.device("cpu"), accelerator_graph=True,
-    )
-    wrapper._planner_args = []  # what a first plan leaves on the direct path
-    monkeypatch.setattr(wrappers, "_decode_direct_variant", lambda w: wrappers._TENSOR_CORE_DECODE)
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(
+        __version__=checked.version, BatchDecodeWithPagedKVCacheWrapper=native,
+    ))
     monkeypatch.setattr(wrappers, "current_platform", SimpleNamespace(is_rocm=lambda: rocm))
-    assert wrapper.supports_gather_resident is not rocm
-    assert wrapper.lengths_move, "ROCm's one gate is supports_gather_resident's, not this kernel property's"
-    assert wrapper.supports_repeats is not rocm
+    wrappers._checked_flashinfer.cache_clear()
+    try:
+        wrapper = FlashInferDecodeWrapper(
+            workspace_buffer=Workspace(torch.empty(8, dtype=torch.uint8), "test"),
+            num_qo_heads=2, num_kv_heads=2, head_dim=64, page_size=16,
+            batch_size=2, max_num_pages=4, device=torch.device("cpu"), accelerator_graph=True,
+        )
+        assert not wrapper.supports_gather_resident, "no plan yet, so no direct path"
+        wrapper._direct.arm((torch.bfloat16, -1, torch.int32), ([], (4, 5)))  # what a first plan leaves
+        monkeypatch.setattr(wrappers, "_decode_direct_variant", lambda w: wrappers._TENSOR_CORE_DECODE)
+        assert wrapper.supports_gather_resident is resident
+        assert wrapper.lengths_move, "the one gate is the build's entry, not this kernel property"
+        assert wrapper.supports_repeats is resident
+    finally:
+        wrappers._checked_flashinfer.cache_clear()
 
 
 class _Decode:
@@ -355,7 +392,7 @@ def _direct_decode_wrapper(monkeypatch):
     )
     # what a plan that resolved to the direct path leaves; a windowed one resolves to none
     monkeypatch.setattr(
-        wrapper, "_direct_planner_args", lambda n_req: [] if wrapper.attn_wrapper._window_left == -1 else None,
+        wrapper, "_direct_planner", lambda **_: ([], (4, 5)) if wrapper.attn_wrapper._window_left == -1 else None,
     )
     wrapper.direct = []
     monkeypatch.setattr(wrapper, "_plan_direct", lambda indptr, *args: wrapper.direct.append(indptr))
@@ -418,7 +455,7 @@ def test_a_schedule_only_plan_takes_only_what_the_direct_path_takes(monkeypatch)
         wrapper.plan_schedule(indptr, lens)
     wrapper.plan(paged_kv_indptr=indptr, dtype=torch.bfloat16, kv_lens=lens, **batch)
     w = wrapper.attn_wrapper
-    wrapper._planner_args, wrapper._planner_slots = [None, None], (0, 1)
+    wrapper._direct.args, wrapper._direct.slots = [None, None], (0, 1)
     w._paged_kv_indices_buf = torch.zeros(4, dtype=torch.int32)
     w._cached_module = SimpleNamespace(plan=lambda *args: args)
     for given_indptr, given_lens in (
@@ -429,6 +466,35 @@ def test_a_schedule_only_plan_takes_only_what_the_direct_path_takes(monkeypatch)
             wrapper.plan_schedule(given_indptr, given_lens)
     wrapper.plan_schedule(indptr, lens)
     assert w._plan_info == (indptr, lens)
+
+
+def test_the_paged_wrappers_plan_in_one_place_each_way():
+    """Every full FlashInfer plan of a paged wrapper goes through
+    ``_FlashInferPaged._plan_full``, which drops the direct planner first and
+    arms it only off a plan that succeeded, and every direct one through
+    ``_DirectPlan.plan``. A full plan anywhere else would leave a direct
+    planner restating state it no longer matches."""
+    import ast
+    import inspect
+
+    from mstar.engine.resources.attn import wrappers
+
+    sites = []
+    for cls in ast.parse(inspect.getsource(wrappers)).body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        for fn in (f for f in cls.body if isinstance(f, ast.FunctionDef)):
+            for node in ast.walk(fn):
+                # FlashInfer's plan is read off its wrapper: `attn_wrapper.plan`, or a local alias `w.plan`
+                if isinstance(node, ast.Attribute) and node.attr == "plan":
+                    owner = ast.unparse(node.value)
+                    if owner in ("w", "self._workspace") or owner.endswith(("attn_wrapper", "_cached_module")):
+                        sites.append((cls.name, fn.name, owner))
+    assert sorted(sites) == [
+        ("_DirectPlan", "plan", "w._cached_module"),
+        ("_FlashInferPaged", "_plan_full", "self._workspace"),
+        ("_FlashInferPaged", "_plan_full", "w"),
+    ], sites
 
 
 @pytest.mark.parametrize("tensor_cores", [True, False])

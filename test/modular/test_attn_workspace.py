@@ -40,6 +40,7 @@ from mstar.engine.resources.attn.wrappers import (
 from mstar.engine.resources.base import AttentionResource
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext
+from mstar.platforms import current_platform
 from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.resource import StubResource
 
@@ -545,7 +546,8 @@ def test_a_grown_workspace_attends_as_a_roomy_one_and_a_graph_replays_it():
 def test_a_captured_paged_wrapper_grows_on_its_first_plan_and_its_later_plans_go_direct(monkeypatch):
     pytest.importorskip("flashinfer")
     # the direct path reads the workspace off the planner arguments, whatever the installed version
-    monkeypatch.setattr(wrappers_mod, "_direct_plan_supported", lambda: True)
+    checked = wrappers_mod.DIRECT_PLAN_FLASHINFER_VERSIONS["rocm" if current_platform.is_rocm() else "cuda"]
+    monkeypatch.setattr(wrappers_mod, "_checked_flashinfer", lambda: checked)
     workspace = _small_workspace()
     # a kv length that takes the split path; a one-row bucket of 4096 tokens at 24 heads wants tens of MiB
     wrapper = FlashInferPrefillWrapper(
@@ -562,7 +564,7 @@ def test_a_captured_paged_wrapper_grows_on_its_first_plan_and_its_later_plans_go
     wrapper.plan(dtype=torch.bfloat16, **layout)
     size = workspace.tensor.numel()
     assert size > MIB
-    assert wrapper._planner_args is not None and wrapper._planner_args[0] is workspace.tensor
+    assert wrapper._direct.args is not None and wrapper._direct.args[0] is workspace.tensor
     plans = []
     real_direct = wrapper._plan_direct
     monkeypatch.setattr(wrapper, "_plan_direct", lambda *args: (plans.append(1), real_direct(*args)))
