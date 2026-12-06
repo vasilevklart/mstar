@@ -30,6 +30,7 @@ import torch
 import torch.nn.functional as F
 
 from mstar.distributed.communication import CommGroup
+from mstar.engine.precision import load_node
 from mstar.engine.resources import AdmitOutcome, StepContext, StepRunner
 from mstar.engine.resources.base import AttentionResource, Resource
 from mstar.engine.resources.kv.config import KVReqConfig
@@ -656,7 +657,7 @@ def _load():
     # over HTTP). Flip to True to exercise the compiled path here instead.
     model.config.compile_denoise = False
     mpipe = Cosmos3Pipeline.from_model(model, device=device, dtype=dtype)
-    dit = model.get_submodule("dit", device=device)  # shares mpipe's transformer
+    dit = load_node(model, DIT_NODE, device)  # shares mpipe's transformer
     _SETUP_CACHE["base"] = dict(model=model, mpipe=mpipe, dit=dit, device=device, dtype=dtype)
     return _SETUP_CACHE["base"]
 

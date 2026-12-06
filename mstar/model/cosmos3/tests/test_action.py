@@ -23,6 +23,7 @@ import functools
 import pytest
 import torch
 
+from mstar.engine.precision import load_node
 from mstar.model.components.diffusion.unipc import SOLVER_STATE, initial_state
 from mstar.model.cosmos3 import constants as C
 from mstar.model.cosmos3.components.packing import (
@@ -289,7 +290,7 @@ def _gpu_base():
     # with compile on). Flip to True to test the compiled path.
     model.config.compile_denoise = False
     mpipe = Cosmos3Pipeline.from_model(model, device=device, dtype=dtype)
-    dit = model.get_submodule("dit", device=device)
+    dit = load_node(model, "dit", device)
     _GPU["base"] = dict(model=model, mpipe=mpipe, dit=dit, device=device, dtype=dtype, snap=snap)
     return _GPU["base"]
 

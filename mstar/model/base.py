@@ -25,7 +25,7 @@ from mstar.distributed.base import (
     mesh_groups,
     node_group_axis_sizes,
 )
-from mstar.engine.precision import NodePrecision
+from mstar.engine.precision import NodePrecision, ShareRecord
 from mstar.engine.resources import NodeResourceSpec, ResourceReqConfig
 from mstar.engine.resources.kv.config import RetentionPolicy, Span, SpanKind
 from mstar.engine.resources.lora.config import LORA_ADAPTER_KWARG, LORA_DIGEST_KWARG
@@ -1272,6 +1272,22 @@ class Model(ABC):
             for v, kw in zip(values, request_kwargs, strict=True)
         ]
 
+    @functools.cached_property
+    def _submodule_cache(self) -> dict[str, torch.nn.Module | None]:
+        """The nodes ``get_submodule`` has built, by name, in a model that builds
+        each once and hands every caller that instance (its nodes may share
+        weights through it). `load_node` drops the one a refused load built, so a
+        retry builds it anew. A model that builds a node anew on each call leaves
+        this empty."""
+        return {}
+
+    @functools.cached_property
+    def loaded_dtypes(self) -> ShareRecord:
+        """What `load_node` has cast of this model's nodes, so that a node sharing
+        a tensor with one loaded before it is held to the same dtype. A worker
+        loads its nodes from one model, so this is that worker's record."""
+        return {}
+
     @abstractmethod
     def get_submodule(
         self, node_name: str, device="cpu", tp_group=None,
@@ -1306,12 +1322,10 @@ class Model(ABC):
 
         A caller outside the engine (a reference pipeline, a test) loads a node
         as the engine does with `load_node`. One that calls this directly may
-        omit ``precision``: the base default keeps the build dtypes, which some
-        models' fp32 oracles rely on, and a model may default to its own
-        ``get_node_precision(node_name)`` instead, as Cosmos3 does. Either way
-        such a load skips the deployment's overrides, the shared-tensor check
-        and `apply_loaded_precision`, with its check of the policy's globs (which
-        Cosmos3 also runs before its transformer's weights load).
+        omit ``precision``, which keeps the build dtypes (some models' fp32
+        oracles rely on that), and skips the deployment's overrides, the
+        shared-tensor check and `apply_loaded_precision`, with its check of the
+        policy's globs.
         """
         pass
 

@@ -277,8 +277,8 @@ def test_a_param_two_nodes_hold_under_different_modules_must_agree():
 
 
 def test_a_node_loaded_outside_the_engine_gets_its_policy_and_the_engines_checks():
-    # a reference pipeline or a test loads one node at a time; the loads that share one record are checked
-    # against each other as the engine's are
+    # a reference pipeline or a test loads one node at a time; a model's loads are checked against each other
+    # as the engine's are
     shared = torch.nn.Linear(4, 4)
 
     class _Sharing(_Model):
@@ -289,16 +289,14 @@ def test_a_node_loaded_outside_the_engine_gets_its_policy_and_the_engines_checks
             return node
 
     model = _Sharing({"a": NodePrecision(torch.bfloat16, fp32_modules=("head",))})
-    cast = {}
-    a = load_node(model, "a", "cpu", cast=cast)
+    a = load_node(model, "a", "cpu")
     assert model.built_with["a"] == model.get_node_precision("a")
     assert a.head.weight.dtype is torch.float32 and a.blocks[0].proj.weight.dtype is torch.bfloat16
     with pytest.raises(ValueError, match=r"shared\.weight of node 'a' and shared\.weight of node 'b' are one tensor"):
-        load_node(model, "b", "cpu", NodePrecision(torch.float32), cast)
+        load_node(model, "b", "cpu", NodePrecision(torch.float32))
 
 
-def test_loads_outside_the_engine_share_the_models_record_and_a_refused_load_records_nothing():
-    # with no record passed, a model's loads are checked against its earlier ones, as one worker's are
+def test_a_refused_load_records_nothing():
     shared = torch.nn.Linear(4, 4).to(torch.bfloat16)
 
     class _Sharing(_Model):
@@ -340,8 +338,30 @@ def test_a_record_keeps_no_node_alive_and_a_freed_objects_entry_names_nothing():
     assert gone() is None
     built["b"] = b = _Node()
     # an entry whose object is gone, under the key node "b" takes, as where "b" was given that object's id
-    reused = {(id(b), "scale"): ("a", "scale", torch.bfloat16, gone)}
-    assert load_node(model, "b", "cpu", NodePrecision(torch.float32), reused).scale.dtype is torch.float32
+    model.loaded_dtypes[(id(b), "scale")] = ("a", "scale", torch.bfloat16, gone)
+    assert load_node(model, "b", "cpu", NodePrecision(torch.float32)).scale.dtype is torch.float32
+
+
+def test_a_refused_load_drops_the_node_it_built_and_keeps_one_cached_before_it():
+    # a model that builds each node once would hand a retry the node built for the refused load
+    class _Caching(_Model):
+        def get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None)):
+            if node_name not in self._submodule_cache:
+                self.built_with[node_name] = precision
+                self._submodule_cache[node_name] = _Node().to(torch.bfloat16)  # without the policy's islands
+            return self._submodule_cache[node_name]
+
+    model = _Caching({})
+    pinned = NodePrecision(torch.bfloat16, fp32_modules=("head",))
+    with pytest.raises(ValueError, match="widening"):
+        load_node(model, "a", "cpu", pinned)
+    assert "a" not in model._submodule_cache
+    a = load_node(model, "a", "cpu", NodePrecision(torch.bfloat16))
+    assert model.built_with["a"] == NodePrecision(torch.bfloat16), "the retry got the refused load's node"
+    # an earlier load's caller holds the cached node, so a refused load of it keeps it
+    with pytest.raises(ValueError, match=r"head\.weight of node 'a' and head\.weight of node 'a' are one tensor"):
+        load_node(model, "a", "cpu", pinned)
+    assert model._submodule_cache["a"] is a
 
 
 def test_quantized_tensors_survive_the_cast():

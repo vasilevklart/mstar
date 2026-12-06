@@ -11,7 +11,7 @@ from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine.accelerator_graph_config import check_token_ladder
 from mstar.engine.chunking import DEFAULT_MIN_CHUNK_TOKENS
 from mstar.engine.engine import Engine
-from mstar.engine.precision import ShareRecord, deployment_precisions, load_node
+from mstar.engine.precision import deployment_precisions, load_node
 from mstar.engine.resources import ResourceReqConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.state.analysis import declaration_digests, digest_mismatch
@@ -455,7 +455,6 @@ class EngineManager:
         submodules: dict[str, torch.nn.Module] = {}
         # Checked by the conductor's get_sharding_config before spawn.
         moe_parallel = node_moe_parallel_configs(model_config["node_groups"])
-        cast: ShareRecord = {}
         for name in sorted(node_names):
             # CFG parallelism is opt-in per node (``cfg_group``), and ``moe_parallel`` only for a
             # node group's ``ep_config``, so every other node keeps its existing get_submodule call
@@ -465,7 +464,7 @@ class EngineManager:
                 extra["cfg_group"] = joint.cfg_group
             if name in moe_parallel:
                 extra["moe_parallel"] = moe_parallel[name]
-            submodule = load_node(model, name, device, policies[name], cast, tp_group=joint.tp_group, **extra)
+            submodule = load_node(model, name, device, policies[name], tp_group=joint.tp_group, **extra)
             if submodule is not None:
                 submodules[name] = submodule
         _refuse_split_combined_walks(submodules, model)

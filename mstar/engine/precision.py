@@ -158,9 +158,9 @@ def _cast(child: torch.nn.Module, kind: dict, local: str, dtype: torch.dtype | N
         kind[local] = tensor.to(dtype)
 
 
-#: what the loads of one worker's nodes have cast: each tensor's key (`policy_dtypes`) to its first node, its
-#: name there, its dtype, and a weak reference to the object whose id the key holds (the param, or a buffer's
-#: module), so that a key whose object is gone, its id maybe reused, names nothing
+#: what the loads of one model's nodes have cast (`Model.loaded_dtypes`): each tensor's key (`policy_dtypes`) to
+#: its first node, its name there, its dtype, and a weak reference to the object whose id the key holds (the
+#: param, or a buffer's module), so that a key whose object is gone, its id maybe reused, names nothing
 ShareRecord = dict[tuple[int, ...], tuple[str, str, torch.dtype, weakref.ref]]
 
 
@@ -181,16 +181,16 @@ def policy_dtypes(
 
 
 def _refuse_conflicting_shared_modules(
-    name: str, submodule: torch.nn.Module, precision: NodePrecision, cast: ShareRecord,
+    name: str, submodule: torch.nn.Module, precision: NodePrecision, record: ShareRecord,
 ) -> ShareRecord:
-    """Refuse a tensor of ``name`` that a node loaded before it into ``cast``, or
+    """Refuse a tensor of ``name`` that a node loaded before it into ``record``, or
     ``name`` under another of the tensor's names, gives another dtype. Checked
     before ``name`` is cast, since that cast would set the other node's numerics.
-    Returns what ``name`` adds to ``cast`` once it has loaded, so a refused load
+    Returns what ``name`` adds to ``record`` once it has loaded, so a refused load
     leaves no entry for a retry to be refused against."""
     added: ShareRecord = {}
     for key, full, dtype, holder in policy_dtypes(submodule, precision):
-        entry = cast.get(key)
+        entry = record.get(key)
         if entry is None or entry[3]() is not holder:  # none, or of an object since freed
             entry = added.setdefault(key, (name, full, dtype, weakref.ref(holder)))
         first, first_full, first_dtype, _ = entry
@@ -202,37 +202,38 @@ def _refuse_conflicting_shared_modules(
     return added
 
 
-#: each model's record of the `load_node` calls that pass none, for as long as the model lives
-_RECORDS: weakref.WeakKeyDictionary[Model, ShareRecord] = weakref.WeakKeyDictionary()
-
-
 def load_node(
     model: Model, name: str, device: torch.device | str, precision: NodePrecision | None = None,
-    cast: ShareRecord | None = None, **kwargs: Any,
+    **kwargs: Any,
 ) -> torch.nn.Module | None:
     """Node ``name`` of ``model``, loaded as `EngineManager.build` loads each node:
     ``model.get_submodule`` in ``precision`` (by default the model's policy for the
     node), moved to ``device``, refused where its policy has a glob that names
-    nothing in the node or it shares a tensor with a node loaded before it into the
-    same ``cast`` under another dtype, then cast to ``precision``
+    nothing in the node or it shares a tensor with a node of ``model`` loaded before
+    it under another dtype (`Model.loaded_dtypes`), then cast to ``precision``
     (`apply_loaded_precision`, which refuses a widening). None where the model
     builds no submodule for the node.
 
+    A refused load leaves the model as it found it: it records nothing, and drops
+    the node from the model's cache if it built it there, so a retry builds it anew.
     A caller outside the engine (a reference pipeline, a test) loads through this
-    too. Its loads of one model share the model's own record unless it passes
-    ``cast``, as the engine passes one per worker build. ``kwargs`` go to
-    ``get_submodule``."""
+    too. ``kwargs`` go to ``get_submodule``."""
     if precision is None:
         precision = model.get_node_precision(name)
+    built = name not in model._submodule_cache
     submodule = model.get_submodule(name, device, precision=precision, **kwargs)
     if submodule is None:
         return None
-    submodule = submodule.to(device=device)
-    record = _RECORDS.setdefault(model, {}) if cast is None else cast
-    added = _refuse_conflicting_shared_modules(name, submodule, precision, record)
-    # the one policy the load cast and every forward and capture use
-    submodule = apply_loaded_precision(submodule, precision)
-    record.update(added)
+    try:
+        submodule = submodule.to(device=device)
+        added = _refuse_conflicting_shared_modules(name, submodule, precision, model.loaded_dtypes)
+        # the one policy the load cast and every forward and capture use
+        submodule = apply_loaded_precision(submodule, precision)
+    except Exception:
+        if built:
+            model._submodule_cache.pop(name, None)
+        raise
+    model.loaded_dtypes.update(added)
     return submodule
 
 

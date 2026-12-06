@@ -295,7 +295,7 @@ def _sound_scenario():
         use_system_prompt=False, add_resolution_template=False, add_duration_template=False,
     )
     lat_t = 1 + (FRAMES - 1) // mpipe.vae_scale_temporal
-    _, t_s = sound_frames({"num_frames": FRAMES, "fps": 24.0}, model.get_submodule("dit").config)
+    _, t_s = sound_frames({"num_frames": FRAMES, "fps": 24.0}, base["dit"].config)
     gen = torch.Generator(device=device).manual_seed(SEED)
     # the served loop state's dtype, so the engine path and the fused pipeline step the same latents
     init = torch.randn((1, 48, lat_t, H // 16, W // 16), generator=gen, device=device, dtype=LATENT_DTYPE)
