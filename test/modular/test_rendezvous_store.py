@@ -1,5 +1,4 @@
 """The TP/SP rendezvous store listens on the init_method host only."""
-import multiprocessing as mp
 import socket
 import warnings
 from datetime import timedelta
@@ -11,6 +10,7 @@ from torch.distributed.constants import default_pg_timeout
 
 from mstar.distributed import communication
 from mstar.distributed.communication import WorkerParallelGroups, default_group_timeout, rendezvous_store
+from mstar.testing_utils.local_ranks import rank_context
 
 
 def _free_port() -> int:
@@ -111,7 +111,7 @@ def _rank(rank: int, port: int, out) -> None:
 
 
 def test_two_ranks_meet_through_the_store():
-    ctx = mp.get_context("spawn")
+    ctx = rank_context()
     out = ctx.Queue()
     port = _free_port()
     procs = [ctx.Process(target=_rank, args=(rank, port, out)) for rank in (1, 0)]

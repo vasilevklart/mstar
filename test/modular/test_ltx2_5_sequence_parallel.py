@@ -29,6 +29,7 @@ from mstar.model.ltx2_5.config import DENOISE_LOOP, VIDEO_SHARD, LTX25Config  # 
 from mstar.model.ltx2_5.ltx2_5_model import LTX25Model  # noqa: E402
 from mstar.model.ltx2_5.submodules import LTXDenoiseSubmodule, LTXShape  # noqa: E402
 from mstar.model.submodule_base import NodeInputs, engine_step  # noqa: E402
+from mstar.testing_utils.local_ranks import bootstrap_sockets_on_loopback  # noqa: E402
 
 WORLD = 2
 CPU = torch.device("cpu")
@@ -42,7 +43,8 @@ def _group(rank: int) -> CommGroup:
 
 
 def _run(fn, store_path, *args):
-    mp.spawn(_entry, args=(fn, str(store_path), args), nprocs=WORLD)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_entry, args=(fn, str(store_path), args), nprocs=WORLD)
 
 
 def _entry(rank, fn, store_path, args):

@@ -592,8 +592,11 @@ def test_sequence_parallel_decode_gives_every_rank_the_one_nodes_frames(tmp_path
     share, which decodes nothing."""
     import torch.multiprocessing as mp
 
+    from mstar.testing_utils.local_ranks import bootstrap_sockets_on_loopback
+
     out = str(tmp_path / "frames")
-    mp.spawn(_sp_decode, args=(world, str(tmp_path / "store"), out), nprocs=world)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_sp_decode, args=(world, str(tmp_path / "store"), out), nprocs=world)
     want = torch.load(f"{out}.one")
     for rank in range(world):
         assert torch.equal(torch.load(f"{out}.{rank}"), want)
@@ -669,11 +672,13 @@ def test_the_sequence_parallel_dit_gives_every_rank_the_one_ranks_velocity(tmp_p
     from safetensors.torch import save_file
 
     from mstar.model.minimax_h3.tests.tiny_checkpoint import random_checkpoint
+    from mstar.testing_utils.local_ranks import bootstrap_sockets_on_loopback
 
     (tmp_path / "FL2VA" / "transformer").mkdir(parents=True)
     save_file(random_checkpoint(_sp_cfg()), str(tmp_path / "FL2VA" / "transformer" / "model.safetensors"))
     out = str(tmp_path / "v")
-    mp.spawn(_sp_dit, args=(world, str(tmp_path / "store"), str(tmp_path), out), nprocs=world)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_sp_dit, args=(world, str(tmp_path / "store"), str(tmp_path), out), nprocs=world)
     want = torch.load(f"{out}.one.0")
     for rank in range(world):
         for got, ref in zip(torch.load(f"{out}.sp.{rank}"), want, strict=True):

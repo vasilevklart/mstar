@@ -20,6 +20,7 @@ from torch import nn
 
 from mstar.distributed.communication import CommGroup
 from mstar.model.components import ParallelSparseMoeBlock
+from mstar.testing_utils.local_ranks import bootstrap_sockets_on_loopback
 
 HIDDEN, INTER, NUM_EXPERTS, TOP_K, TOKENS, WORLD = 32, 16, 8, 2, 6, 2
 
@@ -124,7 +125,8 @@ def _expert_slice(ckpt, expert: int, rank: int, x: torch.Tensor) -> torch.Tensor
 
 @pytest.mark.parametrize("kind", ["tp", "shared"])
 def test_tp_ranks_that_route_differently_stay_in_lockstep(tmp_path, kind):
-    mp.spawn(_lockstep_worker, args=(kind, str(tmp_path / "store"), str(tmp_path)), nprocs=WORLD)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_lockstep_worker, args=(kind, str(tmp_path / "store"), str(tmp_path)), nprocs=WORLD)
     outs = [torch.load(tmp_path / f"{rank}.pt") for rank in range(WORLD)]
 
     reference, ckpt = _block(kind, CommGroup.trivial()), _checkpoint()

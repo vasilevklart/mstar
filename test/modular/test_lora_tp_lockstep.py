@@ -446,8 +446,11 @@ def test_gloo_a_load_failing_on_one_rank_is_refused_on_both(axis, tmp_path):
     """Over TP ranks, and over the SP ranks of a node that places its KV positions over them."""
     import torch.multiprocessing as mp
 
+    from mstar.testing_utils.local_ranks import bootstrap_sockets_on_loopback
+
     lora_paths = _write_adapters(tmp_path, ("a1", "a2"))
-    mp.spawn(_gloo_worker, args=(str(tmp_path / "store"), str(tmp_path), lora_paths, axis), nprocs=2, join=True)
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_gloo_worker, args=(str(tmp_path / "store"), str(tmp_path), lora_paths, axis), nprocs=2, join=True)
     for r in range(2):
         result = torch.load(tmp_path / f"rank{r}.pt")
         assert result["agree"] == ["ok", ("load", ("bad",))]

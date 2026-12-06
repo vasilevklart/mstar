@@ -5,36 +5,37 @@ bootstrap and proxy listeners and Gloo's pair listeners separately from the
 rendezvous store. Unset, NCCL picks a routable interface and Gloo binds the
 address the hostname resolves to, and they stay open while the deployment
 runs. Every worker runs on the conductor's host, so the conductor points them
-at ``lo`` unless the user chose an interface (or, for NCCL, a family).
+at ``lo`` unless the user chose an interface (or, for NCCL, a family). The
+ranks a test starts itself get the same default where they start
+(``mstar.testing_utils.local_ranks``).
 """
 
+import ast
+import collections
+import ipaddress
 import json
-import multiprocessing
 import os
 import pathlib
 import socket
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.multiprocessing as mp
 
 from mstar.conductor import conductor
-from mstar.distributed.loopback import keep_bootstrap_sockets_on_loopback, ranks_span_hosts
+from mstar.conductor.conductor import keep_bootstrap_sockets_on_loopback
+from mstar.testing_utils.local_ranks import SOCKET_VARIABLES, bootstrap_sockets_on_loopback, rank_context
 
 _LOOPBACK = {"127.0.0.1", "::1"}
-_SOCKET_VARIABLES = ("NCCL_SOCKET_IFNAME", "NCCL_SOCKET_FAMILY", "GLOO_SOCKET_IFNAME")
-_LAUNCHER_VARIABLES = (
-    "WORLD_SIZE", "LOCAL_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "RANK", "LOCAL_RANK", "SLURM_STEP_NUM_NODES",
-)
+_REPO = pathlib.Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
 def clean_env(monkeypatch):
     # setenv first so the undo restores the original value even after the
     # code under test writes os.environ itself
-    for key in _SOCKET_VARIABLES:
+    for key in SOCKET_VARIABLES:
         monkeypatch.setenv(key, "")
         monkeypatch.delenv(key)
 
@@ -91,6 +92,165 @@ def test_the_conductor_sets_it_before_spawning_workers(clean_env, monkeypatch):
     assert seen == [("lo", "lo"), ("lo", "lo")]
 
 
+def _report_sockets(rank: int, prefix: str) -> None:
+    pathlib.Path(f"{prefix}{rank}.json").write_text(json.dumps({k: os.environ.get(k) for k in SOCKET_VARIABLES}))
+
+
+def _sockets_ranks_see(tmp_path) -> list[dict]:
+    """The socket variables a rank sees, started each way a test starts its own: ``mp.spawn``
+    inside ``bootstrap_sockets_on_loopback``, and a process from ``rank_context``."""
+    with bootstrap_sockets_on_loopback():
+        mp.spawn(_report_sockets, args=(str(tmp_path / "spawn-"),), nprocs=1)
+    process = rank_context().Process(target=_report_sockets, args=(0, str(tmp_path / "process-")))
+    process.start()
+    try:
+        process.join(timeout=120)
+    finally:
+        if process.is_alive():
+            process.kill()
+    assert process.exitcode == 0
+    return [json.loads((tmp_path / f"{way}-0.json").read_text()) for way in ("spawn", "process")]
+
+
+def _parents_variables() -> dict:
+    return {k: os.environ.get(k) for k in SOCKET_VARIABLES}
+
+
+def test_the_ranks_a_test_spawns_start_on_loopback(clean_env, tmp_path):
+    """With none of the variables set (the case that hangs on a host whose hostname resolves to an
+    address the ranks can't reach); and the test's own process is left as it was, for the tests
+    after it."""
+    on_loopback = {"NCCL_SOCKET_IFNAME": "lo", "NCCL_SOCKET_FAMILY": None, "GLOO_SOCKET_IFNAME": "lo"}
+    assert _sockets_ranks_see(tmp_path) == [on_loopback, on_loopback]
+    assert _parents_variables() == dict.fromkeys(SOCKET_VARIABLES)
+
+
+@pytest.mark.parametrize("chosen, defaulted", [
+    ({"NCCL_SOCKET_IFNAME": "eth1", "GLOO_SOCKET_IFNAME": "eth2"}, {}),
+    # each library's choice is its own: the other still takes the default
+    ({"NCCL_SOCKET_IFNAME": "eth1"}, {"GLOO_SOCKET_IFNAME": "lo"}),
+    ({"GLOO_SOCKET_IFNAME": "eth2"}, {"NCCL_SOCKET_IFNAME": "lo"}),
+    # NCCL then picks among the family's interfaces
+    ({"NCCL_SOCKET_FAMILY": "AF_INET6"}, {"GLOO_SOCKET_IFNAME": "lo"}),
+], ids=["interfaces", "nccl-interface", "gloo-interface", "nccl-family"])
+def test_a_developers_choice_reaches_the_ranks_a_test_spawns(clean_env, monkeypatch, tmp_path, chosen, defaulted):
+    for key, value in chosen.items():
+        monkeypatch.setenv(key, value)
+    seen = {**dict.fromkeys(SOCKET_VARIABLES), **defaulted, **chosen}
+    assert _sockets_ranks_see(tmp_path) == [seen, seen]
+    assert _parents_variables() == {**dict.fromkeys(SOCKET_VARIABLES), **chosen}
+
+
+def test_the_rank_context_is_its_own_spawn_context():
+    """So a pool or manager it starts, which asks its context for one, starts on loopback too."""
+    context = rank_context()
+    assert context.get_context() is context
+    assert context.get_context("spawn") is context
+
+
+# what starts a rank, by the path its import names
+_SPAWNS = {f"{module}.{name}" for module in ("torch.multiprocessing", "torch.multiprocessing.spawn")
+           for name in ("spawn", "start_processes")}
+_PROCESSES = {f"{module}.{name}" for module in ("multiprocessing", "torch.multiprocessing")
+              for name in ("get_context", "Process", "Pool")} | {
+    "multiprocessing.pool.Pool", "multiprocessing.context.SpawnContext", "concurrent.futures.ProcessPoolExecutor",
+}
+_HELPER = "mstar.testing_utils.local_ranks.bootstrap_sockets_on_loopback"
+# names in a file's code that mean its processes may form a process group (a file that forms one
+# only through a helper it doesn't name isn't caught)
+_FORMS_GROUPS = {"init_process_group", "init_dist", "new_group", "TCPStore", "FileStore", "WorkerParallelGroups",
+                 "init_device_mesh", "ProcessGroupGloo", "ProcessGroupNCCL"}
+
+
+def _imported_names(tree: ast.AST) -> dict[str, set[str]]:
+    """Each name an import anywhere in the file binds, to the dotted paths it stands for (a
+    function's import may bind a name the module's binds to another)."""
+    names = collections.defaultdict(set)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                names[alias.asname or top].add(alias.name if alias.asname else top)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                names[alias.asname or alias.name].add(f"{node.module}.{alias.name}")
+    return names
+
+
+def _paths_of(node: ast.AST, names: dict[str, set[str]]) -> set[str]:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return set()
+    return {".".join([path, *reversed(parts)]) for path in names.get(node.id, ())}
+
+
+def _rank_launches(path: pathlib.Path) -> tuple[list[str], list[str]]:
+    """Where the file starts processes that may be ranks: every one, and those that start without
+    the helper. ``mp.spawn`` (or ``start_processes``) must run inside ``bootstrap_sockets_on_loopback``;
+    in a file whose code names a group-forming call (``_FORMS_GROUPS``), a ``multiprocessing``
+    process must come from ``rank_context``."""
+    tree = ast.parse(path.read_text(), str(path))
+    names = _imported_names(tree)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    forms_groups = any(
+        (node.id if isinstance(node, ast.Name) else node.attr) in _FORMS_GROUPS
+        for node in ast.walk(tree) if isinstance(node, (ast.Name, ast.Attribute))
+    )
+
+    def in_helper(node):
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.GeneratorExp)):
+                return False  # defined in the block, it may run after it
+            if isinstance(node, (ast.With, ast.AsyncWith)) and any(
+                isinstance(item.context_expr, ast.Call) and _HELPER in _paths_of(item.context_expr.func, names)
+                for item in node.items
+            ):
+                return True
+        return False
+
+    launches, bare = [], []
+    for node in ast.walk(tree):
+        # every use counts, not only a call: a subclass, an alias, a partial
+        if not isinstance(node, (ast.Name, ast.Attribute)):
+            continue
+        if isinstance(parents.get(node), ast.Attribute) and parents[node].value is node:
+            continue  # part of a longer name, checked whole
+        used = _paths_of(node, names)
+        site = f"{path.relative_to(_REPO)}:{node.lineno} {' | '.join(sorted(used))}"
+        if used & _SPAWNS:
+            launches.append(site)
+            if not in_helper(node):
+                bare.append(site)
+        elif used & _PROCESSES and forms_groups:
+            launches.append(site)
+            bare.append(site)
+    return launches, bare
+
+
+def test_every_rank_a_test_spawns_starts_on_loopback():
+    """A launch that skips the helper gives its ranks no default, and on some hosts they wait for
+    each other until the test is killed."""
+    files = [*_REPO.glob("test/**/*.py"), *_REPO.glob("mstar/model/*/tests/**/*.py")]
+    launches, bare = [], []
+    for path in files:
+        if any(word in path.read_text() for word in ("multiprocessing", "ProcessPoolExecutor")):
+            found, skipped = _rank_launches(path)
+            launches += found
+            bare += skipped
+    # both trees scanned, the guarded launches found
+    assert {s.split(":")[0] for s in launches} >= {
+        "test/modular/test_sequence_parallel.py", "mstar/model/minimax_h3/tests/test_model.py",
+    }, launches
+    assert not bare, (
+        "start these ranks inside mstar.testing_utils.local_ranks.bootstrap_sockets_on_loopback() "
+        f"(mp.spawn) or from its rank_context() (multiprocessing): {bare}"
+    )
+
+
 def _decode(hex_addr: str, v6: bool) -> str:
     addr, port = hex_addr.split(":")
     raw = bytes.fromhex(addr)
@@ -143,12 +303,11 @@ def _rank(rank: int, store_port: int, backend: str, queue) -> None:
 def _run_two_ranks(backend: str) -> None:
     import torch.distributed as dist
 
-    keep_bootstrap_sockets_on_loopback()
     # The store listens before the ranks spawn: a port probed free and closed
     # could be taken by another test before rank 0 bound it.
     store = dist.TCPStore("127.0.0.1", 0, 2, is_master=True, wait_for_workers=False)
     store_port = store.port
-    ctx = multiprocessing.get_context("spawn")
+    ctx = rank_context()
     queue = ctx.Queue()
     procs = [ctx.Process(target=_rank, args=(r, store_port, backend, queue)) for r in range(2)]
     for p in procs:
@@ -164,95 +323,21 @@ def _run_two_ranks(backend: str) -> None:
         assert hosts <= _LOOPBACK, f"rank {rank} listens on {listeners}"
 
 
-def test_gloo_listens_on_loopback_only(clean_env):
-    _run_two_ranks("gloo")
-
-
-def _fresh_session(**launcher: str) -> dict:
-    """A pytest session of its own, started with none of the socket variables and ``launcher``'s
-    environment, in a process where torch doesn't import, over a test outside test/modular (no
-    conductor runs, no test/modular conftest loads): the socket variables once its conftests have
-    run, after it passed."""
-    script = (
-        "import json, os, sys\n"
-        "sys.modules['torch'] = None  # a session that needs no torch runs without it\n"
-        "import pytest\n"
-        "code = pytest.main(['-q', '-p', 'no:cacheprovider', 'benchmark/worker_phases/test_phases.py'])\n"
-        f"print(json.dumps([int(code), {{k: os.environ.get(k) for k in {_SOCKET_VARIABLES!r}}}]))\n"
-    )
-    env = {k: v for k, v in os.environ.items() if k not in (*_SOCKET_VARIABLES, *_LAUNCHER_VARIABLES)}
-    env.pop("PYTEST_ADDOPTS", None)
-    env.update(launcher, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
-    done = subprocess.run(
-        [sys.executable, "-c", script], cwd=pathlib.Path(__file__).resolve().parents[2], env=env,
-        capture_output=True, text=True, timeout=300, check=False,
-    )
-    assert done.stdout.strip(), done.stderr
-    code, values = json.loads(done.stdout.strip().splitlines()[-1])
-    assert code == 0, done.stdout + done.stderr
-    return values
-
-
-@pytest.mark.parametrize("launcher", [
-    {},
-    # torchrun's two ranks on this host
-    {"WORLD_SIZE": "2", "LOCAL_WORLD_SIZE": "2", "MASTER_ADDR": "127.0.0.1"},
-])
-def test_a_session_starts_with_the_conductors_default(launcher):
-    """Ranks a test spawns itself reach each other wherever the hostname resolves: the repo's
-    conftest.py gives every session the conductor's default before any test runs, whichever
-    directories it collects."""
-    values = _fresh_session(**launcher)
-    assert values == {"NCCL_SOCKET_IFNAME": "lo", "NCCL_SOCKET_FAMILY": None, "GLOO_SOCKET_IFNAME": "lo"}
-
-
-@pytest.mark.parametrize("launcher", [
-    # torchrun over two nodes, one rank each (an MSTAR_TEST_TP run of a model's tests)
-    {"WORLD_SIZE": "2", "LOCAL_WORLD_SIZE": "1", "MASTER_ADDR": "127.0.0.1"},
-    # a master another host runs (TEST-NET-3, never this host's)
-    {"WORLD_SIZE": "2", "MASTER_ADDR": "203.0.113.7"},
-])
-def test_a_session_whose_group_spans_hosts_keeps_their_interfaces(launcher):
-    """A session a launcher started as one rank of a group across hosts reaches the others only
-    over a routable interface, so its conftest sets none of the variables."""
-    values = _fresh_session(**launcher)
-    assert values == dict.fromkeys(_SOCKET_VARIABLES)
-
-
-def _own_address() -> str:
-    """This host's address on its route out (UDP's connect picks it and sends nothing)."""
+def _hostname_resolves_off_loopback() -> bool:
+    """Gloo, given no interface, binds the address the hostname resolves to, or loopback if it
+    resolves to none."""
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.connect(("192.0.2.1", 9))  # TEST-NET-1
-            return probe.getsockname()[0]
-    except OSError:
-        pytest.skip("no route off this host")
+        # as bytes, as Gloo looks it up: a str is IDNA-encoded first, which refuses a 64-character label
+        infos = socket.getaddrinfo(socket.gethostname().encode(), None)
+    except (OSError, UnicodeError):
+        return False
+    return any(not ipaddress.ip_address(info[4][0].split("%")[0]).is_loopback for info in infos)
 
 
-@pytest.mark.parametrize("env, spans", [
-    ({}, False),
-    ({"WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "8", "MASTER_ADDR": "localhost"}, False),
-    # torchrun --standalone: one host, whatever its FQDN resolves to
-    ({"WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "8", "MASTER_ADDR": "203.0.113.7"}, False),
-    ({"MASTER_ADDR": "::1"}, False),
-    ({"WORLD_SIZE": "16", "LOCAL_WORLD_SIZE": "8", "MASTER_ADDR": "127.0.0.1"}, True),
-    ({"MASTER_ADDR": "203.0.113.7"}, True),
-    # an srun step over two nodes, on the master's
-    ({"WORLD_SIZE": "4", "MASTER_ADDR": "127.0.0.1", "SLURM_STEP_NUM_NODES": "2"}, True),
-    ({"WORLD_SIZE": "4", "MASTER_ADDR": "127.0.0.1", "SLURM_STEP_NUM_NODES": "1"}, False),
-])
-def test_ranks_span_hosts(env, spans):
-    assert ranks_span_hosts(env) is spans
-
-
-def test_a_master_at_this_hosts_own_address_is_this_host():
-    """Not loopback, so the check asks the routes."""
-    assert ranks_span_hosts({"MASTER_ADDR": _own_address()}) is False
-
-
-def test_torchrun_standalone_is_one_host():
-    """``--standalone`` sets ``MASTER_ADDR`` to the FQDN; its sizes say every rank is here."""
-    assert ranks_span_hosts({"WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "8", "MASTER_ADDR": socket.getfqdn()}) is False
+def test_gloo_listens_on_loopback_only(clean_env):
+    if not _hostname_resolves_off_loopback():
+        pytest.skip("the hostname resolves to loopback, where Gloo listens with or without the default")
+    _run_two_ranks("gloo")
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 CUDA GPUs")
