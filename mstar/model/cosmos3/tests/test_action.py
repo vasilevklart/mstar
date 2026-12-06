@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import functools
 
+import pytest
 import torch
 
 from mstar.model.components.diffusion.unipc import SOLVER_STATE, initial_state
@@ -37,6 +38,7 @@ from mstar.model.cosmos3.tests.test_edge import _init_all
 from mstar.model.cosmos3.tests.test_engine_cache import (
     _engine_resources,
     _forward_step,
+    _paged_kernel_or_skip,
     _prompt_md,
     _SdpaResources,
     declaring,
@@ -297,8 +299,7 @@ def test_action_engine_matches_fused() -> None:
     (sdpa), on real Nano weights — the action analogue of the video engine test."""
     base = _gpu_base()
     if base is None:
-        print("  (skipped action engine parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("action engine parity: needs COSMOS3_NANO_DIR + CUDA")
     from diffusers.utils.torch_utils import randn_tensor
 
     from mstar.conductor.request_info import CurrentForwardPassInfo
@@ -373,8 +374,7 @@ def test_action_id_golden_gate() -> None:
     ([60, 9]) within MSE <= 0.05 / PSNR >= 14 (NVIDIA's own thresholds)."""
     base = _gpu_base()
     if base is None:
-        print("  (skipped action id golden gate: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("action id golden gate: needs COSMOS3_NANO_DIR + CUDA")
     import json
 
     from PIL import Image
@@ -386,8 +386,7 @@ def test_action_id_golden_gate() -> None:
     assets = os.path.join(snap, "assets")
     inp = os.path.join(assets, "example_action_id_av_0_input.mp4")
     if not os.path.exists(inp):
-        print("  (skipped action id golden gate: av_0 input video missing)")
-        return
+        pytest.skip("action id golden gate: av_0 input video missing")
     prompt, chunk, raw, dom, fps = "You are an autonomous vehicle planning system.", 60, 9, 1, 10.0
     nf = chunk + 1
     frames = _read_mp4_rgb(inp)
@@ -422,8 +421,7 @@ def test_action_fd_agibotworld_golden_gate() -> None:
     chunks 1-3 on the previous chunk's final generated frame."""
     base = _gpu_base()
     if base is None:
-        print("  (skipped fd agibotworld golden gate: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("fd agibotworld golden gate: needs COSMOS3_NANO_DIR + CUDA")
     import json
 
     from PIL import Image
@@ -437,8 +435,7 @@ def test_action_fd_agibotworld_golden_gate() -> None:
     chunks_json = os.path.join(assets, "example_action_fd_agibotworld_action_chunks.json")
     gold_mp4 = os.path.join(assets, "example_action_fd_agibotworld_4chunk_output.mp4")
     if not (os.path.exists(first_png) and os.path.exists(chunks_json) and os.path.exists(gold_mp4)):
-        print("  (skipped fd agibotworld golden gate: assets missing)")
-        return
+        pytest.skip("fd agibotworld golden gate: assets missing")
     prompt, dom, raw, chunk = "Pickup items in the supermarket", 15, 29, 16
     nf, fps = chunk + 1, 10.0
     im = Image.open(first_png).convert("RGB")
@@ -479,8 +476,7 @@ def test_action_cross_request_batch_matches_individual() -> None:
     variance. The action analogue of the image cross-request batch parity test."""
     base = _gpu_base()
     if base is None:
-        print("  (skipped action cross-request batch parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("action cross-request batch parity: needs COSMOS3_NANO_DIR + CUDA")
     from mstar.conductor.request_info import CurrentForwardPassInfo
     from mstar.model.cosmos3.components.packing import tokenize_prompt
     from mstar.model.submodule_base import ModelInputsFromEngine
@@ -586,12 +582,9 @@ def test_action_cross_request_batch_matches_individual() -> None:
             dit.cleanup_request(rid)
         return res
 
-    try:
-        bs1 = {rid: _run_one(rid, i) for i, rid in enumerate(rids)}
-        bat = _run_batched()
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped action cross-request batch parity: FlashInfer unavailable: {exc})")
-        return
+    _paged_kernel_or_skip("action cross-request batch parity")
+    bs1 = {rid: _run_one(rid, i) for i, rid in enumerate(rids)}
+    bat = _run_batched()
 
     def _mse(a, b):
         return (a - b).pow(2).mean().item()
@@ -613,31 +606,5 @@ def test_action_cross_request_batch_matches_individual() -> None:
     torch.cuda.empty_cache()
 
 
-def _main() -> None:
-    fns = [
-        ("action_mrope_matches_reference", test_action_mrope_matches_reference),
-        ("condition_indexes_match_reference", test_condition_indexes_match_reference),
-        ("action_static_layout", test_action_static_layout),
-        ("action_forward_shapes_and_masks", test_action_forward_shapes_and_masks),
-        ("action_denoise_step_matches_fused", test_action_denoise_step_matches_fused),
-        ("action_batched_one_matches_single", test_action_batched_one_matches_single),
-        ("action_engine_matches_fused", test_action_engine_matches_fused),
-        ("action_cross_request_batch_matches_individual", test_action_cross_request_batch_matches_individual),
-        ("action_id_golden_gate", test_action_id_golden_gate),
-        ("action_fd_agibotworld_golden_gate", test_action_fd_agibotworld_golden_gate),
-    ]
-    failures = []
-    for name, fn in fns:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except Exception as exc:  # noqa: BLE001
-            failures.append((name, exc))
-            print(f"FAIL  {name}: {exc!r}")
-    if failures:
-        raise SystemExit(1)
-    print("\nAll Cosmos3 action unit checks passed.")
-
-
 if __name__ == "__main__":
-    _main()
+    raise SystemExit(pytest.main([__file__, "-rs"]))  # through pytest, so the skip marks apply

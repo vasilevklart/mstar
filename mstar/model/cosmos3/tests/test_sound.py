@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import os
 
+import pytest
 import torch
 import torch.nn.functional as F  # noqa: F401 — keeps parity harness imports uniform
 
@@ -29,6 +30,7 @@ from mstar.model.cosmos3.tests.test_engine_cache import (
     _engine_resources,
     _forward_step,
     _load,
+    _paged_kernel_or_skip,
     _prompt_md,
     _SdpaResources,
 )
@@ -335,8 +337,7 @@ def test_sound_cache_once_matches_fused() -> None:
     engine path's."""
     ctx = _sound_scenario()
     if ctx is None:
-        print("  (skipped sound cache-once parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("sound cache-once parity: needs COSMOS3_NANO_DIR + CUDA")
     lat, snd = _run_cache_once_sound(
         ctx["model"], ctx["dit"], _SdpaResources().as_dict(), ctx["init"], ctx["sound_init"],
         ctx["cond"], ctx["uncond"], ctx["device"],
@@ -350,13 +351,9 @@ def test_sound_cache_once_matches_fused() -> None:
 def test_sound_engine_path_flashinfer() -> None:
     ctx = _sound_scenario()
     if ctx is None:
-        print("  (skipped sound engine parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
-    try:
-        cm = _engine_resources(ctx["model"], ["rs0"], ctx["device"], ctx["dtype"])
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped sound engine parity: FlashInfer unavailable: {exc})")
-        return
+        pytest.skip("sound engine parity: needs COSMOS3_NANO_DIR + CUDA")
+    _paged_kernel_or_skip("sound engine parity")
+    cm = _engine_resources(ctx["model"], ["rs0"], ctx["device"], ctx["dtype"])
     lat, snd = _run_cache_once_sound(
         ctx["model"], ctx["dit"], cm, ctx["init"], ctx["sound_init"],
         ctx["cond"], ctx["uncond"], ctx["device"],
@@ -370,14 +367,12 @@ def test_sound_engine_path_flashinfer() -> None:
 def test_sound_tokenizer_decode_real() -> None:
     ctx = _sound_scenario()
     if ctx is None:
-        print("  (skipped sound tokenizer decode: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("sound tokenizer decode: needs COSMOS3_NANO_DIR + CUDA")
     from mstar.model.cosmos3.components.sound_tokenizer import Cosmos3SoundTokenizer
 
     snap = os.environ.get("COSMOS3_NANO_DIR")
     if not (os.path.isdir(os.path.join(snap, "sound_tokenizer"))):
-        print("  (skipped sound tokenizer decode: checkpoint has no sound_tokenizer/)")
-        return
+        pytest.skip("sound tokenizer decode: checkpoint has no sound_tokenizer/")
     tok = Cosmos3SoundTokenizer.from_pretrained(snap, device=ctx["device"], dtype=torch.bfloat16)
     assert tok.sample_rate == 48000 and tok.hop_size == 1920 and tok.latent_ch == 64
     audio = tok.decode(ctx["sound_fused"].to(torch.bfloat16))
@@ -391,30 +386,5 @@ def test_sound_tokenizer_decode_real() -> None:
     print(f"  sound tokenizer decode: shape={tuple(audio.shape)}, rms={rms:.4f}")
 
 
-def _main() -> None:
-    failures = []
-    tests = [
-        ("sound_segment_layout", test_sound_segment_layout),
-        ("sound_frame_math", test_sound_frame_math),
-        ("sound_request_validation", test_sound_request_validation),
-        ("sound_forward_smoke_cpu", test_sound_forward_smoke_cpu),
-        ("sound_tokenizer_tiny_decode", test_sound_tokenizer_tiny_decode),
-        ("sound_tokenizer_load_ignores_encoder_keys", test_sound_tokenizer_load_ignores_encoder_keys),
-        ("sound_cache_once_matches_fused", test_sound_cache_once_matches_fused),
-        ("sound_engine_path_flashinfer", test_sound_engine_path_flashinfer),
-        ("sound_tokenizer_decode_real", test_sound_tokenizer_decode_real),
-    ]
-    for name, fn in tests:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except Exception as exc:  # noqa: BLE001
-            failures.append((name, exc))
-            print(f"FAIL  {name}: {exc!r}")
-    if failures:
-        raise SystemExit(1)
-    print("\nAll Cosmos3 sound checks passed.")
-
-
 if __name__ == "__main__":
-    _main()
+    raise SystemExit(pytest.main([__file__, "-rs"]))  # through pytest, so the skip marks apply

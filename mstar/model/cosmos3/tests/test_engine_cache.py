@@ -25,6 +25,7 @@ from types import SimpleNamespace
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -48,6 +49,7 @@ from mstar.model.cosmos3.submodules import (
     SESSION_TAIL,
     UNCOND_LABEL,
     VIDEO_GEN_AR_LOOP,
+    VIDEO_GEN_LOOP,
     WINDOW_COND,
 )
 from mstar.model.keys import ROPE
@@ -453,6 +455,47 @@ def _backend(model, backend):
         model.config.attention_backend = prev
 
 
+def _paged_kernel_or_skip(tag: str, paged_denoise: bool = False, dense: bool = False) -> None:
+    """Skip, before the run, unless the attention kernels the node's resources pick here import;
+    building the resources imports none of them. On CUDA that is FlashInfer, for the paged backend
+    and for the dense one where FA3 doesn't load. On ROCm it is AITER, or AMD's FlashInfer build
+    where AITER can't serve the pool (`resolve_attn_backend`). A run that denoises on the paged
+    kernel (``paged_denoise``: the ``flashinfer`` backend, or a captured step; or the default
+    backend where the dense kernel can't run, which degrades to the paged one) needs AMD's
+    FlashInfer build on ROCm in any case: AITER is causal only, and hands a non-causal step with
+    several queries a row to it (``AiterPagedAttentionManager._noncausal_fallback``). A run that
+    compares with the dense kernel (``dense``) needs it to run."""
+    from mstar.engine.resources.attn.dense import _dense_unavailable_reason
+    from mstar.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        pytest.importorskip("flashinfer", reason=f"{tag}: FlashInfer unavailable")
+    no_dense = _dense_unavailable_reason(torch.device("cuda"))
+    if dense and no_dense:
+        pytest.skip(f"{tag}: the dense kernel doesn't run here: {no_dense}")
+    if not current_platform.is_rocm():
+        return
+    from mstar.engine.resources.attn import aiter as rocm
+
+    aiter, flashinfer = rocm.aiter_paged_unavailable_reason(), rocm.flashinfer_rocm_unavailable_reason()
+    if (paged_denoise or no_dense) and flashinfer:
+        pytest.skip(f"{tag}: AITER denoises on AMD's FlashInfer build, which doesn't import: {flashinfer}")
+    if aiter and flashinfer:
+        pytest.skip(f"{tag}: neither AITER nor AMD's FlashInfer build imports: {aiter}; {flashinfer}")
+
+
+def _assert_dense(resources, tag: str) -> None:
+    """The dense arm's generation attention is the dense kernel's manager: where neither FA3 (AITER on
+    ROCm) nor FlashInfer's ragged prefill can run, the dense backend degrades to the paged one, and a
+    dense-vs-paged comparison would compare the paged kernel with itself. The gate skips a host where
+    the dense kernel can't run (``_paged_kernel_or_skip(dense=True)``), so this fails only where the
+    build degraded anyway."""
+    from mstar.engine.resources.attn.dense import DenseAttentionManager
+
+    manager = resources[ATTN_GEN]
+    assert isinstance(manager, DenseAttentionManager), f"{tag}: the dense arm built {type(manager).__name__}"
+
+
 def _engine_resources(model, rids, device, dtype, max_num_pages=64, configs=None):
     """The node's resources, built from the model's own declaration — the same
     path the engine takes, minus the worker around it. Each of ``rids`` is
@@ -536,11 +579,13 @@ def _run_cache_once(model, dit, resources, init, cond_ids, uncond_ids, device, n
     _forward_step(model, dit, "prefill", resources, [rid], {rid: fwd}, [ni])
 
     edges = _gen_inputs(dit, md, init.clone(), device)
-    fwd.graph_walk = "image_gen"
+    # the walk and loop the model's walk plan gives this request (`Cosmos3Model._denoise_walk`)
+    walk, loop = ("video_gen", VIDEO_GEN_LOOP) if num_frames > 1 else ("image_gen", IMAGE_GEN_LOOP)
+    fwd.graph_walk = walk
     for k in range(STEPS):
-        fwd.dynamic_loop_iter_counts[IMAGE_GEN_LOOP] = k
-        ni = dit.prepare_inputs("image_gen", fwd, edges)
-        edges = _carried(dit, _forward_step(model, dit, "image_gen", resources, [rid], {rid: fwd}, [ni]))
+        fwd.dynamic_loop_iter_counts[loop] = k
+        ni = dit.prepare_inputs(walk, fwd, edges)
+        edges = _carried(dit, _forward_step(model, dit, walk, resources, [rid], {rid: fwd}, [ni]))
     dit.cleanup_request(rid)
     return edges["latents"][0]
 
@@ -652,8 +697,7 @@ def _check_cache_once(num_frames, tag):
     path's decoded PSNR."""
     ctx = _scenario(num_frames)
     if ctx is None:
-        print(f"  (skipped {tag} cache-once parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip(f"{tag} cache-once parity: needs COSMOS3_NANO_DIR + CUDA")
     lat = _run_cache_once(
         ctx["model"], ctx["dit"], _SdpaResources().as_dict(), ctx["init"], ctx["cond"], ctx["uncond"],
         ctx["device"], num_frames,
@@ -669,13 +713,9 @@ def _check_cache_once(num_frames, tag):
 def _check_engine_psnr(num_frames, tag):
     ctx = _scenario(num_frames)
     if ctx is None:
-        print(f"  (skipped {tag} engine cache parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
-    try:
-        cm = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"])
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped {tag} engine cache parity: FlashInfer unavailable: {exc})")
-        return
+        pytest.skip(f"{tag} engine cache parity: needs COSMOS3_NANO_DIR + CUDA")
+    _paged_kernel_or_skip(f"{tag} engine cache parity")
+    cm = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"])
     lat = _run_cache_once(
         ctx["model"], ctx["dit"], cm, ctx["init"], ctx["cond"], ctx["uncond"], ctx["device"], num_frames,
     )
@@ -697,23 +737,21 @@ def _check_dense_fa3(num_frames, tag):
     fused-reference bar the paged path meets."""
     ctx = _scenario(num_frames)
     if ctx is None:
-        print(f"  (skipped {tag} dense-FA3 parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
-    try:
-        # Paged baseline vs the dense backend (cosmos3 config defaults dense on):
-        # the same submodule code runs against each backend class.
-        lat = {}
-        for backend in ("flashinfer", "dense_gen"):
-            with _backend(ctx["model"], backend):
-                cm = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"])
-                lat[backend] = _run_cache_once(
-                    ctx["model"], ctx["dit"], cm, ctx["init"], ctx["cond"], ctx["uncond"],
-                    ctx["device"], num_frames,
-                )
-        lat_paged, lat_dense = lat["flashinfer"], lat["dense_gen"]
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped {tag} dense-FA3 parity: FA3/FlashInfer unavailable: {exc})")
-        return
+        pytest.skip(f"{tag} dense-FA3 parity: needs COSMOS3_NANO_DIR + CUDA")
+    _paged_kernel_or_skip(f"{tag} dense-FA3 parity", paged_denoise=True, dense=True)
+    # Paged baseline vs the dense backend (cosmos3 config defaults dense on):
+    # the same submodule code runs against each backend class.
+    lat = {}
+    for backend in ("flashinfer", "dense_gen"):
+        with _backend(ctx["model"], backend):
+            cm = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"])
+            if backend == "dense_gen":
+                _assert_dense(cm, f"{tag} dense-FA3 parity")
+            lat[backend] = _run_cache_once(
+                ctx["model"], ctx["dit"], cm, ctx["init"], ctx["cond"], ctx["uncond"],
+                ctx["device"], num_frames,
+            )
+    lat_paged, lat_dense = lat["flashinfer"], lat["dense_gen"]
     shape = ctx["lat_fused"].shape
     img_fused = ctx["mpipe"]._decode(ctx["lat_fused"]).squeeze().float().cpu()
     img_paged = ctx["mpipe"]._decode(lat_paged.reshape(shape)).squeeze().float().cpu()
@@ -766,8 +804,7 @@ def test_anchor_encode_matches_full() -> None:
     runs for action policy / forward-dynamics — at a fraction of the cost."""
     base = _load()
     if base is None:
-        print("  (skipped anchor-encode parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("anchor-encode parity: needs COSMOS3_NANO_DIR + CUDA")
     device = base["device"]
     # [C, H, W] in [0, 1] on the 8-bit grid, like load_image: the i2v
     # conditioning recipe rounds to 8 bits, the action path does not, so an
@@ -796,8 +833,7 @@ def _check_compile_vae(num_frames, tag):
     multi-frame video clip (video is the lever's main beneficiary)."""
     ctx = _scenario(num_frames)
     if ctx is None:
-        print(f"  (skipped {tag} compile-VAE parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip(f"{tag} compile-VAE parity: needs COSMOS3_NANO_DIR + CUDA")
     from mstar.model.cosmos3.submodules import Cosmos3VAEDecoderSubmodule
 
     model, lat = ctx["model"], ctx["lat_fused"]
@@ -814,9 +850,6 @@ def _check_compile_vae(num_frames, tag):
         os.environ["COSMOS3_COMPILE_VAE"] = "1"
         compiled = Cosmos3VAEDecoderSubmodule(vae=vae, config=config)
         img_comp = compiled.forward(walk, None, latents=lat.clone())[out_key][0]
-    except ImportError as exc:
-        print(f"  (skipped {tag} compile-VAE parity: VAE unavailable: {exc})")
-        return
     finally:
         if had is None:
             os.environ.pop("COSMOS3_COMPILE_VAE", None)
@@ -865,8 +898,7 @@ def test_cross_request_batch_matches_individual() -> None:
     relative to bs=1, not an absolute PSNR)."""
     base = _load()
     if base is None:
-        print("  (skipped cross-request batch parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("cross-request batch parity: needs COSMOS3_NANO_DIR + CUDA")
     from mstar.model.cosmos3.components.packing import tokenize_prompt
 
     model, dit, mpipe = base["model"], base["dit"], base["mpipe"]
@@ -897,19 +929,16 @@ def test_cross_request_batch_matches_individual() -> None:
         mse = (a - b).pow(2).mean().item()
         return float("inf") if mse == 0 else -10 * math.log10(mse)
 
-    try:
-        fused = [
-            _dec(mpipe(prompt=p, negative_prompt="", num_frames=1, height=H, width=W,
-                       num_inference_steps=STEPS, guidance_scale=GS, latents=init.clone(), decode=False))
-            for p in prompts
-        ]
-        bs1 = []
-        for i, _rid in enumerate(rids):
-            cm = _engine_resources(model, ["r0"], device, dtype)
-            bs1.append(_dec(_run_cache_once(model, dit, cm, init, conds[i], unconds[i], device, 1)))
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped cross-request batch parity: FlashInfer unavailable: {exc})")
-        return
+    _paged_kernel_or_skip("cross-request batch parity")
+    fused = [
+        _dec(mpipe(prompt=p, negative_prompt="", num_frames=1, height=H, width=W,
+                   num_inference_steps=STEPS, guidance_scale=GS, latents=init.clone(), decode=False))
+        for p in prompts
+    ]
+    bs1 = []
+    for i, _rid in enumerate(rids):
+        cm = _engine_resources(model, ["r0"], device, dtype)
+        bs1.append(_dec(_run_cache_once(model, dit, cm, init, conds[i], unconds[i], device, 1)))
 
     shared = _engine_resources(model, rids, device, dtype, max_num_pages=256)
     bat = _run_batched(model, dit, shared, init, conds, unconds, device, rids)
@@ -1042,8 +1071,7 @@ def test_windowed_kv_matches_reference() -> None:
     reference packs the guidance branches as the served step does."""
     ctx = _windowed_scenario()
     if ctx is None:
-        print("  (skipped windowed-kv reference parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("windowed-kv reference parity: needs COSMOS3_NANO_DIR + CUDA")
     sdpa = _SdpaResources()
     sdpa.kv.ingest_request("r0", _windowed_config(ctx["model"], ctx["md"], ctx["cond"], ctx["uncond"]))
     wins = _run_windowed_kv_served(
@@ -1073,15 +1101,11 @@ def test_windowed_kv_engine_release_and_psnr() -> None:
     floor, not the precision bar."""
     ctx = _windowed_scenario()
     if ctx is None:
-        print("  (skipped windowed-kv engine parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("windowed-kv engine parity: needs COSMOS3_NANO_DIR + CUDA")
+    _paged_kernel_or_skip("windowed-kv engine parity", paged_denoise=True)
     config = {KV_CACHE: _windowed_config(ctx["model"], ctx["md"], ctx["cond"], ctx["uncond"])}
     with _backend(ctx["model"], "flashinfer"):
-        try:
-            resources = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"], configs={"r0": config})
-        except Exception as exc:  # noqa: BLE001
-            print(f"  (skipped windowed-kv engine parity: FlashInfer unavailable: {exc})")
-            return
+        resources = _engine_resources(ctx["model"], ["r0"], ctx["device"], ctx["dtype"], configs={"r0": config})
         kv = resources[KV_CACHE]
         free0 = kv._arena.num_free
         wins = _run_windowed_kv_served(
@@ -1128,23 +1152,21 @@ def test_windowed_kv_dense_matches_paged() -> None:
     comparison) and get the corruption floor."""
     ctx = _windowed_scenario()
     if ctx is None:
-        print("  (skipped windowed-kv dense-vs-paged: needs COSMOS3_NANO_DIR + CUDA)")
-        return
-    try:
-        outs = {}
-        config = {KV_CACHE: _windowed_config(ctx["model"], ctx["md"], ctx["cond"], ctx["uncond"])}
-        for backend in ("flashinfer", "dense_gen"):
-            with _backend(ctx["model"], backend):
-                resources = _engine_resources(
-                    ctx["model"], ["r0"], ctx["device"], ctx["dtype"], configs={"r0": config},
-                )
-                outs[backend] = _run_windowed_kv_served(
-                    ctx["model"], ctx["dit"], resources, ctx["md"], ctx["cond"], ctx["uncond"], ctx["device"],
-                )
-            resources[KV_CACHE].remove_request("r0")
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped windowed-kv dense-vs-paged: FA3/FlashInfer unavailable: {exc})")
-        return
+        pytest.skip("windowed-kv dense-vs-paged: needs COSMOS3_NANO_DIR + CUDA")
+    _paged_kernel_or_skip("windowed-kv dense-vs-paged", paged_denoise=True, dense=True)
+    outs = {}
+    config = {KV_CACHE: _windowed_config(ctx["model"], ctx["md"], ctx["cond"], ctx["uncond"])}
+    for backend in ("flashinfer", "dense_gen"):
+        with _backend(ctx["model"], backend):
+            resources = _engine_resources(
+                ctx["model"], ["r0"], ctx["device"], ctx["dtype"], configs={"r0": config},
+            )
+            if backend == "dense_gen":
+                _assert_dense(resources, "windowed-kv dense-vs-paged")
+            outs[backend] = _run_windowed_kv_served(
+                ctx["model"], ctx["dit"], resources, ctx["md"], ctx["cond"], ctx["uncond"], ctx["device"],
+            )
+        resources[KV_CACHE].remove_request("r0")
     psnrs = []
     for paged, dense in zip(outs["flashinfer"], outs["dense_gen"], strict=True):
         img_p = ctx["mpipe"]._decode(paged).squeeze().float().cpu()
@@ -1203,7 +1225,7 @@ def _run_accelerator_graph_denoise(ctx):
         autocast_dtype=model.get_node_precision("dit").autocast_dtype,
         joint_comm_group=groups, num_slots=1, head_shards=groups.world_size,
     )
-    cg_runner.warmup_and_capture()
+    cg_runner.warmup_and_capture(None)  # no plan: every bucket
     assert cg_runner.any_graphs, "no CUDA graph captured for cosmos3 image_gen"
 
     fwd.graph_walk = "image_gen"
@@ -1233,13 +1255,9 @@ def test_accelerator_graph_matches_eager() -> None:
     the fused pipeline, the same bar the eager engine path meets."""
     ctx = _scenario(1)
     if ctx is None:
-        print("  (skipped cuda-graph parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
-    try:
-        lat_graph = _run_accelerator_graph_denoise(ctx)
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped cuda-graph parity: FlashInfer/capture unavailable: {exc})")
-        return
+        pytest.skip("cuda-graph parity: needs COSMOS3_NANO_DIR + CUDA")
+    _paged_kernel_or_skip("cuda-graph parity", paged_denoise=True)
+    lat_graph = _run_accelerator_graph_denoise(ctx)
     img_fused = ctx["mpipe"]._decode(ctx["lat_fused"]).squeeze().float().cpu()
     img_graph = ctx["mpipe"]._decode(lat_graph.reshape(ctx["lat_fused"].shape)).squeeze().float().cpu()
     mse = (img_fused - img_graph).pow(2).mean().item()
@@ -1248,36 +1266,5 @@ def test_accelerator_graph_matches_eager() -> None:
     print(f"  cuda-graph denoise vs fused PSNR = {psnr:.2f} dB")
 
 
-def _main() -> None:
-    failures = []
-    for name, fn in [
-        ("cache_once_matches_fused", test_cache_once_matches_fused),
-        ("engine_cache_path_image_psnr", test_engine_cache_path_image_psnr),
-        ("cache_once_matches_fused_t2v", test_cache_once_matches_fused_t2v),
-        ("engine_cache_path_video_psnr", test_engine_cache_path_video_psnr),
-        ("dense_fa3_image_psnr", test_dense_fa3_image_psnr),
-        ("dense_fa3_video_psnr", test_dense_fa3_video_psnr),
-        ("windowed_kv_matches_reference", test_windowed_kv_matches_reference),
-        ("windowed_kv_engine_release_and_psnr", test_windowed_kv_engine_release_and_psnr),
-        ("windowed_kv_dense_matches_paged", test_windowed_kv_dense_matches_paged),
-        ("anchor_encode_matches_full", test_anchor_encode_matches_full),
-        ("compile_vae_matches_eager", test_compile_vae_matches_eager),
-        ("compile_vae_matches_eager_t2v", test_compile_vae_matches_eager_t2v),
-        ("accelerator_graph_matches_eager", test_accelerator_graph_matches_eager),
-        ("cross_request_batch_matches_individual", test_cross_request_batch_matches_individual),
-    ]:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except Exception as exc:  # noqa: BLE001
-            failures.append((name, exc))
-            print(f"FAIL  {name}: {exc!r}")
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    if failures:
-        raise SystemExit(1)
-    print("\nAll Cosmos3 engine-cache checks passed.")
-
-
 if __name__ == "__main__":
-    _main()
+    raise SystemExit(pytest.main([__file__, "-rs"]))  # through pytest, so the skip marks apply

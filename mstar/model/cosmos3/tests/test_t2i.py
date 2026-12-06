@@ -134,19 +134,18 @@ def test_t2i_parity_vs_diffusers() -> None:
     bit-exact t2i image (deterministic cuBLAS). Skipped without GPU/checkpoint."""
     snap = os.environ.get("COSMOS3_NANO_DIR")
     if not snap or not torch.cuda.is_available():
-        print("  (skipped t2i parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip("t2i parity: needs COSMOS3_NANO_DIR + CUDA")
     try:
         from diffusers import AutoencoderKLWan, UniPCMultistepScheduler
         from diffusers.models.transformers.transformer_cosmos3 import Cosmos3OmniTransformer as DTr
         from diffusers.pipelines.cosmos.pipeline_cosmos3_omni import Cosmos3OmniPipeline
         from transformers import AutoTokenizer
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped t2i parity: diffusers/transformers unavailable: {exc})")
-        return
+    except ImportError as exc:
+        pytest.skip(f"t2i parity: diffusers/transformers unavailable: {exc}")
 
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     torch.use_deterministic_algorithms(True, warn_only=True)
+    from mstar.engine.precision import load_node
     from mstar.model.cosmos3.cosmos3_model import Cosmos3Model
 
     snap_p = Path(snap)
@@ -166,7 +165,7 @@ def test_t2i_parity_vs_diffusers() -> None:
                     output_type="pt", enable_safety_check=False).video[0].float().cpu()
 
     img_d = gen()
-    mtr = Cosmos3Model(model_path_hf=snap).get_submodule("dit", device=dev).transformer
+    mtr = load_node(Cosmos3Model(model_path_hf=snap), "dit", dev).transformer
     mtr.dtype = dtype
     pipe.transformer = mtr
     img_m = gen()
@@ -176,27 +175,5 @@ def test_t2i_parity_vs_diffusers() -> None:
     print(f"  t2i parity PSNR={psnr:.2f} dB")
 
 
-def _main() -> None:
-    failures = []
-    tests = [
-        ("patchify_unpatchify_roundtrip", test_patchify_unpatchify_roundtrip),
-        ("mrope_ids_text", test_mrope_ids_text),
-        ("mrope_ids_vae", test_mrope_ids_vae),
-        ("packing_t2i_structure", test_packing_t2i_structure),
-        ("forward_smoke_cpu", test_forward_smoke_cpu),
-        ("t2i_parity_vs_diffusers", test_t2i_parity_vs_diffusers),
-    ]
-    for name, fn in tests:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except Exception as exc:  # noqa: BLE001
-            failures.append((name, exc))
-            print(f"FAIL  {name}: {exc!r}")
-    if failures:
-        raise SystemExit(1)
-    print("\nAll Cosmos3 t2i checks passed.")
-
-
 if __name__ == "__main__":
-    _main()
+    raise SystemExit(pytest.main([__file__, "-rs"]))  # through pytest, so the skip marks apply

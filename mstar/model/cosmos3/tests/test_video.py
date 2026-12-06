@@ -178,10 +178,8 @@ def _gpu_setup():
         from diffusers.models.transformers.transformer_cosmos3 import Cosmos3OmniTransformer as DTr
         from diffusers.pipelines.cosmos.pipeline_cosmos3_omni import Cosmos3OmniPipeline
         from transformers import AutoTokenizer
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (skipped video parity: diffusers/transformers unavailable: {exc})")
-        _GPU_CACHE["ctx"] = None
-        return None
+    except ImportError as exc:
+        pytest.skip(f"video parity: diffusers/transformers unavailable: {exc}")
     torch.use_deterministic_algorithms(True, warn_only=True)
     from mstar.model.cosmos3.cosmos3_model import Cosmos3Model
     from mstar.model.cosmos3.tests.pipeline import Cosmos3Pipeline
@@ -202,8 +200,7 @@ def _gpu_setup():
 def _video_parity(mode: str) -> None:
     ctx = _gpu_setup()
     if ctx is None:
-        print(f"  (skipped {mode} parity: needs COSMOS3_NANO_DIR + CUDA)")
-        return
+        pytest.skip(f"{mode} parity: needs COSMOS3_NANO_DIR + CUDA")
     import json
 
     from PIL import Image
@@ -215,8 +212,7 @@ def _video_parity(mode: str) -> None:
         from diffusers.pipelines.cosmos import pipeline_cosmos3_omni
 
         if not hasattr(pipeline_cosmos3_omni, "_preprocess_conditioning_image"):
-            print("  (skipped i2v parity: diffusers before 0.40 stretches the conditioning image, mstar crops it)")
-            return
+            pytest.skip("i2v parity: diffusers before 0.40 stretches the conditioning image, mstar crops it")
     asset = os.path.join(snap, "assets", "example_i2v_prompt.json" if is_i2v else "example_t2v_prompt.json")
     with open(asset) as f:
         prompt = json.load(f)["temporal_caption"]
@@ -243,33 +239,6 @@ def test_t2v_parity_vs_diffusers() -> None:
 
 def test_i2v_parity_vs_diffusers() -> None:
     _video_parity("i2v")
-
-
-def _main() -> None:
-    failures = []
-    tests = [
-        ("video_prompt_templates", test_video_prompt_templates),
-        ("image_prompt_has_no_duration", test_image_prompt_has_no_duration),
-        ("video_mrope_fps_modulation", test_video_mrope_fps_modulation),
-        ("video_packing_t2v_vs_i2v", test_video_packing_t2v_vs_i2v),
-        ("video_forward_smoke_cpu", test_video_forward_smoke_cpu),
-        ("t2v_parity_vs_diffusers", test_t2v_parity_vs_diffusers),
-        ("i2v_parity_vs_diffusers", test_i2v_parity_vs_diffusers),
-    ]
-    for name, fn in tests:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except Exception as exc:  # noqa: BLE001
-            failures.append((name, exc))
-            print(f"FAIL  {name}: {exc!r}")
-    if failures:
-        raise SystemExit(1)
-    print("\nAll Cosmos3 video checks passed.")
-
-
-if __name__ == "__main__":
-    _main()
 
 
 def test_video_postprocess_falls_back_to_pyav(monkeypatch) -> None:
@@ -330,3 +299,7 @@ def test_video_postprocess_hands_torchcodec_the_decoders_frames(monkeypatch) -> 
     assert model.postprocess(video, "video", {"fps": 12.0}) == bytes(4)
     (frames,) = seen
     assert frames.data_ptr() == video.data_ptr() and frames.shape == video.shape
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-rs"]))  # through pytest, so the skip marks apply
