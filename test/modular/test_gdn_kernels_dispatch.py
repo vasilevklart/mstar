@@ -515,6 +515,23 @@ def test_the_chunked_bound_of_a_bucket_is_its_own_runners(on_platform, aiter_ins
     assert not captures(qwen35_manager(), packed(16, 1024, walk="mixed", config_idx=2))
 
 
+def test_two_runners_that_capture_one_gdn_bucket_fail_at_load(on_platform, aiter_installed):
+    """GDN keeps a bucket's answer, eager set and wrappers by bucket, not by runner, so two runners sharing the
+    resource may not give the same bucket: under the whole-forward runner's bound a mixed bucket of 1024 tokens
+    captures the chunked kernel, under a runner with no split walk's bucket it runs eagerly, and one set of wrappers
+    can't serve both. No model has such a layout, so the second runner to give the bucket fails, in either order; a
+    runner's own repeated bucket (one per slot) does not."""
+    on_platform(_Mi300x())
+    text = [packed(16, n, walk="mixed", config_idx=2) for n in (1024, 2048)]
+    other = [packed(16, 1024, walk="mixed", config_idx=None)]
+    for first, second in ((text, other), (other, text)):
+        manager = qwen35_manager()
+        manager.note_capture_buckets([*first, *first], lambda spec: QWEN35_STEP_TOKENS)
+        with pytest.raises(ValueError, match=r"two capture runners share this GDN resource and both capture "
+                           r"\['mixed\[bs=16,tokens=1024\]'\]"):
+            manager.note_capture_buckets(second, lambda spec: QWEN35_STEP_TOKENS)
+
+
 def test_a_split_walks_step_bound_counts_input_tokens(on_platform, aiter_installed):
     """A capture whose plan carries each input token several times (``total_tokens_multiplier``) keys its buckets
     by plan tokens, while the step bound counts input tokens, as its ladder does (`apply_token_ladders`): a step of
