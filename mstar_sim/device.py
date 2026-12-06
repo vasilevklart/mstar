@@ -1468,11 +1468,16 @@ OPS_NAMESPACES = {
     "_mstar_moe_C": "JIT-built (mstar_sim.cpp_extension): priced stand-ins that write their mutable arguments",
     "_xpu_C": "XPU only",
     "symm_mem": "symmetric memory needs NVSHMEM: absent here, mstar keeps NCCL",
+    "fa3_fwd": "fa3-fwd's own op, which dense attention calls only once fa3_fwd_interface imports; with no fa3-fwd "
+               "here, dense attention runs on FlashInfer's ragged prefill, the stand-in's, which is priced",
 }
 # Python packages for CUDA mstar may import, absent on the emulated GPU, and why
-# that is right
+# that is right. The audit checks that a FlashInfer one stays out of the stand-in,
+# where faking it would change the answer of the probe that asks for it.
 ABSENT_MODULES = {
     "cuda": "cuda-python: the KV page copier falls back to its torch copy, which is priced",
+    "flashinfer.rocm": "only AMD's fork has it, and the emulated GPU is NVIDIA's: import_flashinfer_rocm refuses, "
+                       "as it does on an NVIDIA GPU with flashinfer-python",
 }
 
 

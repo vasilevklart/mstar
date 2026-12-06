@@ -91,6 +91,8 @@ def test_every_cuda_seam_mstar_reaches_is_emulated():
                 ok = name[7:] in device.ABSENT_MODULES
             elif name.startswith("lib:"):
                 ok = name[4:] in libcuda.LIBRARIES
+            elif name in device.ABSENT_MODULES:
+                continue  # below
             elif name.startswith("flashinfer"):
                 try:
                     ok = resolves(name) is not None
@@ -102,6 +104,19 @@ def test_every_cuda_seam_mstar_reaches_is_emulated():
                     obj is not None and (getattr(obj, "__module__", "") or "").startswith("mstar_sim"))
             if not ok:
                 missing.append(f"{name} (first at {where})")
+
+        # A FlashInfer module the emulated GPU lacks on purpose stays missing, as mstar's probes import it
+        # (by its full name, some by a computed one this scan can't see), or they would answer wrongly.
+        for name in device.ABSENT_MODULES:
+            if name.startswith("flashinfer"):
+                try:
+                    importlib.import_module(name)
+                    absent = False
+                except ModuleNotFoundError as e:
+                    absent = e.name == name
+                if not absent:
+                    missing.append(f"{name} (first at {found.get(name, 'no import this scan sees')}): "
+                                   "device.ABSENT_MODULES lists it, and the stand-in has it")
         assert not missing, (
             "mstar now reaches CUDA through names the emulator doesn't cover; add a stand-in in "
             "mstar_sim/ (or a row with the reason in that module's table):\\n  " + "\\n  ".join(missing))
