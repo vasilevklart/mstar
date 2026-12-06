@@ -191,59 +191,70 @@ def _shipped_tables():
 TABLE_GPUS = ("AMD Instinct MI300X", "AMD Instinct MI325X")  # the AMD GPUs Qwen3-Omni's tables ship for
 
 
-def _this_gpu() -> str:
-    """This GPU as torch names it, and its PCI device id, which device_key falls back on."""
-    from mstar.kernels import table
+def _pci_id() -> int | None:
+    """This GPU's PCI device id, read at the address the platform gives it."""
+    from mstar.platforms import current_platform, interface
 
-    pci = table._amd_pci_device_id(None)
+    return interface._pci_device_id(current_platform.pci_address(torch.cuda.current_device()))
+
+
+def _this_gpu() -> str:
+    """This GPU as torch names it, and its PCI device id, by which the platform names a GPU libdrm
+    can't."""
+    pci = _pci_id()
     pci_id = "unreadable" if pci is None else f"{pci:#06x}"
     return f"torch calls it {torch.cuda.get_device_name()!r}, PCI device id {pci_id}"
 
 
 def _require_a_table_gpu() -> str:
     """The name device_key gives this GPU, which must be one the tables ship for. Any other AMD GPU
-    skips, told apart by its PCI id. device_key names an MI300X or MI325X by that id when libdrm
+    skips, told apart by its PCI id. The platform names an MI300X or MI325X by that id when libdrm
     can't, so one it mis-named fails here, as does a GPU whose PCI id sysfs doesn't give."""
     from mstar.kernels import table
+    from mstar.platforms import interface
 
     name = table.device_key().name
     if name not in TABLE_GPUS:
-        pci = table._amd_pci_device_id(None)
+        pci = _pci_id()
         assert pci is not None, (
             f"device_key names this GPU {name!r}, and sysfs gives no PCI id to tell whether it is "
             f"one of the {' and '.join(TABLE_GPUS)}, which the moe_gemm tables ship for")
-        assert pci not in table._AMD_PCI_NAMES, f"device_key mis-named this {table._AMD_PCI_NAMES[pci]} {name!r}"
+        names = interface._AMD_PCI_NAMES
+        assert pci not in names, f"the platform mis-named this {names[pci]} {name!r}"
         pytest.skip(f"no moe_gemm table ships for this GPU ({_this_gpu()})")
     return name
 
 
 def test_qwen3_omni_tables_load_here():
-    """By the name the loader keys tables on, which drops a virtual function's " VF" and names a
-    GPU that libdrm can't by its PCI id."""
+    """By the name the loader keys tables on: the platform's, which names a GPU that libdrm can't
+    by its PCI id, less a virtual function's " VF"."""
     name = _require_a_table_gpu()
     for dims in (THINKER, TALKER):
         assert _table_entry(dims) is not None, f"no {name} table entry at E, inter, hidden, top_k = {dims}"
 
 
 def test_the_pci_id_at_the_address_hip_gives_names_this_gpu():
-    """device_key names a GPU that libdrm can't by the PCI id at the address HIP gives it,
-    function included. That address is in this GPU's slot (torch's address, which has no
-    function), and where libdrm names the GPU and the PCI-id map lists the id there, the two
-    names agree, a VF's suffix included: a PF's id read for its VF fails. (An id the map doesn't
-    list, such as an MI300X's 0x74a2 at revision a1, is one libdrm names.)"""
-    from mstar.kernels import table
-    from mstar.platforms import current_platform
+    """The platform's address for this GPU is HIP's, function included, in this GPU's slot
+    (torch's address, which has no function), and sysfs lists it, as CPU placement reads it. The
+    platform names a GPU that libdrm can't by the PCI id there; where libdrm names the GPU and the
+    PCI-id map lists the id, the two names agree, a VF's suffix included: a PF's id read for its
+    VF fails. (An id the map doesn't list, such as an MI300X's 0x74a2 at revision a1, is one
+    libdrm names.)"""
+    from mstar.platforms import current_platform, interface
 
     _require_a_table_gpu()
     device = torch.cuda.current_device()
-    address, slot = table._hip_pci_address(device), current_platform.pci_address(device)
+    address, slot = current_platform.pci_address(device), interface._torch_pci_address(device)
     assert address is not None, f"HIP gave no PCI address for this GPU ({_this_gpu()})"
     assert address.rpartition(".")[0] == slot.rpartition(".")[0], f"HIP gives {address}, torch {slot}"
-    pci = table._amd_pci_device_id(None)
+    assert (interface._PCI_DEVICES / address / "numa_node").is_file(), f"sysfs lists no device at {address}"
+    pci = interface._pci_device_id(address)
     assert pci is not None, f"sysfs gives no PCI device id at {address}"
-    libdrm, listed = torch.cuda.get_device_name(device), table._AMD_PCI_NAMES.get(pci)
-    if libdrm != table.AMD_UNNAMED and listed is not None:
+    libdrm, listed = torch.cuda.get_device_name(device), interface._AMD_PCI_NAMES.get(pci)
+    if libdrm != interface.AMD_UNNAMED and listed is not None:
         assert listed == libdrm, f"{address} holds a {listed} ({pci:#06x}), but libdrm names this GPU {libdrm!r}"
+    named = listed if libdrm == interface.AMD_UNNAMED and listed is not None else libdrm
+    assert current_platform.device_name(device) == named
 
 
 def test_every_shipped_config_matches_reference(monkeypatch):

@@ -24,12 +24,11 @@ One JSON file per (op, device) holds the tuned shapes of that op on that device:
 
 A file is named for what it applies to: one GPU model (the name :func:`device_key` gives it, see
 :func:`file_stem`), or one architecture (``sm_90``, ``gfx942``) for configs that hold on every
-GPU of it. On CUDA that name is ``torch.cuda.get_device_name``. On ROCm it can differ from it: a
-virtual function's " VF" is dropped, and libdrm's fallback "AMD Radeon Graphics" becomes the GPU's
-own name (from its PCI id, for the GPUs a table is tuned for); a GPU still under the fallback name
-reads only its architecture's file. A lookup searches each directory of :func:`table_dirs` in
-order, the GPU's file before its architecture's, and takes the first entry for its dtype and
-shape.
+GPU of it. That name is the platform's ``device_name``, but for an AMD GPU's virtual function,
+whose " VF" is dropped; an AMD GPU the platform can't name, still under libdrm's
+:data:`~mstar.platforms.interface.AMD_UNNAMED`, reads only its architecture's file. A lookup
+searches each directory of :func:`table_dirs` in order, the GPU's file before its architecture's,
+and takes the first entry for its dtype and shape.
 
 Each row names an implementation of the op and, optionally, its config; what a config holds is the
 implementation's business. Rows are keyed by the op's bucket (a token count): a row takes the
@@ -41,7 +40,6 @@ the sweep timed, in microseconds per call.
 
 from __future__ import annotations
 
-import ctypes
 import functools
 import json
 import logging
@@ -54,6 +52,8 @@ from types import MappingProxyType
 from typing import Any
 
 import torch
+
+from mstar.platforms.interface import AMD_UNNAMED
 
 logger = logging.getLogger(__name__)
 
@@ -88,70 +88,18 @@ class DeviceKey:
 
     def stems(self) -> tuple[str, ...]:
         """File stems to try, most specific first. A GPU under libdrm's fallback name
-        (:data:`AMD_UNNAMED`) reads only its architecture's file: a file under that name would
-        apply to every AMD GPU libdrm can't name."""
+        (:data:`~mstar.platforms.interface.AMD_UNNAMED`) reads only its architecture's file: a
+        file under that name would apply to every AMD GPU libdrm can't name."""
         stems = [] if self.name == AMD_UNNAMED else [file_stem(self.name)]
         if self.arch:
             stems.append(file_stem(self.arch))
         return tuple(dict.fromkeys(stems))
 
 
-# What libdrm calls an AMD GPU whose PCI id its amdgpu.ids file doesn't list. The copies that
-# ROCm 7.2 and torch's ROCm wheels ship list the MI325X's virtual function (0x74b9) under no
-# name, so on a DigitalOcean MI325X torch reports this for it. No table is filed or read under it:
-# every AMD GPU libdrm can't name would read that table.
-AMD_UNNAMED = "AMD Radeon Graphics"
-# PCI device ids of the AMD GPUs a table is tuned for, by the name a complete amdgpu.ids gives.
-_AMD_PCI_NAMES = {
-    0x74A1: "AMD Instinct MI300X",
-    0x74B5: "AMD Instinct MI300X VF",
-    0x74A5: "AMD Instinct MI325X",
-    0x74B9: "AMD Instinct MI325X VF",
-}
-
-
-def _hip_pci_address(device: int, maps: str = "/proc/self/maps") -> str | None:
-    """ROCm device ``device``'s PCI address, its function included (``0000:83:00.1``), as
-    ``hipDeviceGetPCIBusId`` gives it; None if that fails. torch's device properties carry no
-    function, so the platform's address always ends in ``.0``: another device's, for a GPU at
-    another function. Asked of the HIP runtime torch loaded, found by its mapping."""
-    try:
-        with open(maps) as lines:
-            paths = {line.split()[-1] for line in lines if "/libamdhip64.so" in line}
-        if len(paths) != 1:
-            return None
-        bus_id = ctypes.create_string_buffer(16)
-        if ctypes.CDLL(paths.pop()).hipDeviceGetPCIBusId(bus_id, len(bus_id), device) != 0:
-            return None
-        return bus_id.value.decode().lower() or None
-    except (OSError, AttributeError, ValueError):
-        return None
-
-
-def _amd_pci_device_id(device: int | None) -> int | None:
-    """The PCI device id of ROCm device ``device`` from sysfs, at the address HIP gives it; None if
-    either can't be read."""
-    address = _hip_pci_address(torch.cuda.current_device() if device is None else device)
-    if address is None:
-        return None
-    try:
-        return int(Path(f"/sys/bus/pci/devices/{address}/device").read_text().strip(), 16)
-    except (OSError, ValueError):
-        return None
-
-
-def _amd_device_name(name: str, device: int | None) -> str:
-    """The name an AMD GPU's tables are filed under: an SR-IOV virtual function ("AMD Instinct
-    MI325X VF") reads the bare GPU's table, since it is the same silicon; and libdrm's fallback
-    name is replaced by the GPU's own, found from its PCI id."""
-    if name == AMD_UNNAMED:
-        name = _AMD_PCI_NAMES.get(_amd_pci_device_id(device), name)
-    return name.removesuffix(" VF")
-
-
 def device_key(device: torch.device | int | None = None) -> DeviceKey | None:
     """The table key of a CUDA or ROCm device (the current one by default); None elsewhere,
-    where no table applies."""
+    where no table applies. An AMD GPU's SR-IOV virtual function ("AMD Instinct MI325X VF")
+    reads the bare GPU's table: it is the same silicon."""
     from mstar.platforms import current_platform
 
     if isinstance(device, torch.device):
@@ -160,9 +108,9 @@ def device_key(device: torch.device | int | None = None) -> DeviceKey | None:
         device = device.index
     if not (current_platform.is_cuda() or current_platform.is_rocm()):
         return None
-    name = torch.cuda.get_device_name(device)
+    name = current_platform.device_name(device)
     if current_platform.is_rocm():
-        name = _amd_device_name(name, device)
+        name = name.removesuffix(" VF")
     return DeviceKey(name, current_platform.arch(device))
 
 

@@ -649,11 +649,13 @@ def test_a_fresh_sweep_reads_no_pins_and_its_command_says_fresh(fake_moe_gemm_sw
 
 def test_the_sweep_files_no_table_under_libdrms_name_for_an_amd_gpu_it_cant_name(fake_moe_gemm_sweep):
     """Every AMD GPU libdrm can't name would read it. The architecture's file is still written."""
+    from mstar.platforms.interface import AMD_UNNAMED
+
     run, out = fake_moe_gemm_sweep
     with pytest.raises(SystemExit, match="libdrm can't name this AMD GPU"):
-        run(table.AMD_UNNAMED)
+        run(AMD_UNNAMED)
     assert not out.exists()
-    assert run(table.AMD_UNNAMED, arch=True)
+    assert run(AMD_UNNAMED, arch=True)
     assert [p.name for p in out.iterdir()] == ["gfx942.json"]
 
 
