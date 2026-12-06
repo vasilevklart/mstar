@@ -649,6 +649,34 @@ def _sizing_forwards(num_warmup: int, num_slots: int, checking: bool) -> tuple[i
     return one, (max(num_warmup - one, 1) if checking else 0)
 
 
+class _SizingPass(NamedTuple):
+    """One warm-up of a slot in sizing a bucket: its forwards, whether another
+    slot ran the bucket's first forward before them, and its checked forwards
+    (`_warm_up`'s ``forwards``, ``warm`` and ``checked``)."""
+
+    slot: int
+    forwards: int
+    warm: bool
+    checked: int
+
+
+def _sizing_passes(num_slots: int, forwards: int, checked: int) -> list[_SizingPass]:
+    """The warm-ups that size a bucket of ``num_slots`` slots, in order, each
+    slot's ``forwards`` and ``checked`` as `_sizing_forwards` counts them.
+    Both runners size every bucket in this order.
+
+    Every slot runs its forwards, from the last slot to 0: the first runs the
+    bucket's first forward, so slot 0's are warm and size the bucket, with its
+    checked forwards right after them. Under the check, the other slots run
+    theirs in a pass of their own after that, so that the check sizes the
+    bucket at the forward that sizes it unchecked."""
+    last = num_slots - 1
+    passes = [_SizingPass(slot, forwards, slot < last, checked if slot == 0 else 0) for slot in range(last, -1, -1)]
+    if checked:
+        passes += [_SizingPass(slot, 0, True, checked) for slot in range(last, 0, -1)]
+    return passes
+
+
 class _Peak(NamedTuple):
     """How far memory peaked above what was live over one eager forward, as
     the caching allocator counts it and as the forward requested it.
@@ -698,11 +726,6 @@ def _drain_frees(device: torch.device) -> None:
     torch.empty(1, dtype=torch.uint8, device=device)
 
 
-class _SizingCheckError(RuntimeError):
-    """A forward ``MSTAR_CHECK_CAPTURE_SIZING`` ran requested more memory than
-    the one that sized its bucket."""
-
-
 def _warm_up(
     forward: Callable[[], _Peak], forwards: int, *, warm: bool = False, checked: int = 0,
     any_rank: Callable[[bool], bool] = bool,
@@ -711,10 +734,7 @@ def _warm_up(
     peak that sizes the bucket, that of the warm forward with the highest
     allocated, and, where ``checked``, the highest of that many warm forwards
     more, which `_check_sizing` compares with the forward that sized the
-    bucket, on slot 0. ``checked`` forwards run on slot 0 right after that
-    forward, and on any other slot in a pass of their own after it
-    (``forwards`` 0), so that the check sizes the bucket at the forward that
-    sizes it unchecked.
+    bucket, on slot 0 (in the order of `_sizing_passes`).
     Where ``warm``, another slot ran the bucket's first forward, so all of
     these are warm; otherwise the first of these is the bucket's first, and
     the ones after it size the bucket, or it alone where it is the only one.
@@ -755,7 +775,7 @@ def _check_sizing(
     slot, worst = max(checked, key=lambda check: check[1].requested)
     over = worst.requested > sized.requested
     if any_rank(over):
-        raise _SizingCheckError(
+        raise RuntimeError(
             f"{what}: slot {slot}'s checked warm forward requested {worst.requested - sized.requested} bytes more "
             f"than the {sized.requested / 2**20:.2f} MiB the forward that sized the bucket requested at its peak "
             "(MSTAR_CHECK_CAPTURE_SIZING)" if over else
@@ -1281,77 +1301,59 @@ class AcceleratorGraphRunner:
         (see `_warm_up`). With one slot, slot 0 runs ``NUM_WARMUP`` forwards
         and the ones after its first size the bucket. Under
         ``MSTAR_CHECK_CAPTURE_SIZING``, every slot of a bucket of two or more
-        runs a warm forward more, checked against slot 0's (`_check_sizing`):
-        slot 0 right after the forward that sizes the bucket, and the other
-        slots once it has, so the check sizes the bucket at the forward that
-        sizes it unchecked.
+        runs a warm forward more, checked against slot 0's (`_check_sizing`),
+        in the order of `_sizing_passes`.
         """
         # walk -> the buckets of it captured so far
         captured: dict[tuple, list[CaptureCost]] = {}
-        # the buckets whose first forward has run, on the slot sized first
-        started: set[BucketKey] = set()
         checking = _checks_sizing(self._comm_group)
-        forwards, checked = _sizing_forwards(self.NUM_WARMUP, self._num_slots, checking)
-        # bucket -> its slots after 0, whose checked forwards wait until slot 0 sizes the bucket
-        deferred: dict[BucketKey, list[CGSlotSpec]] = {}
-        for spec in self._sizing_order():
-            running = spec
-            # the warm-up may hold collectives; every rank sizes these specs in
-            # the same order, as it does the captures
-            self._comm_group.instance.barrier()
-            free = torch.cuda.mem_get_info(self._device)[0]
-            try:
-                with self._warmed(
-                    spec, forwards, warm=spec.bucket in started, checked=checked if spec.slot == 0 else 0,
-                ) as warmed:
-                    started.add(spec.bucket)
-                    if spec.slot != 0 and checked:
-                        deferred.setdefault(spec.bucket, []).append(spec)
-                    if spec.slot == 0:
-                        # a lean twin runs other kernels, so it is sized as a walk of its own
-                        walk = (spec.bucket.graph_walk, spec.bucket.cg_key_info, spec.bucket.lean)
-                        self._capture_costs[spec.bucket], lent = _size_in_walk(
-                            captured.setdefault(walk, []),
-                            CaptureCost(warmed.peak.allocated, None, warmed.returned, self._num_slots), True,
-                            partial(
-                                capture_into_graph, warmed.run, device=self._device,
-                                autocast_dtype=self._autocast_dtype,
-                                stream=self._capture_stream,
-                            ),
-                            f"{self._submodule_name} {spec}", self._executables.setdefault(walk, ExecutableMemory()),
-                        )
-                        if lent:
-                            self._lent.add(spec.bucket)
-                if spec.slot == 0 and checked:
-                    checks = [(0, warmed.checked)]
-                    for running in deferred.pop(spec.bucket, []):
-                        self._comm_group.instance.barrier()
-                        free = torch.cuda.mem_get_info(self._device)[0]
-                        with self._warmed(running, 0, warm=True, checked=checked) as again:
-                            checks.append((running.slot, again.checked))
-                    _check_sizing(
-                        f"{self._submodule_name} {spec.bucket}", warmed.peak, checks,
-                        lambda flag: _on_any_rank(self._comm_group, flag),
-                    )
-            except _SizingCheckError:
-                raise
-            except Exception as e:
-                # Fail the boot. A skipped step would leave its peak out of the plan's floor.
-                # A step that cannot run here cannot run once graphs hold memory either.
-                raise RuntimeError(
-                    f"AcceleratorGraphRunner[{self._submodule_name}]: could not run {running} eagerly to size "
-                    f"its capture, with {free / 2**20:.0f} MiB free before it: {e}"
-                ) from e
+        passes = _sizing_passes(self._num_slots, *_sizing_forwards(self.NUM_WARMUP, self._num_slots, checking))
+        # bucket -> slot -> its spec, the buckets in capture order
+        buckets: dict[BucketKey, dict[int, CGSlotSpec]] = {}
+        for spec in self.prepare_for_capture():
+            buckets.setdefault(spec.bucket, {})[spec.slot] = spec
+        for bucket, slots in buckets.items():
+            checks: list[tuple[int, _Peak]] = []
+            for slot, forwards, warm, checked in passes:
+                spec = slots[slot]
+                # the warm-up may hold collectives; every rank sizes these specs in
+                # the same order, as it does the captures
+                self._comm_group.instance.barrier()
+                free = torch.cuda.mem_get_info(self._device)[0]
+                try:
+                    with self._warmed(spec, forwards, warm=warm, checked=checked) as warmed:
+                        if warmed.checked is not None:
+                            checks.append((slot, warmed.checked))
+                        if slot == 0:
+                            sized = warmed.peak
+                            # a lean twin runs other kernels, so it is sized as a walk of its own
+                            walk = (bucket.graph_walk, bucket.cg_key_info, bucket.lean)
+                            self._capture_costs[bucket], lent = _size_in_walk(
+                                captured.setdefault(walk, []),
+                                CaptureCost(warmed.peak.allocated, None, warmed.returned, self._num_slots), True,
+                                partial(
+                                    capture_into_graph, warmed.run, device=self._device,
+                                    autocast_dtype=self._autocast_dtype,
+                                    stream=self._capture_stream,
+                                ),
+                                f"{self._submodule_name} {spec}",
+                                self._executables.setdefault(walk, ExecutableMemory()),
+                            )
+                            if lent:
+                                self._lent.add(bucket)
+                except Exception as e:
+                    # Fail the boot. A skipped step would leave its peak out of the plan's floor.
+                    # A step that cannot run here cannot run once graphs hold memory either.
+                    raise RuntimeError(
+                        f"AcceleratorGraphRunner[{self._submodule_name}]: could not run {spec} eagerly to size "
+                        f"its capture, with {free / 2**20:.0f} MiB free before it: {e}"
+                    ) from e
+            if checks:
+                _check_sizing(
+                    f"{self._submodule_name} {bucket}", sized, checks,
+                    lambda flag: _on_any_rank(self._comm_group, flag),
+                )
         return self._capture_costs
-
-    def _sizing_order(self) -> list[CGSlotSpec]:
-        """The specs in capture order, each bucket's slots from the last to 0:
-        the first runs the bucket's first forward, so slot 0's is a warm one."""
-        specs = self.prepare_for_capture()
-        position: dict[BucketKey, int] = {}
-        for i, spec in enumerate(specs):
-            position.setdefault(spec.bucket, i)
-        return sorted(specs, key=lambda spec: (position[spec.bucket], -spec.slot))
 
     def size_lent_captures(self, wanted: bool) -> dict[BucketKey, CaptureCost]:
         """Capture every bucket a lender sized, thrown away, if ``wanted`` here
@@ -2460,27 +2462,19 @@ class PiecewiseAcceleratorGraphRunner:
         # the region is one walk
         captured: list[CaptureCost] = []
         checking = _checks_sizing(self._comm_group)
-        forwards, checked = _sizing_forwards(self.NUM_WARMUP, self._num_slots, checking)
+        passes = _sizing_passes(self._num_slots, *_sizing_forwards(self.NUM_WARMUP, self._num_slots, checking))
         for shape in shapes:
             what = f"{self._label} bs={shape.bs} total_tokens={shape.total_tokens}"
-            # slot 0 last, as in `AcceleratorGraphRunner._sizing_order`: the last slot runs the shape's first
-            # forward; under the check, the other slots run their checked forwards once slot 0 has sized the shape
-            order = [(slot, False) for slot in reversed(range(self._num_slots))]
-            order += [(slot, True) for slot in reversed(range(1, self._num_slots))] if checked else []
             checks: list[tuple[int, _Peak]] = []
-            for slot, again in order:
+            for slot, forwards, warm, checked in passes:
                 self._comm_group.instance.barrier()
                 free = torch.cuda.mem_get_info(self._device)[0]
                 try:
-                    with self._warmed(
-                        shape, slot, 0 if again else forwards, warm=again or slot < self._num_slots - 1,
-                        checked=checked if again or slot == 0 else 0,
-                    ) as warmed:
-                        if not again:
-                            self._output_likes[self._bucket(shape)] = {
-                                name: (value.shape, value.dtype, value.device)
-                                for name, value in warmed.warm_outputs.items()
-                            }
+                    with self._warmed(shape, slot, forwards, warm=warm, checked=checked) as warmed:
+                        self._output_likes[self._bucket(shape)] = {
+                            name: (value.shape, value.dtype, value.device)
+                            for name, value in warmed.warm_outputs.items()
+                        }
                         if warmed.checked is not None:
                             checks.append((slot, warmed.checked))
                         if slot == 0:

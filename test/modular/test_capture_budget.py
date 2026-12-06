@@ -138,7 +138,6 @@ class _StubMeasuredRunner:
 
     size_captures = AcceleratorGraphRunner.size_captures
     size_lent_captures = AcceleratorGraphRunner.size_lent_captures
-    _sizing_order = AcceleratorGraphRunner._sizing_order
     NUM_WARMUP = AcceleratorGraphRunner.NUM_WARMUP
     _capture_stream = None
 
