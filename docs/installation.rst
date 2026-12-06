@@ -219,6 +219,8 @@ rather than in a shell profile. If ``ulimit -n`` prints 1024, raise the open-fil
 those shells too, for example with ``ulimit -n 16384``, since Inductor's autotuning can run
 out of file descriptors at 1024.
 
+:ref:`amd-models` lists what each model did on one MI300X.
+
 What replaces the packages left out on ROCm
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

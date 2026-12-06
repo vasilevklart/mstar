@@ -157,6 +157,28 @@ Every model takes native `/generate` requests. The OpenAI column lists the OpenA
 
 Use the native client for Command A+, MiniCPM-o, π0.5, Waypoint, LingBot-World, V-JEPA 2 and V-JEPA 2-AC. The pi0.5 DROID layout also speaks the [openpi policy protocol](/reference/websocket#openpi-websocket). Nemotron VoiceChat supports [OpenAI Realtime](/clients#realtime-conversation).
 
+## Models on AMD {#amd-models}
+
+These ran from main at `0273c6f7fa` (December 6, 2026) on one MI300X, installed as [Install on AMD ROCm](/installation#rocm-flashinfer) shows, each with its default config unless the row names another. Model keys not listed weren't run.
+
+| Model key | On main | What ran |
+| --- | --- | --- |
+| [`bagel`](/models/bagel#run-bagel) | Serves | Answers about text and images, and images from text |
+| [`chatterbox`](/models/chatterbox#run-chatterbox) | Serves | Speech from text, one and eight requests at once |
+| [`cosyvoice3`](/models/cosyvoice3#run-cosyvoice3) | Serves | Speech from text in a reference speaker's voice |
+| [`flux2_klein`](/models/flux-z-image#run-flux2-klein) | Serves | Images from text, one and eight at once |
+| [`qwen3_tts`](/models/qwen3-tts#run-qwen3-tts) | Serves | Speech from text |
+| [`whisper_large_v3_turbo`](/models/whisper-qwen-asr#run-whisper-large-v3-turbo) | Serves | Transcription of WAV, M4A and WebM uploads |
+| [`z_image_turbo`](/models/flux-z-image#run-z-image-turbo) | Serves | Images from text, one and eight at once |
+| [`wan22`](/models/wan22#run-wan22) | Serves | Video from text, 832 x 480 and 33 frames |
+| [`cosmos3`](/models/cosmos3#run-cosmos3) | Serves | Video from text, 832 x 480 and 33 frames |
+| [`qwen3_omni`](/models/qwen3-omni#run-qwen3-omni) | Serves on `configs/qwen3omni_colocated.yaml` | Answers about text, images and speech, and spoken replies |
+| [`kokoro`](/models/kokoro#run-kokoro) | First start not finished | MIOpen was still searching kernels for its convolutions, whose shapes its database didn't hold yet, when the run stopped. [Reuse compiled kernels](/cold-start#compile-cache) says how later starts skip that search |
+| [`qwen3_5_0.8b`](/models/qwen#run-qwen3-5-0-8b) | Doesn't start | Main has no ROCm kernel for its linear-attention (gated DeltaNet) layers, which [#686](https://github.com/mstar-project/mstar/pull/686) adds |
+| [`phi4mm`](/models/phi4mm#run-phi4mm) | Doesn't start | Its LoRA kernels read `shared_memory_per_block_optin`, which ROCm PyTorch's device properties don't have |
+| [`minicpm_o`](/models/minicpm-o#run-minicpm-o) | Doesn't start, even without `mps: true` | AMD's Triton fails to compile an attention kernel that its speech decoder (Token2Wav) uses |
+| [`orpheus`](/models/orpheus#run-orpheus) | Not run | Its tokenizer is in canopylabs' gated pretrained repo, and the run had no access to it. [Deploy](/models/orpheus#serve) names the repos to request |
+
 ## Size a deployment {#gpu-memory}
 
 | Model | Shipped layout |

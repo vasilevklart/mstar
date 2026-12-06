@@ -202,6 +202,8 @@ export LD_LIBRARY_PATH=$PWD/ffmpeg/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 
 AMD FlashInfer, AITER and the mixture-of-experts kernel find `hipcc` through `ROCM_PATH` and `PATH` the first time a kernel builds, and AMD FlashInfer caches its builds in `~/.cache/flashinfer`. torchcodec finds FFmpeg through `LD_LIBRARY_PATH`. If it finds none, WAV, FLAC, OGG and MP3 uploads still decode through soundfile, but video inputs and other audio formats are refused. `ffmpeg/lib` also holds conda-forge's libstdc++ and zlib, which then load before the system's in every program in that shell, so set it in the shells that run M\* rather than in a shell profile. If `ulimit -n` prints 1024, raise the open-file limit in those shells too, for example with `ulimit -n 16384`, since Inductor's autotuning can run out of file descriptors at 1024.
 
+[Models on AMD](/models#amd-models) lists what each model did on one MI300X.
+
 <Accordion title="What replaces the packages left out on ROCm">
 | Left out | Why | On ROCm |
 | --- | --- | --- |
