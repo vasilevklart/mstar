@@ -104,6 +104,83 @@ def test_decode_plan_stages_pinned_indices_only_for_graphs(
         assert planned_indices is indices
 
 
+class _AmdFa2Prefill:
+    """AMD's FlashInfer build's paged prefill wrapper as far as a captured fa2
+    plan goes: its first plan keeps the row count as a view of the qo_indptr it
+    was given, and its planner is recorded."""
+
+    def __init__(self, workspace, layout, *, qo_indptr_buf, paged_kv_indptr_buf, paged_kv_indices_buf,
+                 paged_kv_last_page_len_buf, use_cuda_graph, backend):
+        self._float_workspace_buffer = workspace
+        self._int_workspace_buffer = self._pin_memory_int_workspace_buffer = None
+        self._qo_indptr_buf, self._paged_kv_indptr_buf = qo_indptr_buf, paged_kv_indptr_buf
+        self._paged_kv_indices_buf, self._paged_kv_last_page_len_buf = paged_kv_indices_buf, paged_kv_last_page_len_buf
+        self.is_cuda_graph_enabled, self._backend, self._fixed_batch_size = use_cuda_graph, "fa2", 2
+        self._jit_module = self._custom_mask_buf = self._prefix_len_ptr = self._max_total_num_rows = None
+        self._window_left, self._logits_soft_cap, self._pos_encoding_mode = -1, 0.0, "NONE"
+        self.planned_rows: list[int] = []
+        self._cached_module = SimpleNamespace(plan=lambda *args: self.planned_rows.append(int(args[6])) or [0])
+
+    def plan(self, qo_indptr, paged_kv_indptr, paged_kv_indices, paged_kv_last_page_len, *, q_data_type, **kwargs):
+        self._cached_kv_data_type = q_data_type
+        if self._max_total_num_rows is None:
+            self._max_total_num_rows = qo_indptr.to("cpu")[-1]
+        self._cached_module.plan(None, None, None, qo_indptr, paged_kv_indptr, None, self._max_total_num_rows)
+
+
+def test_a_direct_prefill_plan_keeps_the_captured_row_count(monkeypatch):
+    """A captured wrapper's later plans are partitioned for the rows it was
+    captured with. AMD's build keeps that count as a view of the qo_indptr its
+    first plan was given, here the staging buffer every plan rewrites: the
+    direct planner must take the count, not the view, or a shorter step is
+    planned for its own rows (wrong output, as 266d7c9df6 found on ROCm)."""
+    from mstar.engine.resources.attn import wrappers
+
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(
+        __version__="0.6.18+amd.2", BatchPrefillWithPagedKVCacheWrapper=_AmdFa2Prefill,
+    ))
+    wrappers._direct_plan_supported.cache_clear()
+    try:
+        wrapper = FlashInferPrefillWrapper(
+            workspace_buffer=Workspace(torch.empty(8, dtype=torch.uint8), "test"),
+            num_qo_heads=2, num_kv_heads=2, head_dim=64, page_size=16, batch_size=2,
+            max_total_tokens=32, max_num_pages=8, device=torch.device("cpu"), accelerator_graph=True,
+        )
+        i32 = lambda *x: torch.tensor(x, dtype=torch.int32)  # noqa: E731
+        # the staging buffers, rewritten in place for each plan, as `_stage_pinned` does
+        qo, kv, last, lens, indices = i32(0, 16, 32), i32(0, 1, 2), i32(16, 16), i32(16, 16), i32(3, 5)
+        for step_qo in ((0, 16, 32), (0, 3, 5)):
+            qo.copy_(i32(*step_qo))
+            wrapper._plan_staged(qo, kv, indices, last, lens, causal=True, dtype=torch.bfloat16)
+        assert wrapper._planner_args is not None, "the second plan should take the direct path"
+        assert wrapper.attn_wrapper.planned_rows == [32, 32], "every plan is for the captured rows"
+    finally:
+        wrappers._direct_plan_supported.cache_clear()
+
+
+@pytest.mark.parametrize("rocm", [False, True])
+def test_a_direct_decode_plan_leaves_resident_gather_off_on_rocm(monkeypatch, rocm):
+    """A decode wrapper that plans directly lets a resident step write its
+    paged arrays in its graph, and a tensor-core one replays repeats. AMD's
+    build plans directly too, but neither is checked on ROCm, so both stay
+    off there, as before it planned directly."""
+    from mstar.engine.resources.attn import wrappers
+
+    native = Mock(return_value=SimpleNamespace(plan=Mock()))
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(BatchDecodeWithPagedKVCacheWrapper=native))
+    wrapper = FlashInferDecodeWrapper(
+        workspace_buffer=Workspace(torch.empty(8, dtype=torch.uint8), "test"),
+        num_qo_heads=2, num_kv_heads=2, head_dim=64, page_size=16,
+        batch_size=2, max_num_pages=4, device=torch.device("cpu"), accelerator_graph=True,
+    )
+    wrapper._planner_args = []  # what a first plan leaves on the direct path
+    monkeypatch.setattr(wrappers, "_decode_direct_variant", lambda w: wrappers._TENSOR_CORE_DECODE)
+    monkeypatch.setattr(wrappers, "current_platform", SimpleNamespace(is_rocm=lambda: rocm))
+    assert wrapper.supports_gather_resident is not rocm
+    assert wrapper.lengths_move is not rocm  # each gate holds on its own
+    assert wrapper.supports_repeats is not rocm
+
+
 @pytest.mark.parametrize("tensor_cores", [True, False])
 def test_mixed_wrapper_builds_both_halves_in_graph_mode(monkeypatch, tensor_cores):
     """The mixed-walk wrapper is only ever built for a captured bucket, so a

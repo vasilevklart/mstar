@@ -17,6 +17,7 @@ if not torch.cuda.is_available():
 from mstar.engine.resources.attn import wrappers  # noqa: E402
 from mstar.engine.resources.attn.workspace import Workspace  # noqa: E402
 from mstar.engine.resources.attn.wrappers import FlashInferDecodeWrapper  # noqa: E402
+from mstar.platforms import current_platform  # noqa: E402
 
 PAGE, BS, QO, KV, HD, PAGES = 16, 8, 8, 2, 128, 512
 
@@ -43,6 +44,8 @@ def _batch(rng):
 
 @pytest.mark.parametrize("use_tensor_cores,qo,kv,backend", [
     (True, QO, KV, "auto"),
+    # a GQA group of 6, which ROCm decodes on tensor cores (`flashinfer_kwargs`)
+    (True, 12, KV, "auto"),
     # CUDA-core decode: GQA, and MHA (Whisper), which keeps it for its kernel,
     # under "auto" and under "fa2" (a model that picks fa2 for its prefills)
     (False, QO, KV, "auto"),
@@ -106,25 +109,36 @@ def _prefill_batch(rng, short=False):
     )
 
 
-# fa2 is what "auto" resolves to before Hopper; it takes four more planner arguments than fa3
+# fa2 is what "auto" resolves to before Hopper; it takes four more planner arguments than fa3.
+# On ROCm, AMD's build resolves "auto" to AITER, which has no planner, so it must not take
+# the direct path; M* pins fa2 there (`flashinfer_kwargs`). Non-causal is pi05's and cross
+# attention's prefill. Every other step is shorter than the captured rows, which a plan
+# for the step's own rows would partition differently (`_pin_row_count`).
+@pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("backend", ["auto", "fa2"])
-def test_prefill_direct_plan_matches_flashinfer_plan(backend):
+def test_prefill_direct_plan_matches_flashinfer_plan(backend, causal):
     rng = np.random.default_rng(1)
     full, direct = _prefill_wrapper(backend), _prefill_wrapper(backend)
     cache = torch.randn(PAGES, 2, PAGE, KV, HD, dtype=torch.bfloat16, device="cuda")
     for step in range(12):
         batch = _prefill_batch(rng, short=step % 2 == 1)
         full._planner_key = None  # forget the direct planner: a full FlashInfer plan
-        full.plan(causal=True, dtype=torch.bfloat16, **batch)
-        direct.plan(causal=True, dtype=torch.bfloat16, **batch)
+        full.plan(causal=causal, dtype=torch.bfloat16, **batch)
+        direct.plan(causal=causal, dtype=torch.bfloat16, **batch)
+        if backend == "auto" and current_platform.is_rocm():
+            assert direct._planner_args is None, "AMD's AITER prefill has no planner to call directly"
+            return
         if step == 0:
             assert direct._planner_args is not None, "this configuration should take the direct path"
         a, b = full.attn_wrapper, direct.attn_wrapper
         assert list(a._plan_info) == list(b._plan_info)
         for name in ("_qo_indptr_buf", "_paged_kv_indptr_buf", "_paged_kv_last_page_len_buf"):
             assert torch.equal(getattr(a, name), getattr(b, name)), name
+        # the per-step state FlashInfer's plan keeps (AMD's build keeps no ``_qo_indptr_last``)
         for name in ("_qo_indptr_last", "_max_q_len", "_max_kv_len"):
-            assert getattr(a, name) == getattr(b, name), name
+            assert hasattr(a, name) == hasattr(b, name), name
+            assert getattr(a, name, None) == getattr(b, name, None), name
+        assert hasattr(a, "_max_q_len") and hasattr(a, "_max_kv_len")
         n = batch["paged_kv_indices"].shape[0]
         assert torch.equal(a._paged_kv_indices_buf[:n], b._paged_kv_indices_buf[:n])
         # eager run takes exactly the step's rows (a replay runs the bucket's)
