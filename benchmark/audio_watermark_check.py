@@ -142,7 +142,7 @@ def captured_runners(wmk: AudioSealWatermarker, batch_sizes=CAPTURE_BATCH_SIZES)
             label=label, config=config, resources={}, step_runner=_NoResources(), device=wmk.device,
             autocast_dtype=None, num_slots=1, memory_pool=pool,
         )
-        runner.warmup_and_capture()
+        runner.warmup_and_capture(None)  # no plan: every bucket
         runners[label] = runner
     return runners
 
