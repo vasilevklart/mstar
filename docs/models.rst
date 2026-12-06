@@ -264,6 +264,73 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - Z-Image-Turbo: 8-step distilled single-stream flow DiT (6B) with a Qwen3-4B caption
        encoder and the FLUX.1 VAE; text-to-image, no CFG. Apache-2.0. Same DiT scaffold as klein.
 
+.. _amd-models:
+
+Models on AMD
+-------------
+
+These ran from main at ``0273c6f7fa`` (December 6, 2026) on one MI300X, installed as
+:ref:`rocm-flashinfer` shows, each with its default config unless the row names another.
+Model keys not listed weren't run.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 26 50
+
+   * - Model key
+     - On main
+     - What ran
+   * - ``bagel``
+     - Serves
+     - Answers about text and images, and images from text
+   * - ``chatterbox``
+     - Serves
+     - Speech from text, one and eight requests at once
+   * - ``cosyvoice3``
+     - Serves
+     - Speech from text in a reference speaker's voice
+   * - ``flux2_klein``
+     - Serves
+     - Images from text, one and eight at once
+   * - ``qwen3_tts``
+     - Serves
+     - Speech from text
+   * - ``whisper_large_v3_turbo``
+     - Serves
+     - Transcription of WAV, M4A and WebM uploads
+   * - ``z_image_turbo``
+     - Serves
+     - Images from text, one and eight at once
+   * - ``wan22``
+     - Serves
+     - Video from text, 832 x 480 and 33 frames
+   * - ``cosmos3``
+     - Serves
+     - Video from text, 832 x 480 and 33 frames
+   * - ``qwen3_omni``
+     - Serves on ``configs/qwen3omni_colocated.yaml``
+     - Answers about text, images and speech, and spoken replies
+   * - ``kokoro``
+     - First start not finished
+     - MIOpen was still searching kernels for its convolutions, whose shapes its database
+       didn't hold yet, when the run stopped. :ref:`serving:Restarts and the compile cache`
+       says how later starts skip that search
+   * - ``qwen3_5_0.8b``
+     - Doesn't start
+     - Main has no ROCm kernel for its linear-attention (gated DeltaNet) layers
+   * - ``phi4mm``
+     - Doesn't start
+     - Its LoRA kernels read ``shared_memory_per_block_optin``, which ROCm PyTorch's device
+       properties don't have
+   * - ``minicpm_o``
+     - Doesn't start, even without ``mps: true``
+     - AMD's Triton fails to compile an attention kernel that its speech decoder (Token2Wav) uses
+   * - ``orpheus``
+     - Not run
+     - Its tokenizer is in canopylabs' gated `pretrained repo
+       <https://huggingface.co/canopylabs/orpheus-3b-0.1-pretrained>`_, and the run had no
+       access to it. Request access to it and to the fine-tuned weights' repo
+
 Notes
 -----
 
