@@ -1964,8 +1964,13 @@ class Cosmos3Model(Model):
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        precision: NodePrecision = NodePrecision(None),
+        precision: NodePrecision | None = None,
     ) -> torch.nn.Module | None:
+        """``precision`` defaults to the node's own policy, so a caller outside the engine (the
+        reference pipeline, a test) gets the dtypes the node serves in: the transformer is built
+        on the meta device, whose float32 would otherwise stay."""
+        if precision is None:
+            precision = self.get_node_precision(node_name)
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device, precision, tp_group)

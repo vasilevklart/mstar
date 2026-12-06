@@ -10,7 +10,7 @@ import torch
 
 from mstar.engine.precision import apply_precision
 from mstar.model.cosmos3.components.transformer import Cosmos3OmniTransformer, TimestepEmbedder
-from mstar.model.cosmos3.cosmos3_model import REASONER_NODE, TRANSFORMER_PRECISION, Cosmos3Model
+from mstar.model.cosmos3.cosmos3_model import DIT_NODE, REASONER_NODE, TRANSFORMER_PRECISION, Cosmos3Model
 from mstar.model.cosmos3.submodules import Cosmos3ReasonerSubmodule
 from mstar.model.cosmos3.tests.test_edge import _init_all, _tiny_edge_config
 
@@ -43,6 +43,18 @@ def test_embedder_forward_takes_fp32_and_bf16_timestep_features():
     assert out32.dtype == torch.float32 and out16.dtype == torch.float32
     assert torch.allclose(out32, emb(feats.float()))
     torch.testing.assert_close(out16, emb(feats.to(torch.bfloat16).float()))
+
+
+def test_a_dit_loaded_outside_the_engine_takes_its_nodes_policy():
+    # the reference pipeline and the GPU tests load the dit with no precision, which left the meta
+    # device's fp32 on the transformer: bf16 inputs then failed its linears, and its denoise drifted
+    model = Cosmos3Model(model_path_hf="unused", skip_weight_loading=True)
+    model.config = _tiny_edge_config()
+    transformer = model.get_submodule(DIT_NODE).transformer
+    assert _embedder_dtypes(transformer) == {torch.float32}
+    assert {p.dtype for name, p in transformer.named_parameters() if not name.startswith("time_embedder.")} == {
+        torch.bfloat16
+    }
 
 
 def test_the_reasoner_pins_the_embedder_where_it_holds_the_transformer():
