@@ -386,32 +386,5 @@ def test_sound_tokenizer_decode_real() -> None:
     print(f"  sound tokenizer decode: shape={tuple(audio.shape)}, rms={rms:.4f}")
 
 
-def _main() -> None:
-    failures = []
-    tests = [
-        ("sound_segment_layout", test_sound_segment_layout),
-        ("sound_frame_math", test_sound_frame_math),
-        ("sound_request_validation", test_sound_request_validation),
-        ("sound_forward_smoke_cpu", test_sound_forward_smoke_cpu),
-        ("sound_tokenizer_tiny_decode", test_sound_tokenizer_tiny_decode),
-        ("sound_tokenizer_load_ignores_encoder_keys", test_sound_tokenizer_load_ignores_encoder_keys),
-        ("sound_cache_once_matches_fused", test_sound_cache_once_matches_fused),
-        ("sound_engine_path_flashinfer", test_sound_engine_path_flashinfer),
-        ("sound_tokenizer_decode_real", test_sound_tokenizer_decode_real),
-    ]
-    for name, fn in tests:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except pytest.skip.Exception as exc:
-            print(f"SKIP  {name}: {exc}")
-        except Exception as exc:  # noqa: BLE001
-            failures.append((name, exc))
-            print(f"FAIL  {name}: {exc!r}")
-    if failures:
-        raise SystemExit(1)
-    print("\nAll Cosmos3 sound checks passed.")
-
-
 if __name__ == "__main__":
-    _main()
+    raise SystemExit(pytest.main([__file__, "-rs"]))  # through pytest, so the skip marks apply

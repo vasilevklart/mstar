@@ -241,35 +241,6 @@ def test_i2v_parity_vs_diffusers() -> None:
     _video_parity("i2v")
 
 
-def _main() -> None:
-    failures = []
-    tests = [
-        ("video_prompt_templates", test_video_prompt_templates),
-        ("image_prompt_has_no_duration", test_image_prompt_has_no_duration),
-        ("video_mrope_fps_modulation", test_video_mrope_fps_modulation),
-        ("video_packing_t2v_vs_i2v", test_video_packing_t2v_vs_i2v),
-        ("video_forward_smoke_cpu", test_video_forward_smoke_cpu),
-        ("t2v_parity_vs_diffusers", test_t2v_parity_vs_diffusers),
-        ("i2v_parity_vs_diffusers", test_i2v_parity_vs_diffusers),
-    ]
-    for name, fn in tests:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except pytest.skip.Exception as exc:
-            print(f"SKIP  {name}: {exc}")
-        except Exception as exc:  # noqa: BLE001
-            failures.append((name, exc))
-            print(f"FAIL  {name}: {exc!r}")
-    if failures:
-        raise SystemExit(1)
-    print("\nAll Cosmos3 video checks passed.")
-
-
-if __name__ == "__main__":
-    _main()
-
-
 def test_video_postprocess_falls_back_to_pyav(monkeypatch) -> None:
     """Without a loadable torchcodec (the compute nodes have no FFmpeg shared
     libraries, so its import raises a RuntimeError, not an ImportError), the
@@ -328,3 +299,7 @@ def test_video_postprocess_hands_torchcodec_the_decoders_frames(monkeypatch) -> 
     assert model.postprocess(video, "video", {"fps": 12.0}) == bytes(4)
     (frames,) = seen
     assert frames.data_ptr() == video.data_ptr() and frames.shape == video.shape
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-rs"]))  # through pytest, so the skip marks apply

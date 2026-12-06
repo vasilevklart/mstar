@@ -727,21 +727,6 @@ def test_video_postprocess_uses_request_fps(tmp_path) -> None:
         assert sum(1 for _ in container.decode(stream)) == 8
 
 
-if __name__ == "__main__":
-    test_adapter_registered_for_images()
-    test_gen_params_and_step_metadata()
-    test_gen_params_v2v()
-    test_normalize_condition_frame_indexes()
-    test_static_inputs_noisy_frames_subset()
-    test_vae_encoder_walk_and_signal_wiring()
-    test_ingest_cond_latents_routing()
-    test_postprocess_finishes_captured_step()
-    if NANO_DIR.exists():
-        test_process_prompt_emits_cond_and_uncond()
-    print("PASS")
-
-
-
 # ── generation-input contract ───────────────────────────────────────────────
 
 @pytest.fixture
@@ -1061,3 +1046,7 @@ def test_the_denoise_loops_cap_is_the_dits_step_count(kwargs, inputs, outputs) -
     st = dit._settings({**md, PROMPT_LENGTHS: (2, 1)}, 0, {}, torch.device("cpu"))
     assert len(st["scheduler"].host_timesteps) == st["ar_steps"]
     assert cap == st["ar_schedule"].num_windows * st["ar_iters_per_window"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-rs"]))  # through pytest, so the skip marks apply

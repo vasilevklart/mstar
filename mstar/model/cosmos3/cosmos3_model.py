@@ -64,7 +64,7 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import PartitionDefinition
 from mstar.distributed.base import ShardingConfig
-from mstar.engine.precision import NodePrecision, apply_precision, materialize, precision_mismatches
+from mstar.engine.precision import NodePrecision, apply_precision, fp32_names, materialize, precision_mismatches
 from mstar.engine.resources.attn.ragged.config import RaggedAttnBackend
 from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.state import (
@@ -1972,8 +1972,9 @@ class Cosmos3Model(Model):
         on the meta device, whose float32 would otherwise stay.
 
         The dit and the reasoner share the transformer the first of them built, so a load that
-        asks for other dtypes than it holds is refused: the engine checks the nodes it loads, but
-        a direct caller would otherwise get the other dtypes silently."""
+        asks for other dtypes than it holds is refused, as is a policy glob that names nothing in
+        the node: the engine checks the nodes it loads, but a direct caller would otherwise get
+        the other dtypes silently."""
         if precision is None:
             precision = self.get_node_precision(node_name)
         if node_name in TRANSFORMER_PATH and self._transformer is not None:
@@ -1985,12 +1986,24 @@ class Cosmos3Model(Model):
                     f"{' ...' if len(mismatched) > 5 else ''}. Load the dit and the reasoner with "
                     "policies that agree"
                 )
-        if node_name in self._submodule_cache:
-            return self._submodule_cache[node_name]
-        submodule = self._create_submodule(node_name, device, precision, tp_group)
-        self._submodule_cache[node_name] = submodule
-        if submodule is not None:
-            logger.info("Loaded Cosmos3 submodule for %s", node_name)
+        cached, shared = node_name in self._submodule_cache, self._transformer is not None
+        submodule = self._submodule_cache[node_name] if cached else self._create_submodule(
+            node_name, device, precision, tp_group,
+        )
+        if submodule is not None and node_name in TRANSFORMER_PATH:
+            # the transformer is built and checked at its path in the node, where a glob naming another part
+            # of the node is no error; a glob that names nothing in the whole node is, as in the engine's check
+            # after the load, so a direct caller's misspelled glob doesn't leave the weight it meant bf16
+            try:
+                fp32_names(submodule, precision.fp32_modules)
+            except ValueError:
+                if not shared:  # built under the refused policy: a load with the glob fixed builds it again
+                    self._transformer = None
+                raise
+        if not cached:
+            self._submodule_cache[node_name] = submodule
+            if submodule is not None:
+                logger.info("Loaded Cosmos3 submodule for %s", node_name)
         return submodule
 
     def _create_submodule(self, node_name: str, device: str, precision: NodePrecision, tp_group=None):

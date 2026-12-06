@@ -174,29 +174,5 @@ def test_t2i_parity_vs_diffusers() -> None:
     print(f"  t2i parity PSNR={psnr:.2f} dB")
 
 
-def _main() -> None:
-    failures = []
-    tests = [
-        ("patchify_unpatchify_roundtrip", test_patchify_unpatchify_roundtrip),
-        ("mrope_ids_text", test_mrope_ids_text),
-        ("mrope_ids_vae", test_mrope_ids_vae),
-        ("packing_t2i_structure", test_packing_t2i_structure),
-        ("forward_smoke_cpu", test_forward_smoke_cpu),
-        ("t2i_parity_vs_diffusers", test_t2i_parity_vs_diffusers),
-    ]
-    for name, fn in tests:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except pytest.skip.Exception as exc:
-            print(f"SKIP  {name}: {exc}")
-        except Exception as exc:  # noqa: BLE001
-            failures.append((name, exc))
-            print(f"FAIL  {name}: {exc!r}")
-    if failures:
-        raise SystemExit(1)
-    print("\nAll Cosmos3 t2i checks passed.")
-
-
 if __name__ == "__main__":
-    _main()
+    raise SystemExit(pytest.main([__file__, "-rs"]))  # through pytest, so the skip marks apply

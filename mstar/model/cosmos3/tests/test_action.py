@@ -606,33 +606,5 @@ def test_action_cross_request_batch_matches_individual() -> None:
     torch.cuda.empty_cache()
 
 
-def _main() -> None:
-    fns = [
-        ("action_mrope_matches_reference", test_action_mrope_matches_reference),
-        ("condition_indexes_match_reference", test_condition_indexes_match_reference),
-        ("action_static_layout", test_action_static_layout),
-        ("action_forward_shapes_and_masks", test_action_forward_shapes_and_masks),
-        ("action_denoise_step_matches_fused", test_action_denoise_step_matches_fused),
-        ("action_batched_one_matches_single", test_action_batched_one_matches_single),
-        ("action_engine_matches_fused", test_action_engine_matches_fused),
-        ("action_cross_request_batch_matches_individual", test_action_cross_request_batch_matches_individual),
-        ("action_id_golden_gate", test_action_id_golden_gate),
-        ("action_fd_agibotworld_golden_gate", test_action_fd_agibotworld_golden_gate),
-    ]
-    failures = []
-    for name, fn in fns:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except pytest.skip.Exception as exc:
-            print(f"SKIP  {name}: {exc}")
-        except Exception as exc:  # noqa: BLE001
-            failures.append((name, exc))
-            print(f"FAIL  {name}: {exc!r}")
-    if failures:
-        raise SystemExit(1)
-    print("\nAll Cosmos3 action unit checks passed.")
-
-
 if __name__ == "__main__":
-    _main()
+    raise SystemExit(pytest.main([__file__, "-rs"]))  # through pytest, so the skip marks apply

@@ -64,33 +64,57 @@ def _tiny_model():
     return model
 
 
+def _tiny_checkpoint(path) -> dict[str, torch.Tensor]:
+    """A ``transformer/`` shard of the tiny config's weights, named as the checkpoint names them (q, k
+    and v apart), in fp32; returns them by the loaded model's names."""
+    from safetensors.torch import save_file
+
+    transformer = Cosmos3OmniTransformer(_tiny_edge_config())
+    _init_all(transformer)
+    splits = {name: m._qkv_split for name, m in transformer.named_modules() if hasattr(m, "_qkv_split")}
+    params = {name: p.detach().clone() for name, p in transformer.named_parameters()}
+    shard = {}
+    for name, tensor in params.items():
+        owner, _, leaf = name.rpartition(".to_qkv.")
+        if leaf and owner in splits:
+            for part, rows in zip(("to_q", "to_k", "to_v"), tensor.split(splits[owner]), strict=True):
+                shard[f"{owner}.{part}.{leaf}"] = rows.contiguous()
+        else:
+            shard[name] = tensor
+    (path / "transformer").mkdir()
+    save_file(shard, path / "transformer" / "diffusion_pytorch_model.safetensors")
+    return params
+
+
 @pytest.mark.parametrize(
     "order", [(DIT_NODE, REASONER_NODE), (REASONER_NODE, DIT_NODE)], ids=["dit-first", "reasoner-first"],
 )
-def test_both_nodes_share_one_transformer_whichever_loads_first(monkeypatch, order):
+def test_both_nodes_share_one_transformer_whichever_loads_first(monkeypatch, tmp_path, order):
     # the reasoner's policy names the embedder under model.transformer; built at the dit's path, its glob
     # matched nothing and the embedder came out bf16, for the reasoner and for the dit that reuses it, and the
     # engine's check after the load refused the reasoner
-    builds = []
-    build = Cosmos3Model._build_transformer_uncached
+    from mstar.model.cosmos3 import loader
 
-    def counted(self, *args, **kwargs):  # each build loads the checkpoint
-        builds.append(args)
-        return build(self, *args, **kwargs)
-
-    monkeypatch.setattr(Cosmos3Model, "_build_transformer_uncached", counted)
+    saved = _tiny_checkpoint(tmp_path)
+    loads = []
+    load = loader.load_transformer_weights
+    monkeypatch.setattr(loader, "load_transformer_weights", lambda *a, **kw: loads.append(a) or load(*a, **kw))
+    monkeypatch.setattr(Cosmos3Model, "_build_scheduler", lambda self: None)  # the dit's, which this doesn't read
     model = _tiny_model()
+    model.skip_weight_loading, model._repo_dir = False, tmp_path  # built without them, then loading for real
     nodes = {}
     for name in order:  # as the engine loads them: each node's load, then its policy's check and cast
         nodes[name] = model.get_submodule(name)
         apply_loaded_precision(nodes[name], model.get_node_precision(name))
     transformer = nodes[DIT_NODE].transformer
     assert nodes[REASONER_NODE].model.transformer is transformer
-    assert len(builds) == 1, "the checkpoint loaded twice"
-    assert _embedder_dtypes(transformer) == {torch.float32}
-    assert {p.dtype for name, p in transformer.named_parameters() if not name.startswith("time_embedder.")} == {
-        torch.bfloat16
-    }
+    assert len(loads) == 1, f"the checkpoint loaded {len(loads)} times"
+    loaded = dict(transformer.named_parameters())
+    for name, p in loaded.items():
+        if name.startswith("time_embedder."):  # loaded into fp32, so unrounded
+            assert p.dtype == torch.float32 and torch.equal(p, saved[name]), name
+        else:  # the fused q / k / v too, stacked back from the checkpoint's three
+            assert p.dtype == torch.bfloat16 and torch.equal(p, saved[name].to(torch.bfloat16)), name
 
 
 def test_a_reasoner_whose_policy_pins_a_module_holding_the_transformer_loads_it_fp32():
@@ -114,6 +138,27 @@ def test_a_load_that_asks_the_shared_transformer_for_other_dtypes_is_refused():
     with pytest.raises(ValueError, match="shares the transformer an earlier load built"):
         model.get_submodule(DIT_NODE, precision=NodePrecision(torch.float32))  # its own cached node too
     model.get_submodule(REASONER_NODE)  # its own policy agrees
+
+
+def test_a_glob_that_names_nothing_in_the_node_is_refused():
+    # the transformer is built, and a shared one checked, at its path in the node, where a glob that names
+    # another part is no error; a misspelled one left the weight it meant bf16 for a caller outside the engine
+    def pinning(node, glob):
+        return apply_yaml_precision(model.get_node_precision(node), node, {"fp32_modules": [glob]})
+
+    model = _tiny_model()
+    with pytest.raises(ValueError, match="'transformer.proj_in.weigth' matches no"):
+        model.get_submodule(DIT_NODE, precision=pinning(DIT_NODE, "transformer.proj_in.weigth"))
+    # the refused load leaves no transformer built under its policy, so the load with the glob fixed builds one
+    fixed = model.get_submodule(DIT_NODE, precision=pinning(DIT_NODE, "transformer.proj_in.weight"))
+    assert fixed.transformer.proj_in.weight.dtype == torch.float32
+    model = _tiny_model()
+    model.get_submodule(DIT_NODE)
+    with pytest.raises(ValueError, match="'model.transformer.proj_in.weigth' matches no"):  # the shared transformer
+        model.get_submodule(REASONER_NODE, precision=pinning(REASONER_NODE, "model.transformer.proj_in.weigth"))
+    with pytest.raises(ValueError, match="'transformer.proj_in.weigth' matches no"):  # its own cached node
+        model.get_submodule(DIT_NODE, precision=pinning(DIT_NODE, "transformer.proj_in.weigth"))
+    model.get_submodule(REASONER_NODE)
 
 
 def test_the_reasoner_pins_the_embedder_where_it_holds_the_transformer():

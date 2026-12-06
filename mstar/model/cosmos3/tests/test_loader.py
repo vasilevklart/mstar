@@ -173,26 +173,5 @@ def test_tokenizer_roundtrip() -> None:
     assert tok.decode(ids) == prompt
 
 
-def _main() -> None:
-    failures = []
-    for name, fn in [
-        ("config_roundtrip", test_config_roundtrip),
-        ("loader_key_coverage", test_loader_key_coverage),
-        ("loader_shape_coverage", test_loader_shape_coverage),
-        ("tokenizer_roundtrip", test_tokenizer_roundtrip),
-    ]:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except pytest.skip.Exception as exc:
-            print(f"SKIP  {name}: {exc}")
-        except Exception as exc:  # noqa: BLE001
-            failures.append((name, exc))
-            print(f"FAIL  {name}: {exc!r}")
-    if failures:
-        raise SystemExit(1)
-    print("\nAll Cosmos3 structural checks passed.")
-
-
 if __name__ == "__main__":
-    _main()
+    raise SystemExit(pytest.main([__file__, "-rs"]))  # through pytest, so the skip marks apply
