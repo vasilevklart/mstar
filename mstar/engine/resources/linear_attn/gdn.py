@@ -546,10 +546,13 @@ class GDNManager(LinearAttnManager):
         return self._split_walk_tokens.get(spec.bucket)
 
     def _captures(self, spec: CGSlotSpec) -> bool:
-        # one-token rows take the decode kernel, which every backend captures;
-        # a longer row takes the prefill kernel the backend can capture, whose
-        # cost may grow with that row
-        return spec.max_row_tokens <= 1 or self._kernels.uncapturable_prefill(
+        # A bucket whose steps take the decode kernel alone captures on every
+        # backend: one-token rows (`_build_plan`), outside a packed capture,
+        # which forces the prefill kernel, and a split walk, whose fresh
+        # one-token rows are prompts. Any other takes a prefill kernel, which
+        # captures where the backend can, its cost growing with the longest row.
+        decodes = spec.max_row_tokens <= 1 and not spec.forces_prefill and spec.bucket.graph_walk not in self._splits
+        return decodes or self._kernels.uncapturable_prefill(
             spec.max_row_tokens, self._prefill_rows(spec), self._split_walk_bound(spec),
         ) is None
 

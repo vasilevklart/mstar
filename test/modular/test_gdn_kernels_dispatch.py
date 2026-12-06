@@ -754,11 +754,17 @@ def test_an_aiter_that_shadows_the_installed_one_captures_the_sequential_kernel(
 
 def test_a_bound_of_zero_leaves_decode_captured(on_platform, aiter_installed):
     """``max_captured_prefill_tokens: 0`` sends every prefill bucket to eager;
-    one-token rows take the decode kernel and stay captured."""
+    one-token rows take the decode kernel and stay captured. A packed bucket of
+    one-token rows still runs the prefill kernel (the runner forces prefill
+    there), as does a split walk's bucket, whose fresh one-token rows are
+    prompts, so both run eagerly."""
     on_platform(_Mi300x())
-    manager = build(device=torch.device("cuda"), max_captured_prefill_tokens=0)
+    manager = build(device=torch.device("cuda"), max_captured_prefill_tokens=0, splits=(MIXED,))
     assert not captures(manager, packed(1, 32))
     assert captures(manager, batched(128))
+    assert not captures(manager, packed(1, 1))
+    mixed = CGSlotSpec(BucketKey(graph_walk="mixed", bs=8, num_tokens=8), 0, batched(8).config)
+    assert not captures(manager, mixed)
 
 
 def test_a_bound_of_zero_keeps_the_prefill_configs_warmed_up_and_eager(on_platform, aiter_installed, caplog):
