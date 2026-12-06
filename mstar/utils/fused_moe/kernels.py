@@ -275,6 +275,32 @@ def _grid_rows(sorted_token_ids: torch.Tensor, topk_ids: torch.Tensor, block_m: 
     return min(sorted_token_ids.shape[0], topk_ids.numel() * block_m)
 
 
+# Triton's HIP compiler options, which an AMD GPU's moe_gemm rows carry (the sweep tunes them).
+HIP_OPTIONS = ("waves_per_eu", "matrix_instr_nonkdim", "kpack")
+_LAUNCH_OPTIONS = ("num_warps", "num_stages", *HIP_OPTIONS)
+# What Triton's HIP backend compiles a launch without warps or stages with (HIPOptions)
+_HIP_WARPS, _HIP_STAGES = 4, 2
+_OPTION_KERNELS: dict[tuple, Any] = {}
+
+
+@torch.compiler.assume_constant_result
+def _with_launch_options(options: tuple) -> Any:
+    """:func:`fused_moe_kernel` under a one-config ``triton.autotune`` that carries ``options``, a
+    row's ``(name, value)`` launch options with HIP options among them. Passed at a traced launch,
+    the HIP options are lost: dynamo moves the warps and stages into a config of its own, and
+    Inductor passes on only the kernel's arguments. On HIP, Inductor gives ``triton.compile`` the
+    HIP options of a config's kwargs. A row without warps or stages gets the HIP backend's, as
+    an eager launch of it would (``triton.Config``'s own default is 3 stages). One wrapper per
+    set of options, a constant to dynamo."""
+    if options not in _OPTION_KERNELS:
+        opts = dict(options)
+        config = triton.Config({name: opts[name] for name in HIP_OPTIONS if name in opts},
+                               num_warps=opts.get("num_warps", _HIP_WARPS),
+                               num_stages=opts.get("num_stages", _HIP_STAGES))
+        _OPTION_KERNELS[options] = triton.autotune(configs=[config], key=[])(fused_moe_kernel)
+    return _OPTION_KERNELS[options]
+
+
 def invoke_fused_moe_kernel(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -313,7 +339,8 @@ def invoke_fused_moe_kernel(
         ``topk`` for GEMM-1; pass ``1`` for GEMM-2 so the in-kernel
         ``offs_token // top_k`` becomes an identity.
     config : dict
-        Tile sizes; output of :func:`get_default_config`.
+        Tile sizes and launch options (on AMD, HIP options among them); a table row, or the output
+        of :func:`get_default_config`.
     compute_type : triton.language.dtype
         Dtype for the accumulator store.
     accumulate : bool
@@ -332,7 +359,11 @@ def invoke_fused_moe_kernel(
 
     K = B.shape[2]
     even_Ks = (K % config["BLOCK_SIZE_K"]) == 0
-    fused_moe_kernel[grid](
+    kernel = fused_moe_kernel
+    if any([name in config for name in HIP_OPTIONS]):
+        kernel = _with_launch_options(tuple([(name, config[name]) for name in _LAUNCH_OPTIONS if name in config]))
+        config = {name: value for name, value in config.items() if name not in _LAUNCH_OPTIONS}
+    kernel[grid](
         A,
         B,
         C,

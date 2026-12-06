@@ -9,6 +9,7 @@ sys.path.insert(0, ".")
 
 import pytest
 import torch
+import triton.language as tl
 
 from mstar.kernels import DeviceKey, registry, table
 from mstar.utils.fused_moe import kernels
@@ -67,6 +68,53 @@ def test_a_row_without_its_tiles_is_refused(tuned_table):
     _write(tuned_table, {"*": None})
     with pytest.raises(ValueError, match="needs its tiles"):
         kernels.get_config(M=4, E=8, N=64, K=32, top_k=2)
+
+
+TILE = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 1}
+
+
+def test_a_rows_hip_options_launch_in_a_config_and_plain_rows_at_the_launch(monkeypatch):
+    """HIP options passed at a traced launch never reach triton.compile, so a row with them
+    launches fused_moe_kernel under a one-config autotune that carries them with the row's warps
+    and stages, one per set of options; a plain row launches the kernel itself, warps and stages
+    at the launch. A row with HIP options but no warps or stages compiles with the HIP backend's,
+    as its eager launch does, not with triton.Config's three stages."""
+    launches = []
+
+    class Kernel:
+        def __init__(self, name):
+            self.name = name
+
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launches.append((self.name, kwargs))
+
+    wrapped = []
+    real = kernels._with_launch_options
+    monkeypatch.setattr(kernels, "fused_moe_kernel", Kernel("kernel"))
+    monkeypatch.setattr(kernels, "_with_launch_options", lambda options: (wrapped.append(options), Kernel("tuned"))[1])
+    m, e, n, k, top_k = 4, 8, 64, 32, 2
+    ids = torch.zeros(m, top_k, dtype=torch.int32)
+    tensors = (torch.zeros(m, k), torch.zeros(e, n, k), torch.zeros(m * top_k, n), torch.zeros(m, top_k), ids,
+               torch.zeros(64, dtype=torch.int32), torch.zeros(4, dtype=torch.int32), torch.zeros(1, dtype=torch.int32))
+    hip = {"num_warps": 8, "num_stages": 2, "waves_per_eu": 2, "matrix_instr_nonkdim": 16, "kpack": 2}
+    for options in (hip, {"num_warps": 4, "num_stages": 2}):
+        kernels.invoke_fused_moe_kernel(*tensors, False, top_k, {**TILE, **options}, tl.bfloat16)
+
+    assert wrapped == [tuple(hip.items())]
+    (tuned, tuned_kwargs), (plain, plain_kwargs) = launches
+    assert (tuned, plain) == ("tuned", "kernel")
+    assert tuned_kwargs.keys().isdisjoint(hip) and tuned_kwargs.items() >= TILE.items()
+    assert plain_kwargs.items() >= {**TILE, "num_warps": 4, "num_stages": 2}.items()
+
+    monkeypatch.undo()
+    autotuner = real(tuple(hip.items()))
+    assert real(tuple(hip.items())) is autotuner
+    assert autotuner.fn is kernels.fused_moe_kernel and len(autotuner.configs) == 1
+    config = autotuner.configs[0]
+    assert (config.kwargs, config.num_warps, config.num_stages) == (
+        {name: hip[name] for name in kernels.HIP_OPTIONS}, 8, 2)
+    bare = real((("kpack", 2),)).configs[0]
+    assert (bare.kwargs, bare.num_warps, bare.num_stages) == ({"kpack": 2}, 4, 2)
 
 
 @CUDA
