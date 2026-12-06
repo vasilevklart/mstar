@@ -333,7 +333,8 @@ AMD GPUs (ROCm): AITER's all-reduce for tensor parallelism
 ----------------------------------------------------------
 
 On ROCm a TP group can run an all-reduce together with the residual add and RMSNorm in one AITER
-kernel (AITER ``>=0.1.19.post1``), for the group sizes, hidden sizes and dtypes that kernel
+kernel (AITER ``>=0.1.19.post1``, as the ``aiter`` package Python imports records it, which must
+be the installed ``amd-aiter``'s own copy), for the group sizes, hidden sizes and dtypes that kernel
 covers, once it passes a startup check on every rank; otherwise the group uses RCCL and a
 separate norm. The AITER 0.1.25 wheels we tested on ``gfx942`` round the residual toward zero on
 the way back to bf16, which drifts over a long decode, so they fail the check. Rebuilding AITER's

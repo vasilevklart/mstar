@@ -140,7 +140,7 @@ AITER runs paged, cross and ragged attention for the cases it supports. AMD Flas
 
 ### AITER's all-reduce for tensor parallelism {#rocm-aiter-allreduce}
 
-A TP group on ROCm can run its all-reduce, residual add and RMSNorm as one AITER kernel (AITER 0.1.19.post1 or later), once the kernel passes a startup check on every rank. Otherwise the group uses RCCL and a separate norm. The AITER 0.1.25 wheels round the residual toward zero, which drifts over a long decode, so they fail the check. On `gfx942`, rebuild AITER's all-reduce module with round-to-nearest, in the environment the server runs in, with `hipcc` and the venv's `bin/` on `PATH` (the build runs its `ninja`):
+A TP group on ROCm can run its all-reduce, residual add and RMSNorm as one AITER kernel (AITER 0.1.19.post1 or later, as the `aiter` package Python imports records it, which must be the installed `amd-aiter`'s own copy), once the kernel passes a startup check on every rank. Otherwise the group uses RCCL and a separate norm. The AITER 0.1.25 wheels round the residual toward zero, which drifts over a long decode, so they fail the check. On `gfx942`, rebuild AITER's all-reduce module with round-to-nearest, in the environment the server runs in, with `hipcc` and the venv's `bin/` on `PATH` (the build runs its `ninja`):
 
 ```bash
 GPU_ARCHS=gfx942 python - <<'EOF'
