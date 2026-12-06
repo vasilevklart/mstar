@@ -472,21 +472,117 @@ def _capture_thrown_away(
         graph = outputs = None
     taken = None if graph is None else _pool_bytes(pool.handle)
     del graph, outputs
-    # A capture that never ended, or any capture before torch 2.12, keeps its stream's cuBLAS
-    # workspace in the pool. No real graph uses it yet.
-    torch._C._cuda_clearCublasWorkspaces()
+    # The capture made its streams' BLAS workspaces in the pool. torch 2.12 frees the capture
+    # stream's as the graph goes. Before it, after a capture that never ended, and for GEMMs on
+    # another stream, they hold the pool until cleared.
+    held = kept = _pool_bytes(pool.handle, held=True)
+    if held:
+        freed = _clear_blas_workspaces(what)
+        kept = _pool_bytes(pool.handle, held=True)
+        if freed is not None and freed > held - kept:
+            logger.warning(
+                "%s: clearing the BLAS workspaces its throwaway capture held freed %.0f MiB more, of other streams' "
+                "or threads' workspaces, which their next steps make again after the plan read free memory",
+                what, (freed - held + kept) / 2**20,
+            )
     torch.cuda.empty_cache()
+    if kept:
+        logger.warning(
+            "%s: %.2f MiB of its throwaway capture's pool outlived the graph and the BLAS workspaces: a tensor made "
+            "in the capture and kept past it, which holds the pool's %.0f MiB of segments while it lives",
+            what, kept / 2**20, _pool_bytes(pool.handle) / 2**20,
+        )
     return None if taken is None else GraphMemory(taken, round(nodes * (executable.per_node or 0)))
 
 
-def _pool_bytes(pool_id) -> int:
-    """The bytes the caching allocator holds for graph pool ``pool_id``, read off the whole
-    snapshot: ``memory_snapshot(pool_id)`` drops a reference to each item of the id (torch
+def _clear_blas_workspaces(what: str) -> int | None:
+    """Clear every BLAS workspace, so those a throwaway capture left in its
+    pool go, make again the ones this thread's stream held before, and return
+    the bytes freed in all, or None where there was no room to tell which
+    this stream held, so they went too.
+
+    torch clears its workspaces only all at once (``_cuda_clearCublasWorkspaces``),
+    and shows that one exists only by making it. So each of this stream's is
+    made before the clear, and made again after it only where making it took
+    no memory: it was held already. A warm peak leaves a held workspace out,
+    and the eager steps on this stream (``step_threads: serial``) would make it
+    again after the plan read free memory: cuBLAS's (32 MiB on H200, 128 MiB
+    on MI300X) and the Lt one where it is kept apart (on CUDA, 1 MiB by
+    default; 76 MiB for hipBLASLt). Workspaces of other streams or threads
+    are lost, and so are this stream's where there is no room to make one it
+    lacked: their steps make them again.
+    """
+    device = torch.cuda.current_device()
+    before = torch.cuda.memory_allocated(device)
+    try:
+        lt = _LtWorkspace(device)
+        made = [make for make in (torch.cuda.current_blas_handle, lt.make) if not _allocates(make, device)]
+    except torch.OutOfMemoryError:
+        # Raised on one rank only, it would leave the others waiting on its next collective.
+        torch._C._cuda_clearCublasWorkspaces()
+        logger.warning(
+            "%s: no room to tell which BLAS workspaces its eager stream held, so every stream's went with the ones "
+            "its throwaway capture held, %.0f MiB in all, and their next steps make them again after the plan read "
+            "free memory", what, (before - torch.cuda.memory_allocated(device)) / 2**20,
+        )
+        return None
+    torch._C._cuda_clearCublasWorkspaces()
+    if lt.make in made:
+        # Where torch unifies them, the Lt GEMM found cuBLAS's workspace, made or not. With none
+        # left, one made after cuBLAS's shows whether Lt keeps its own.
+        torch.cuda.current_blas_handle()
+        if not _allocates(lt.make, device):
+            made.remove(lt.make)
+        torch._C._cuda_clearCublasWorkspaces()
+    for make in made:
+        make()
+    return before - torch.cuda.memory_allocated(device)
+
+
+def _allocates(make: Callable[[], Any], device: int) -> bool:
+    before = torch.cuda.memory_allocated(device)
+    make()
+    return torch.cuda.memory_allocated(device) > before
+
+
+class _LtWorkspace:
+    """Makes the current stream's cuBLASLt (hipBLASLt) workspace, as a GEMM on
+    the Lt backend does, with operands made up front so it allocates nothing
+    else. On CUDA the Lt GEMM uses the stream's cuBLAS workspace as its own
+    where torch unifies the two: by default from torch 2.12, and with
+    ``TORCH_CUBLASLT_UNIFIED_WORKSPACE=1`` before. Before 2.12 it also makes
+    the cuBLAS workspace, unified or not. On ROCm it also makes the thread's
+    hipBLASLt handle where there was none, which holds no memory of the
+    caching allocator.
+
+    Setting the backend makes torch log, once a process, that
+    ``preferred_blas_library`` is an experimental feature."""
+
+    def __init__(self, device: int):
+        self._a = torch.zeros(8, 8, device=device)
+        self._out = torch.empty_like(self._a)
+
+    def make(self) -> None:
+        backend = torch.backends.cuda.preferred_blas_library()
+        try:
+            torch.backends.cuda.preferred_blas_library("cublaslt")
+        except RuntimeError:
+            return  # a torch without cuBLASLt keeps no Lt workspace
+        try:
+            torch.mm(self._a, self._a, out=self._out)
+        finally:
+            torch.backends.cuda.preferred_blas_library(backend)
+
+
+def _pool_bytes(pool_id, held: bool = False) -> int:
+    """The bytes the caching allocator holds for graph pool ``pool_id``, or of
+    them those still allocated where ``held``, read off the whole snapshot:
+    ``memory_snapshot(pool_id)`` drops a reference to each item of the id (torch
     2.9-2.13), which past 256 pools frees the id while the pool's handle still holds it.
     """
     pool_id = tuple(pool_id)
     return sum(
-        segment["total_size"] for segment in torch.cuda.memory_snapshot()
+        segment["allocated_size" if held else "total_size"] for segment in torch.cuda.memory_snapshot()
         if tuple(segment.get("segment_pool_id", ())) == pool_id
     )
 
