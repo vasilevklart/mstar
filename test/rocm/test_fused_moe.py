@@ -194,17 +194,27 @@ def _this_gpu() -> str:
     return f"torch calls it {torch.cuda.get_device_name()!r}, PCI device id {pci_id}"
 
 
-def test_qwen3_omni_tables_load_here():
-    """By the name the loader keys tables on, which drops a virtual function's " VF" and names a
-    GPU that libdrm can't by its PCI id. The tables ship for the MI300X and the MI325X only, so on
-    another AMD GPU this fails rather than skips: a mis-named MI300X or MI325X looks the same."""
+def _require_a_table_gpu() -> str:
+    """The name device_key gives this GPU, one the tables ship for. Another AMD GPU skips, told
+    apart by its PCI id, by which device_key names an MI300X or MI325X that libdrm can't: one of
+    those it mis-named fails, and so does a GPU whose PCI id sysfs doesn't give."""
     from mstar.kernels import table
 
     name = table.device_key().name
-    assert name in TABLE_GPUS, (
-        f"device_key names this GPU {name!r} ({_this_gpu()}), and Qwen3-Omni's moe_gemm tables ship "
-        f"only for {' and '.join(TABLE_GPUS)}: either device_key mis-named one of them, or this GPU has none"
-    )
+    if name not in TABLE_GPUS:
+        pci = table._amd_pci_device_id(None)
+        assert pci is not None, (
+            f"device_key names this GPU {name!r}, and sysfs gives no PCI id to tell whether it is "
+            f"one of the {' and '.join(TABLE_GPUS)}, which the moe_gemm tables ship for")
+        assert pci not in table._AMD_PCI_NAMES, f"device_key mis-named this {table._AMD_PCI_NAMES[pci]} {name!r}"
+        pytest.skip(f"no moe_gemm table ships for this GPU ({_this_gpu()})")
+    return name
+
+
+def test_qwen3_omni_tables_load_here():
+    """By the name the loader keys tables on, which drops a virtual function's " VF" and names a
+    GPU that libdrm can't by its PCI id."""
+    name = _require_a_table_gpu()
     for dims in (THINKER, TALKER):
         assert _table_entry(dims) is not None, f"no {name} table entry at E, inter, hidden, top_k = {dims}"
 
@@ -215,6 +225,7 @@ def test_every_shipped_config_matches_reference(monkeypatch):
     table loaded there is nothing to check, so that fails too."""
     from mstar.utils.fused_moe import runner
 
+    _require_a_table_gpu()
     entries = _shipped_tables()
     assert entries, (
         f"no moe_gemm table entry at Qwen3-Omni's sizes loads for this GPU ({_this_gpu()}); "
