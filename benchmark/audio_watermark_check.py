@@ -143,6 +143,8 @@ def captured_runners(wmk: AudioSealWatermarker, batch_sizes=CAPTURE_BATCH_SIZES)
             autocast_dtype=None, num_slots=1, memory_pool=pool,
         )
         runner.warmup_and_capture(None)  # no plan: every bucket
+        if runner.dropped_shapes:  # they would run eagerly and be timed as captured
+            raise RuntimeError(f"{label}: capture dropped shapes (bs, tokens) {runner.dropped_shapes}")
         runners[label] = runner
     return runners
 
