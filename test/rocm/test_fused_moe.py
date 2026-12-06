@@ -3,9 +3,10 @@
 Covers the hipified align op (vs the torch version), and the Triton fused
 MoE with default tiles and with every tuned config shipped for this GPU,
 each vs an fp32 torch MoE at Qwen3-Omni's expert sizes (E=128, Thinker
-hidden 2048 / inter 768 / top-8, Talker 1024 / 384 / top-6). Eager and graph
-replay, and a row's HIP options in the kernels it compiles to, eagerly and under
-torch.compile. The table checks skip on an AMD GPU other than the MI300X and the
+hidden 2048 / inter 768 / top-8, Talker 1024 / 384 / top-6) and, where the
+MI300X's table has them, Qwen3.5-35B-A3B's (E=256, hidden 2048 / inter 512 /
+top-8). Eager and graph replay, and a row's HIP options in the kernels it compiles to, eagerly
+and under torch.compile. The table checks skip on an AMD GPU other than the MI300X and the
 MI325X, the two Qwen3-Omni's tables ship for.
 
     pytest test/rocm/test_fused_moe.py
@@ -29,6 +30,7 @@ pytestmark = pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm ker
 DEV = torch.device("cuda")
 THINKER = (128, 768, 2048, 8)  # E, inter, hidden, top_k
 TALKER = (128, 384, 1024, 6)
+QWEN35_35B = (256, 512, 2048, 8)  # Qwen3.5-35B-A3B's experts, tabled for the MI300X only
 
 
 @pytest.fixture(autouse=True)
@@ -169,12 +171,13 @@ def _table_entry(dims):
 
 
 def _shipped_tables():
-    """(dims, M, get_config's pick) for each row of this GPU's tables at Qwen3-Omni's sizes: M is
-    the row's upper bound (the last row is read at twice the bound before it)."""
+    """(dims, M, get_config's pick) for each row of this GPU's tables at Qwen3-Omni's and
+    Qwen3.5-35B-A3B's sizes: M is the row's upper bound (the last row is read at twice the
+    bound before it)."""
     from mstar.utils.fused_moe import kernels
 
     out = []
-    for dims in (THINKER, TALKER):
+    for dims in (THINKER, TALKER, QWEN35_35B):
         entry = _table_entry(dims)
         if entry is None:
             continue
