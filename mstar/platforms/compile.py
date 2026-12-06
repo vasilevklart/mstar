@@ -46,7 +46,9 @@ def with_inductor_overrides(
     return forward
 
 
-# CPython before 3.12.8 (Ubuntu 24.04's 3.12.3 too) and 3.13.0 hang: a pool's weakref callback takes a lock (gh-125451)
+# CPython before 3.12.8 (Ubuntu 24.04's 3.12.3 too) and 3.13.0 hang: a pool's weakref callback takes a lock (gh-125451).
+# Torch can end it on every Python by joining the retired pool before it forks the next (pytorch/pytorch#201530, open);
+# once a release has that, this gate also wants a torch-version condition.
 RETIRED_POOL_CAN_HANG = sys.version_info < (3, 12, 8) or (3, 13) <= sys.version_info < (3, 13, 1)
 
 
@@ -82,8 +84,8 @@ def start_compile_pool() -> None:
         logger.warning(
             "Inductor's compile pool retires after a minute without a compile, and on Python %s a "
             "compile after that can hang (pytorch/pytorch#200848). Either something compiled before "
-            "the worker built its pool or TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL is set. Python "
-            "3.12.8 and later doesn't hang.", platform.python_version(),
+            "this process built its pool, or TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL is set to something "
+            "other than 0. Python 3.12.8+ and 3.13.1+ don't hang.", platform.python_version(),
         )
 
 
