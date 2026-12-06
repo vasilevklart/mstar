@@ -9,7 +9,8 @@ gathered, transposed or scattered:
 - captured prefill: the same chunked kernel on a schedule whose launch bounds
   the bucket fixes and whose device tensors ``plan`` refills
   (``AiterCapturedChunkedPrefill``), where its stages serve the geometry (K = V
-  = 128 on gfx942/gfx950). Elsewhere ``fused_rearrange_sigmoid_gated_delta_rule``,
+  = 128 on gfx942/gfx950) on the AITER release the schedule was checked
+  against. Elsewhere ``fused_rearrange_sigmoid_gated_delta_rule``,
   which walks each row's tokens in turn: no host schedule, but its cost grows
   with the longest row, so by default its buckets past 512 tokens stay eager.
   The chunked kernel's default bound is the longest bucket a mixed step's
@@ -29,6 +30,8 @@ import logging
 import numpy as np
 import torch
 
+# the installed AITER release: amd-aiter's version, or a source build's own
+from mstar.distributed.ar_fusion import _aiter_version
 from mstar.engine.resources.linear_attn.config import LinearAttnConfig
 from mstar.engine.resources.linear_attn.gdn_kernels import (
     GDNDecodeKernel,
@@ -70,6 +73,16 @@ _CHUNK = 64
 
 # Architectures FlyDSL's decode kernel is built for.
 _FLYDSL_ARCHS = ("gfx942", "gfx950")
+
+# The AITER release whose chunked stages the captured chunked prefill was
+# checked against (`AiterCapturedChunkedPrefill`). Its bucket schedule relies on
+# how they read AITER's private schedule types: programs past a row's chunks
+# exit, extra output slots are masked, and the stages index tokens by
+# ``kernel_cu_seqlens``, not by the step's ``cu_seqlens``. A release that reads
+# another field, or launches by another bound, would read out of bounds inside
+# a replayed graph and give wrong text without an error, so any other release
+# captures the sequential kernel until the chunked one is checked against it.
+_CHUNKED_CAPTURE_AITER = "0.1.25"
 
 
 def _installed(name: str) -> bool:
@@ -217,10 +230,12 @@ class AiterGDNKernels(GDNKernels):
         """Why a captured bucket cannot run the chunked kernel, or None.
 
         Its bounded schedule is checked against the stages
-        `AiterCapturedChunkedPrefill` names: FlyDSL's prepare and the HIP
-        hidden-state stage, which take bf16 K = V = 128 on gfx942/gfx950. The
-        Triton stages AITER falls back to elsewhere (fp16 among them) are not,
-        so fp16 or an unknown compute dtype keeps the sequential kernel.
+        `AiterCapturedChunkedPrefill` names, in AITER 0.1.25
+        (``_CHUNKED_CAPTURE_AITER``): FlyDSL's prepare and the HIP hidden-state
+        stage, which take bf16 K = V = 128 on gfx942/gfx950. The Triton stages
+        AITER falls back to elsewhere (fp16 among them) are not, so fp16 or an
+        unknown compute dtype keeps the sequential kernel, as does another
+        AITER release.
         """
         if compute_dtype is not torch.bfloat16:
             return (
@@ -234,6 +249,12 @@ class AiterGDNKernels(GDNKernels):
             return "its prepare stage is built for gfx942 and gfx950 only"
         if not _installed("flydsl"):
             return "flydsl is not installed"
+        version = _aiter_version()
+        if version is None or version.split("+")[0] != _CHUNKED_CAPTURE_AITER:
+            return (
+                f"its bucket schedule is checked against AITER {_CHUNKED_CAPTURE_AITER}'s stages, and the "
+                f"AITER here is {version or 'of no known release'}"
+            )
         return None
 
     @staticmethod
