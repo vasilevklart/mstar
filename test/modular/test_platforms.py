@@ -197,7 +197,7 @@ def test_a_spawned_child_inherits_the_env_defaults(rocm_env_default):
     assert child.exitcode == 0
 
 
-def test_the_conductor_sets_env_defaults_before_spawning_workers(monkeypatch, rocm_env_default):
+def test_the_conductor_sets_env_defaults_before_spawning_workers(monkeypatch, rocm_env_default, fake_conductor):
     """A spawned worker imports the model's modules while unpickling, before
     its target runs, so the defaults have to be in the parent's environment."""
     from mstar.conductor import conductor
@@ -213,20 +213,7 @@ def test_the_conductor_sets_env_defaults_before_spawning_workers(monkeypatch, ro
 
     monkeypatch.setattr(conductor, "mp", SimpleNamespace(get_context=lambda method: SimpleNamespace(Process=Process)))
     monkeypatch.setattr(conductor, "atexit", SimpleNamespace(register=lambda fn: None))
-    workers = ["w0", "w1"]
-    spawner = SimpleNamespace(
-        _sorted_ranks=[0, 1], worker_ids=workers, _worker_processes=[],
-        _per_worker_graphs=dict.fromkeys(workers), per_worker_sharding_config=dict.fromkeys(workers),
-        parallel_config=SimpleNamespace(per_worker_config=dict.fromkeys(workers)),
-        model_config={}, _all_worker_graph_ids_to_graph_walks={}, _all_worker_graph_ids_to_nodes={},
-        _all_worker_graph_ids_to_dyn_loops={}, _all_worker_graph_ids_to_instances={},
-        hostname="host", socket_path_prefix="/tmp/x",
-        _dist_init_method="", model=None, enable_nvtx=False, enable_prof=False, device_type="cuda",
-        _worker_devices=["cuda:0", "cuda:1"], log_level="INFO", tensor_comm_protocol=None, tcp_transfer_device="",
-        _status_interval_s=None,
-        _mps_requested=False, _mps=None, _declaration_digests={},
-        shutdown=None,
-    )
+    spawner = fake_conductor(["w0", "w1"], ["cuda:0", "cuda:1"])
     conductor.Conductor._launch_workers(spawner)
     assert seen == ["default"] * 4
     assert len(spawner._worker_processes) == 2
