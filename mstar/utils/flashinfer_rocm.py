@@ -20,7 +20,7 @@ def import_flashinfer_rocm(purpose: str) -> ModuleType:
         raise RuntimeError(
             f"{purpose} on AMD GPUs needs amd-flashinfer, FlashInfer's ROCm fork, installed "
             "in place of flashinfer-python, which is the same `flashinfer` package "
-            "(see 'AMD GPUs (ROCm): amd-flashinfer' in the installation guide, "
+            "(see 'Install on AMD ROCm' in the installation guide, "
             "docs/mintlify/installation.mdx#rocm-flashinfer)"
         ) from e
     return flashinfer
