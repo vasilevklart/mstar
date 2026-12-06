@@ -1009,6 +1009,8 @@ A cross read on an array that keeps entries takes
 ``decode_tensor_cores`` alone, and two reads that share a resource can't set one field to two
 values. It refuses anything else.
 
+.. _resource-specs:
+
 Resource specs
 ~~~~~~~~~~~~~~
 
