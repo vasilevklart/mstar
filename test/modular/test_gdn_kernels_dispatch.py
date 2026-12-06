@@ -86,7 +86,10 @@ def on_platform(monkeypatch):
     return use
 
 
+# the release wheel the captured chunked prefill was checked on: its distribution's version, and the one its
+# aiter/_version.py records (setuptools-scm's spelling of the same local part)
 AITER_WHEEL_VERSION = "0.1.25+rocm7.2.manylinux.2.28"
+AITER_WHEEL_RECORDS = "0.1.25+rocm7.2.manylinux_2_28"
 
 
 @pytest.fixture
@@ -95,6 +98,7 @@ def aiter_installed(monkeypatch):
     captured chunked prefill was checked on."""
     monkeypatch.setattr(gdn_kernels_aiter, "_installed", lambda name: True)
     monkeypatch.setattr(gdn_kernels_aiter, "_aiter_version", lambda: AITER_WHEEL_VERSION)
+    monkeypatch.setattr(gdn_kernels_aiter, "_imported_aiter_version", lambda: AITER_WHEEL_RECORDS)
 
 
 def pool_spec(
@@ -665,6 +669,7 @@ def test_another_aiter_release_captures_the_sequential_kernel(
     why. The wheel's local version part (``+rocm7.2...``) is the same release."""
     on_platform(_Mi300x())
     monkeypatch.setattr(gdn_kernels_aiter, "_aiter_version", lambda: version)
+    monkeypatch.setattr(gdn_kernels_aiter, "_imported_aiter_version", lambda: version)
     with caplog.at_level("INFO", logger=gdn_kernels_aiter.__name__):
         manager = build(device=torch.device("cuda"))
     assert not manager._kernels.chunked_capture
@@ -674,6 +679,60 @@ def test_another_aiter_release_captures_the_sequential_kernel(
         "checked against AITER 0.1.25's stages, and the AITER here is "
         f"{version or 'of no known release'}"
     ) in caplog.text, caplog.text
+
+
+def test_an_aiter_ahead_of_the_installed_wheel_is_found_whatever_release_it_records(monkeypatch, tmp_path):
+    """The wheel's own copy is the one its RECORD lists; an aiter imported from anywhere else is a tree ahead on the
+    path. An editable install lists none of the package's files, so it can't be told from its own tree."""
+    import importlib.metadata
+    import importlib.util
+
+    wheel, tree = tmp_path / "site-packages", tmp_path / "src"
+    for root in (wheel, tree):
+        (root / "aiter").mkdir(parents=True)
+        (root / "aiter" / "__init__.py").touch()
+
+    class Wheel:
+        files = [importlib.metadata.PackagePath(f"aiter/{name}") for name in ("__init__.py", "_version.py")]
+
+        def locate_file(self, path):
+            return wheel / path
+
+    imported = SimpleNamespace(origin=str(wheel / "aiter" / "__init__.py"))
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda name: Wheel())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: imported)
+    assert gdn_kernels_aiter._shadowing_aiter() is None
+    imported.origin = str(tree / "aiter" / "__init__.py")
+    assert gdn_kernels_aiter._shadowing_aiter() == str((tree / "aiter" / "__init__.py").resolve())
+    Wheel.files = [importlib.metadata.PackagePath("__editable__.amd_aiter-0.1.25.pth")]
+    assert gdn_kernels_aiter._shadowing_aiter() is None
+
+
+SHADOWING_TREE = "/src/aiter/aiter/__init__.py"
+
+
+@pytest.mark.parametrize(("shadow", "imported", "says"), [
+    (None, "0.1.26.dev3+g1a2b3c4",
+     f"the aiter Python imports records 0.1.26.dev3+g1a2b3c4, not the installed amd-aiter's {AITER_WHEEL_VERSION}"),
+    (None, None, f"the aiter Python imports records no release, not the installed amd-aiter's {AITER_WHEEL_VERSION}"),
+    (SHADOWING_TREE, AITER_WHEEL_RECORDS,
+     f"the aiter Python imports ({SHADOWING_TREE}) is not the installed amd-aiter's"),
+], ids=["another", "unrecorded", "stale"])
+def test_an_aiter_that_shadows_the_installed_one_captures_the_sequential_kernel(
+    on_platform, aiter_installed, monkeypatch, caplog, shadow, imported, says,
+):
+    """The installed amd-aiter is 0.1.25, but Python imports another aiter, a source tree ahead on the path: its
+    kernels are the ones that run. Its aiter/_version.py may record another release or none, or 0.1.25 still, from
+    when the tree was last built. Either way the build keeps the sequential kernel and says why."""
+    on_platform(_Mi300x())
+    monkeypatch.setattr(gdn_kernels_aiter, "_shadowing_aiter", lambda: shadow)
+    monkeypatch.setattr(gdn_kernels_aiter, "_imported_aiter_version", lambda: imported)
+    with caplog.at_level("INFO", logger=gdn_kernels_aiter.__name__):
+        manager = build(device=torch.device("cuda"))
+    assert not manager._kernels.chunked_capture
+    captured = manager._get_wrapper("main", False, lease=lease("prefill_text", 1, 64))
+    assert type(captured._kernel) is AiterSequentialPrefill
+    assert says in caplog.text, caplog.text
 
 
 def test_a_bound_of_zero_leaves_decode_captured(on_platform, aiter_installed):

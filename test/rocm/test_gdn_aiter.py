@@ -322,10 +322,16 @@ def test_aiter_is_the_release_the_chunked_capture_was_checked_on():
     takes the sequential kernel and the chunked cases here skip. This pins the
     ROCm stack to that release: moving AITER fails here, so the schedule is
     checked against the new stages (and the release bumped) rather than the
-    chunked capture going quietly."""
-    version = gdn_kernels_aiter._aiter_version()
-    assert version is not None and version.split("+")[0] == gdn_kernels_aiter._CHUNKED_CAPTURE_AITER, (
-        f"AITER {version}: the captured chunked GDN prefill is checked against "
+    chunked capture going quietly. Both the installed distribution and the
+    package Python imports must be that release, and the latter the former's
+    own copy."""
+    assert gdn_kernels_aiter._shadowing_aiter() is None
+    versions = (gdn_kernels_aiter._aiter_version(), gdn_kernels_aiter._imported_aiter_version())
+    assert all(
+        version is not None and version.split("+")[0] == gdn_kernels_aiter._CHUNKED_CAPTURE_AITER
+        for version in versions
+    ), (
+        f"AITER {versions} (installed, imported): the captured chunked GDN prefill is checked against "
         f"{gdn_kernels_aiter._CHUNKED_CAPTURE_AITER}"
     )
 

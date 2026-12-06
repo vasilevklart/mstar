@@ -24,8 +24,10 @@ AITER is imported on first use, never at module import.
 
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
 import logging
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -84,6 +86,37 @@ _CHUNKED_CAPTURE_AITER = "0.1.25"
 def _installed(name: str) -> bool:
     """Whether a package can be imported, without importing it."""
     return importlib.util.find_spec(name) is not None
+
+
+def _shadowing_aiter() -> str | None:
+    """Where the aiter Python imports lives, where that is not the installed
+    amd-aiter's own copy: a source tree ahead on the path, whatever release its
+    ``aiter/_version.py`` (written when the tree was last built) records. None
+    where it is that copy, where no amd-aiter is installed, or where the
+    distribution lists no files of the package (an editable install, which
+    points at its tree)."""
+    try:
+        dist = importlib.metadata.distribution("amd-aiter")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    init = next((f for f in dist.files or () if f.as_posix() == "aiter/__init__.py"), None)
+    spec = importlib.util.find_spec("aiter")
+    if init is None or spec is None or spec.origin is None:
+        return None
+    imported = Path(spec.origin).resolve()
+    return None if imported == Path(dist.locate_file(init)).resolve() else str(imported)
+
+
+def _imported_aiter_version() -> str | None:
+    """The version the aiter package Python imports records (setuptools-scm's
+    ``aiter/_version.py``), None where it records none. `_aiter_version` reads
+    the installed distribution's first, which a source tree ahead on the path
+    shadows: the kernels that run are that tree's."""
+    try:
+        from aiter._version import __version__
+    except ImportError:
+        return None
+    return __version__
 
 
 class _FreshSlots:
@@ -231,7 +264,8 @@ class AiterGDNKernels(GDNKernels):
         stage, which take bf16 K = V = 128 on gfx942/gfx950. The Triton stages
         AITER falls back to elsewhere (fp16 among them) are not, so fp16 or an
         unknown compute dtype keeps the sequential kernel, as does another
-        AITER release.
+        AITER release. The release is the imported package's, which must agree
+        with the installed distribution's.
         """
         if compute_dtype is not torch.bfloat16:
             return (
@@ -245,11 +279,22 @@ class AiterGDNKernels(GDNKernels):
             return "its prepare stage is built for gfx942 and gfx950 only"
         if not _installed("flydsl"):
             return "flydsl is not installed"
-        version = _aiter_version()
-        if version is None or version.split("+")[0] != _CHUNKED_CAPTURE_AITER:
+        if (shadow := _shadowing_aiter()) is not None:
+            return (
+                f"the aiter Python imports ({shadow}) is not the installed amd-aiter's, so the kernels that run "
+                "may be another release's"
+            )
+        installed, imported = _aiter_version(), _imported_aiter_version()
+        release = imported.split("+")[0] if imported is not None else None
+        if installed is not None and release != installed.split("+")[0]:
+            return (
+                f"the aiter Python imports records {imported or 'no release'}, not the installed amd-aiter's "
+                f"{installed}, so the kernels that run may be another release's"
+            )
+        if release != _CHUNKED_CAPTURE_AITER:
             return (
                 f"its bucket schedule is checked against AITER {_CHUNKED_CAPTURE_AITER}'s stages, and the "
-                f"AITER here is {version or 'of no known release'}"
+                f"AITER here is {imported or 'of no known release'}"
             )
         return None
 
