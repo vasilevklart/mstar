@@ -76,6 +76,8 @@ def test_rows_name_their_implementation_and_star_sorts_last():
     (_table("op", _entry(rows={"1": {"x": 1}})), "naming its 'impl'"),
     (_table("op", _entry(rows={"1": {"impl": "fast", "config": [1]}})), "'config' must be an object"),
     (_table("op", _entry(rows={"1": {"impl": "fast", "tiles": {}}})), "unknown keys"),
+    (_table("op", _entry(rows={"1": {"impl": "fast", "pinned": True}})), "'pinned' must say why"),
+    (_table("op", _entry(rows={"1": {"impl": "fast", "pinned": " "}})), "'pinned' must say why"),
     (_table("op", _entry(backend="triton")), "unknown keys"),
     (_table("op", _entry(shape={"N": "8"})), "integers"),
     (_table("op", _entry(dtype="bf17")), "torch dtype"),
@@ -128,6 +130,19 @@ def test_write_entry_replaces_its_shape_and_keeps_the_rest(tmp_path):
     assert entries[0].rows[1] == (None, Choice("big"))
     # one line per row, so a re-sweep diffs bucket by bucket
     assert sum('"2": {"impl"' in line for line in path.read_text().splitlines()) == 2
+
+
+def test_a_pinned_row_keeps_its_reason_outside_its_config_through_a_write(tmp_path):
+    """The reason is the row's: the implementation's config never carries it, and a rewritten
+    table keeps it."""
+    why = "served slower than it timed"
+    (entry,) = parse_table(_table("op", _entry(rows={
+        "1": {"impl": "fast", "config": {"x": 1}, "pinned": why}, "*": {"impl": "big"}})), "op", "t")
+    assert [(c.pinned, None if c.config is None else dict(c.config)) for _, c in entry.rows] == [(why, {"x": 1}),
+                                                                                              (None, None)]
+    path = tmp_path / "op" / "Test_GPU.json"
+    write_entry(path, entry)
+    assert parse_table(json.loads(path.read_text()), "op", str(path))[0].rows == entry.rows
 
 
 # --- ops and their rows --------------------------------------------------------------------------
@@ -249,6 +264,21 @@ def test_a_bucket_keeps_its_current_row_unless_the_best_beats_it_by_min_gain():
     # what runs now failed the reference check, so the best replaces it whatever min_gain says
     assert pick_row(result(math.nan, 20.0), 10.0)[0] == Choice("big")
     assert pick_row(result(math.nan, math.nan), 0.02) is None
+
+
+def test_a_pinned_row_keeps_its_bucket_unless_it_fails_the_reference_check():
+    """However much faster the best candidate times. A pinned row that fails the check is
+    replaced like any other."""
+    from benchmark.kernels.sweep import BucketResult, pick_row
+
+    pinned = Choice("fast", {"x": 1}, "served slower than it timed")
+
+    def result(current_us):
+        return BucketResult(bucket=4, current=pinned, current_us=current_us, default_us=9.0,
+                            best=Choice("big"), best_us=1.0)
+
+    assert pick_row(result(10.0), 0.02) == (pinned, 10.0)
+    assert pick_row(result(math.nan), 0.02) == (Choice("big"), 1.0)
 
 
 def test_winners_become_rows_ending_with_star():
@@ -374,6 +404,7 @@ def _pair(bj):
 
 
 GROUPED = Choice("triton", {"path": "grouped", "router": {"bk": 7}})
+PINNED_GROUPED = Choice("triton", GROUPED.config, "the grouped kernels served faster here")
 
 
 @pytest.fixture
@@ -424,14 +455,29 @@ def test_the_moe_decode_sweep_writes_per_pair_rows_then_the_grouped_star_row(fak
 @pytest.mark.parametrize("winners, match", [
     ({1: _pair(8), 2: _pair(8), 4: _pair(16), 8: _pair(16)}, "grouped kernels won none"),
     ({1: GROUPED, 2: GROUPED}, "won the smallest bucket"),
+    ({1: _pair(8), 4: GROUPED, 5: Choice("triton", _pair(16).config, "served slower than it timed"), 8: GROUPED},
+     'below the pinned rows at [5], so the "*" row would take their counts'),
+    # a pinned grouped "*" row whose crossover an unpinned grouped win moved below it
+    ({1: _pair(8), 4: GROUPED, 8: PINNED_GROUPED}, 'below the pinned rows at [8], so the "*" row would take'),
 ])
 def test_the_moe_decode_sweep_refuses_rows_the_kernels_would_refuse(fake_moe_decode_sweep, capsys, winners, match):
     """Without a grouped winner the crossover is unknown, and an entry the kernels refuse at their
-    first call is not written."""
+    first call is not written. Nor is one whose grouped "*" row would take a pinned row's counts,
+    which would drop the pin or move it."""
     run, path, _ = fake_moe_decode_sweep
     assert not run(winners)
     assert match in capsys.readouterr().out
     assert not path.exists()
+
+
+def test_the_moe_decode_sweep_writes_a_pinned_grouped_row_back_as_the_star_row(fake_moe_decode_sweep):
+    """A pinned grouped "*" row, pinned from where the grouped kernels take over, is written back
+    pinned: it keeps the counts it takes."""
+    run, path, _ = fake_moe_decode_sweep
+    assert run({1: _pair(8), 4: PINNED_GROUPED, 8: PINNED_GROUPED})
+    (entry,) = parse_table(json.loads(path.read_text()), "moe_decode", str(path))
+    assert [(key, choice.config["path"], choice.pinned) for key, choice in entry.rows] == [
+        (1, "pair", None), (None, "grouped", PINNED_GROUPED.pinned)]
 
 
 MOE_SHAPE = {"E": 8, "N": 64, "K": 32, "top_k": 2}
@@ -443,28 +489,140 @@ FASTER_TILE = {**PREFILL_TILE, "BLOCK_SIZE_M": 32}
 def fake_moe_gemm_sweep(on_gpu, monkeypatch):
     """benchmark.kernels.sweep.sweep over the real moe_gemm op on a GPU the sweep knows by ``name``:
     what runs now is the "Test GPU" table's row (PREFILL_TILE without one), as on a GPU, and every
-    bucket's best candidate, FASTER_TILE, times twice as fast as it."""
+    bucket's best candidate, FASTER_TILE, times twice as fast as it. At the ``failing`` buckets no
+    choice passes the reference check. ``run`` records the buckets swept in ``swept``."""
     pytest.importorskip("triton")
     from benchmark.kernels import moe_gemm
     from benchmark.kernels import sweep as sweep_mod
+
+    failing, swept = set(), []
 
     class Sweep(moe_gemm.MoeGemmSweep):
         def __init__(self, shape, dtype, device, quick=False):
             pass
 
         def run_bucket(self, m, current):
-            return sweep_mod.BucketResult(bucket=m, current=current or Choice("triton", PREFILL_TILE), current_us=2.0,
+            swept.append(m)
+            current = current or Choice("triton", PREFILL_TILE)
+            if m in failing:
+                return sweep_mod.BucketResult(bucket=m, current=current, current_us=math.nan, default_us=math.nan,
+                                              best=None, best_us=math.nan)
+            return sweep_mod.BucketResult(bucket=m, current=current, current_us=2.0,
                                           default_us=2.0, best=Choice("triton", FASTER_TILE), best_us=1.0)
 
     monkeypatch.setattr(sweep_mod, "_sweeper", lambda op: Sweep)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
-    def run(name="Test GPU", arch=False):
+    def run(name="Test GPU", arch=False, fresh=False, buckets=(256, 512), fail=()):
+        failing.clear()
+        failing.update(fail)
+        swept.clear()
         monkeypatch.setattr(sweep_mod, "device_key", lambda device: DeviceKey(name, "gfx942"))
-        return sweep_mod.sweep("moe_gemm", MOE_SHAPE, torch.bfloat16, [256, 512], quick=True, note=None,
-                               out_dir=on_gpu / "out", report=[], min_gain=0.02, arch=arch)
+        return sweep_mod.sweep("moe_gemm", MOE_SHAPE, torch.bfloat16, list(buckets), quick=True, note=None,
+                               out_dir=on_gpu / "out", report=[], min_gain=0.02, fresh=fresh, arch=arch)
+
+    run.swept = swept
 
     return run, on_gpu / "out" / "moe_gemm"
+
+
+def _written(out):
+    path = out / "Test_GPU.json"
+    (entry,) = parse_table(json.loads(path.read_text()), "moe_gemm", str(path))
+    return entry, [(key, dict(c.config), c.pinned) for key, c in entry.rows]
+
+
+def test_a_re_sweep_writes_a_pinned_row_back_pinned(fake_moe_gemm_sweep, on_gpu, capsys):
+    """The sweep reads what runs now from the table and keeps a pinned row however much faster
+    the best candidate times; the other buckets take the best."""
+    run, out = fake_moe_gemm_sweep
+    why = "served slower than it timed"
+    _write(on_gpu, "moe_gemm", "Test_GPU", _table("moe_gemm", _entry(shape=MOE_SHAPE, rows={
+        "256": {"impl": "triton", "config": PREFILL_TILE},
+        "*": {"impl": "triton", "config": PREFILL_TILE, "pinned": why}})))
+    assert run()
+    assert f"(pinned: {why})" in capsys.readouterr().out
+    assert _written(out)[1] == [(256, FASTER_TILE, None), (None, PREFILL_TILE, why)]
+
+
+def test_a_re_sweep_keeps_the_counts_a_pinned_row_takes(fake_moe_gemm_sweep, on_gpu):
+    """A pinned row keyed between two of the sweep's buckets keeps its key: swept at only the
+    buckets, its counts would go to the rows around it. The recorded command still names the
+    buckets asked for, which with the table pick the pinned key again."""
+    run, out = fake_moe_gemm_sweep
+    why = "served slower than it timed"
+    _write(on_gpu, "moe_gemm", "Test_GPU", _table("moe_gemm", _entry(shape=MOE_SHAPE, rows={
+        "256": {"impl": "triton", "config": PREFILL_TILE},
+        "384": {"impl": "triton", "config": PREFILL_TILE, "pinned": why},
+        "*": {"impl": "triton", "config": PREFILL_TILE}})))
+    assert run()
+    entry, rows = _written(out)
+    assert rows == [(256, FASTER_TILE, None), (384, PREFILL_TILE, why), (None, FASTER_TILE, None)]
+    assert entry.provenance["harness"].endswith(" --buckets 256,512 --quick")
+
+
+def _pinned_counts(rows, top=2000):
+    op = registry.get_op("moe_gemm")
+    return [m for m in range(1, top) if op.row_for(rows, m).pinned]
+
+
+@pytest.mark.parametrize(("table_rows", "buckets", "added", "ends"), [
+    # the shipped MI325X tables' pin: 385-768. The default buckets pass it, and add its lower end
+    ({"256": False, "384": False, "768": True, "1536": False, "*": False}, (256, 512, 1024, 2048), [384, 768],
+     (384, 768)),
+    # a sweep ending inside the pinned interval adds a count past it, so it doesn't become "*": one
+    # past its key before a "*" row, the next row's key before a numbered one
+    ({"256": False, "384": False, "768": True, "*": False}, (256, 512), [384, 768, 769], (384, 768)),
+    ({"256": False, "768": True, "1536": False, "*": False}, (256, 512), [768, 1536], (256, 768)),
+    # a pinned "*" past every asked count
+    ({"256": False, "*": True}, (128, 256), [257], (256, None)),
+    # a pinned first row, swept below and past it
+    ({"4": True, "16": False, "*": False}, (1, 8, 32), [4], (0, 4)),
+])
+def test_a_re_sweep_keeps_both_ends_of_each_pinned_interval(fake_moe_gemm_sweep, on_gpu, table_rows, buckets,
+                                                           added, ends):
+    """A pinned row takes exactly the counts it took, whichever buckets the sweep is asked for:
+    the counts on either side of each end read the rows they read before."""
+    run, out = fake_moe_gemm_sweep
+    why = "served slower than it timed"
+    _write(on_gpu, "moe_gemm", "Test_GPU", _table("moe_gemm", _entry(shape=MOE_SHAPE, rows={
+        key: {"impl": "triton", "config": PREFILL_TILE, **({"pinned": why} if pinned else {})}
+        for key, pinned in table_rows.items()})))
+    (before,) = parse_table(json.loads((on_gpu / "moe_gemm" / "Test_GPU.json").read_text()), "moe_gemm", "t")
+    assert run(buckets=buckets)
+    assert sorted(run.swept) == sorted({*buckets, *added})
+    entry, _ = _written(out)
+    assert _pinned_counts(entry.rows) == _pinned_counts(before.rows)
+    op = registry.get_op("moe_gemm")
+    low, high = ends
+    assert (low == 0 or not op.row_for(entry.rows, low).pinned) and op.row_for(entry.rows, low + 1).pinned
+    if high is not None:
+        assert op.row_for(entry.rows, high).pinned and not op.row_for(entry.rows, high + 1).pinned
+
+
+def test_a_sweep_writes_nothing_when_no_choice_passes_at_a_bucket(fake_moe_gemm_sweep, on_gpu, capsys):
+    """Written, the rows around that bucket would take its counts: here the pinned row, which
+    failed there with every candidate, from passing at its key."""
+    run, out = fake_moe_gemm_sweep
+    _write(on_gpu, "moe_gemm", "Test_GPU", _table("moe_gemm", _entry(shape=MOE_SHAPE, rows={
+        "256": {"impl": "triton", "config": PREFILL_TILE},
+        "768": {"impl": "triton", "config": PREFILL_TILE, "pinned": "served slower than it timed"},
+        "*": {"impl": "triton", "config": PREFILL_TILE}})))
+    assert not run(buckets=(256, 512, 1024), fail={512})
+    assert "no choice passed the reference check at [512]" in capsys.readouterr().out
+    assert not out.exists()
+
+
+def test_a_fresh_sweep_reads_no_pins_and_its_command_says_fresh(fake_moe_gemm_sweep, on_gpu):
+    """Re-running the recorded command must sweep the way this entry was swept: a fresh one
+    starts from the built-in config again."""
+    run, out = fake_moe_gemm_sweep
+    _write(on_gpu, "moe_gemm", "Test_GPU", _table("moe_gemm", _entry(shape=MOE_SHAPE, rows={
+        "*": {"impl": "triton", "config": PREFILL_TILE, "pinned": "served slower than it timed"}})))
+    assert run(fresh=True)
+    entry, rows = _written(out)
+    assert rows == [(None, FASTER_TILE, None)]
+    assert entry.provenance["harness"].endswith(" --buckets 256,512 --quick --fresh")
 
 
 def test_the_sweep_files_no_table_under_libdrms_name_for_an_amd_gpu_it_cant_name(fake_moe_gemm_sweep):

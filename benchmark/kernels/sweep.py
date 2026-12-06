@@ -34,6 +34,7 @@ OP_SWEEPS = {
     "moe_decode": "benchmark.kernels.moe_decode:MoeDecodeSweep",
     "ragged_attention": "benchmark.kernels.ragged_attention:RaggedAttentionSweep",
 }
+MIN_GAIN = 0.02  # --min-gain's default
 
 
 @dataclass
@@ -55,13 +56,39 @@ class BucketResult:
 def pick_row(r: BucketResult, min_gain: float) -> tuple[Choice, float] | None:
     """The row a bucket gets: what runs now unless the best candidate beats it by ``min_gain``
     (near-ties would otherwise flip between sweeps, and every re-sweep would rewrite rows that
-    measure the same), the best when what runs now failed the reference check, and nothing when
-    no choice passed it."""
-    if not math.isnan(r.current_us) and (r.best is None or r.current_us <= r.best_us * (1 + min_gain)):
+    measure the same) or it is pinned, the best when what runs now failed the reference check, and
+    nothing when no choice passed it."""
+    if not math.isnan(r.current_us) and (
+            r.current.pinned or r.best is None or r.current_us <= r.best_us * (1 + min_gain)):
         return r.current, r.current_us
     if r.best is not None:
         return r.best, r.best_us
     return None
+
+
+def pin_buckets(rows: Rows, asked: tuple[int, ...]) -> list[int]:
+    """The counts a re-sweep adds to the ``asked`` ones so that each pinned row of ``rows`` keeps
+    exactly the counts it takes: the row before's key (the last count below it), its own key, and,
+    when no asked count lies past it, a count the next row takes (that row's key, or one past the
+    pinned key when the next is ``"*"``). Swept at the asked counts alone, a pinned row
+    would take every count down to the asked one below it, or, ending the sweep, every count
+    past it; and a pinned ``"*"`` past every asked count would be dropped."""
+    added = set()
+    for i, (key, choice) in enumerate(rows):
+        if not choice.pinned:
+            continue
+        below = rows[i - 1][0] if i else 0
+        if below:
+            added.add(below)
+        if key is None:  # "*": a count it takes, unless an asked one is
+            if not any(b > below for b in asked):
+                added.add(below + 1)
+            continue
+        added.add(key)
+        if not any(b > key for b in asked):
+            after = rows[i + 1][0] if i + 1 < len(rows) else None
+            added.add(key + 1 if after is None else after)
+    return sorted(added - set(asked))
 
 
 def merge_runs(chosen: list[tuple[int, Choice]]) -> list[tuple[int | None, Choice]]:
@@ -170,19 +197,26 @@ def sweep(op_name: str, shape: dict[str, int], dtype: torch.dtype, buckets, quic
         raise SystemExit(f"{op_name} can't run {dtype_name(dtype)} {shape} here: {reasons}")
     sweeper = cls(shape, dtype, device, quick=quick)
     entry = None if fresh else op.lookup(dtype, shape, device)
-    buckets = tuple(buckets or cls.default_buckets)
+    asked = tuple(buckets or cls.default_buckets)
+    # A pinned row keeps the counts it takes now, so the counts at its ends are swept too.
+    pins = pin_buckets(entry.rows if entry else (), asked)
+    buckets = tuple(sorted({*asked, *pins}))
     print(f"# {op_name} {dtype_name(dtype)} {op.format_shape(shape)} on {dev.name} ({dev.arch}), "
-          f"buckets {list(buckets)}", flush=True)
+          f"buckets {list(buckets)}" + (f" ({pins} at pinned rows' ends among them)" if pins else ""), flush=True)
     now = describe_rows(entry.rows) if entry is not None else "built-in configs" + (" (--fresh)" if fresh else "")
     print(f"# now: {now}", flush=True)
     print(f"{op.bucket or 'bucket':>8} {'current':>8} {'default':>8} {'best':>8} {'chosen':>8}  row", flush=True)
-    chosen, measured = [], {}
+    chosen, measured, failed = [], {}, []
     for bucket in buckets:
         r = sweeper.run_bucket(bucket, None if entry is None else op.row_for(entry.rows, bucket))
         picked = pick_row(r, min_gain)
         if picked is None:
-            print(f"{bucket:>8}  no candidate passed the reference check; no row", flush=True)
+            print(f"{bucket:>8}  no choice passed the reference check", flush=True)
+            failed.append(bucket)
             continue
+        if r.current.pinned and picked[0] != r.current:
+            print(f"# {bucket}: the pinned row failed the reference check or didn't run, so its pin is dropped",
+                  flush=True)
         row, us = picked
         chosen.append((bucket, row))
         times = {"us": round(us, 2), "default_us": round(r.default_us, 2),
@@ -193,12 +227,18 @@ def sweep(op_name: str, shape: dict[str, int], dtype: torch.dtype, buckets, quic
                        "best": None if r.best is None else r.best.to_json(), "best_us": r.best_us,
                        "chosen": row.to_json(), "timed": r.timed, "rejected": r.rejected})
         print(f"{bucket:>8} {_us(r.current_us):>8} {_us(r.default_us):>8} {_us(r.best_us):>8} {_us(us):>8}  "
-              f"{row.describe()}", flush=True)
+              f"{row.describe()}" + (f" (pinned: {row.pinned})" if row.pinned else ""), flush=True)
+    if failed:
+        # whatever was written, the rows around such a bucket would take its counts, unchecked there
+        print(f"# not written: no choice passed the reference check at {failed}", flush=True)
+        return False
     if not chosen:
         print("# no rows: nothing to write", flush=True)
         return True
-    if buckets != tuple(cls.default_buckets):
-        command += f" --buckets {','.join(map(str, buckets))}"
+    # the flags that chose these rows, so the recorded command sweeps them again
+    flags = {f"--buckets {','.join(map(str, asked))}": asked != tuple(cls.default_buckets), "--quick": quick,
+             "--fresh": fresh, f"--min-gain {min_gain}": min_gain != MIN_GAIN}
+    command = " ".join([command, *(flag for flag, given in flags.items() if given)])
     try:
         rows = sweeper.rows(chosen) if hasattr(sweeper, "rows") else assemble_rows(chosen)
         new = TableEntry(op=op_name, dtype=dtype_name(dtype), shape=op.shape_key(shape), rows=rows,
@@ -228,7 +268,7 @@ def main() -> None:
     parser.add_argument("--fresh", action="store_true",
                         help="take the built-in config, not the tables, as what runs now")
     parser.add_argument("--note", help="recorded in the entry's provenance, e.g. the model and TP")
-    parser.add_argument("--min-gain", type=float, default=0.02,
+    parser.add_argument("--min-gain", type=float, default=MIN_GAIN,
                         help="replace a bucket's current row only when the best is this much faster (0.02: 2%%)")
     where = parser.add_mutually_exclusive_group()
     where.add_argument("--out", type=Path, help="write DIR/<op>/<GPU>.json (for MSTAR_KERNEL_TABLES)")

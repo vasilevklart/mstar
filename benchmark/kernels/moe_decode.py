@@ -94,10 +94,12 @@ class MoeDecodeSweep:
 
     def rows(self, chosen: list[tuple[int, Choice]]) -> Rows:
         """The per-pair winners up to the first bucket the grouped kernels win, then the grouped
-        ``"*"`` row; per-pair winners past that bucket are reported and dropped. Every row carries
-        the built-in router config, which this sweep doesn't time."""
+        ``"*"`` row; per-pair winners past that bucket are reported and dropped. A pinned row past
+        it refuses the entry unless it is the ``"*"`` row's own choice, pinned there too: the
+        ``"*"`` row takes every count from that bucket on, so the pin would move or vanish.
+        Every row carries the built-in router config, which this sweep doesn't time."""
         router = dict(self.builtin.router)
-        chosen = [(b, Choice(c.impl, {**c.config, "router": router})) for b, c in chosen]
+        chosen = [(b, replace(c, config={**c.config, "router": router})) for b, c in chosen]  # pins kept
         first = next((i for i, (_, c) in enumerate(chosen) if c.config["path"] == "grouped"), None)
         if first is None:
             raise ValueError(f"the grouped kernels won none of buckets {[b for b, _ in chosen]}, so the "
@@ -105,11 +107,17 @@ class MoeDecodeSweep:
         if first == 0:
             raise ValueError(f"the grouped kernels won the smallest bucket, {chosen[0][0]}; sweep "
                              "smaller counts (--buckets) to find the per-pair range")
+        star = chosen[first][1]
+        moved = [b for b, c in chosen[first + 1:] if c.pinned and c != star]
+        if moved:
+            raise ValueError(f"the grouped kernels take over at {chosen[first][0]}, below the pinned rows at "
+                             f"{moved}, so the \"*\" row would take their counts; unpin them, or pin the rows "
+                             "below them")
         later = [b for b, c in chosen[first:] if c.config["path"] == "pair"]
         if later:
             print(f"# buckets {later}: per-pair won after the grouped kernels took over at "
                   f"{chosen[first][0]}; they run grouped", flush=True)
-        return (*merge_runs(chosen[:first]), (None, chosen[first][1]))
+        return (*merge_runs(chosen[:first]), (None, star))
 
     def check(self, entry: TableEntry) -> None:
         """Refuse an entry the kernels would refuse."""
