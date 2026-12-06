@@ -727,9 +727,9 @@ def _rank_main(rank, scenario, inbox, outbox):
     import logging
     logging.basicConfig(level=logging.WARNING, format=f"[rank {rank}] %(levelname)s %(name)s: %(message)s")
     try:
-        import conftest  # noqa: F401  (the triton stub)
         import torch.distributed as dist
 
+        import conftest  # noqa: F401  (the triton stub)
         import mstar.communication.wire_types  # noqa: F401  (registers the tags)
         from mstar.communication.tensors import SharedMemoryCommunicationManager
         from mstar.conductor.request_info import CurrentForwardPassInfo

@@ -1,3 +1,4 @@
+import os
 from datetime import timedelta
 from typing import Sequence
 
@@ -69,3 +70,19 @@ def resolve_dist_timeout(dist_timeout_s: float | None = None) -> dict[str, timed
     if dist_timeout_s <= 0:
         raise ValueError(f"dist_timeout_s must be positive, got {dist_timeout_s}")
     return {"timeout": timedelta(seconds=float(dist_timeout_s))}
+
+
+def keep_bootstrap_sockets_on_loopback() -> None:
+    """Have NCCL and Gloo open their sockets on loopback, unless the user
+    picked an interface (or, for NCCL, an address family).
+
+    Unset, NCCL listens on a routable interface and Gloo on whatever address
+    the hostname resolves to (a pod or container IP), for as long as the
+    process group lives. For ranks that all run on this host (a deployment's
+    workers, which the conductor spawns, or a test's), loopback reaches every
+    one; a launcher that places ranks on other hosts must not call this. Data
+    between GPUs on one host goes over NVLink, PCIe P2P or SHM either way.
+    """
+    if "NCCL_SOCKET_IFNAME" not in os.environ and "NCCL_SOCKET_FAMILY" not in os.environ:
+        os.environ["NCCL_SOCKET_IFNAME"] = "lo"
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")

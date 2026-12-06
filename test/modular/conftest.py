@@ -13,8 +13,7 @@ Two stubs that exist purely so test imports survive on local macOS dev:
 
 And two autouse fixtures: one clears the cached platform around every test, and one
 keeps a test marked ``gpu_exclusive`` from sharing the GPU with any other test of the
-session (``_gpu_neighbours``). The session keeps NCCL's and Gloo's sockets on loopback,
-as the conductor does a deployment's.
+session (``_gpu_neighbours``).
 """
 import fcntl
 import os
@@ -65,19 +64,6 @@ if "triton" not in sys.modules:
     triton.heuristics = lambda *a, **k: (lambda f: f)
     sys.modules["triton"] = triton
     sys.modules["triton.language"] = triton.language
-
-
-# --- process groups ----------------------------------------------------------
-
-# A test that spawns its own ranks runs them all on this host, as the conductor runs a
-# deployment's workers, so the session takes the conductor's default
-# (``keep_bootstrap_sockets_on_loopback``, not imported here for its import chain): NCCL and
-# Gloo on loopback unless the developer chose an interface. Unset, Gloo binds the address the
-# hostname resolves to, which on some hosts (an interface's link-local IPv6 address) the ranks
-# can't reach, and they wait for each other until the test is killed.
-if "NCCL_SOCKET_IFNAME" not in os.environ and "NCCL_SOCKET_FAMILY" not in os.environ:
-    os.environ["NCCL_SOCKET_IFNAME"] = "lo"
-os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
 
 
 # --- Dynamo counts ------------------------------------------------------------

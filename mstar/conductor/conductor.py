@@ -37,6 +37,7 @@ from mstar.conductor.routing import ReplicaRouter, RoutingHandle
 from mstar.conductor.workers import accelerator_type, deployment_workers
 from mstar.distributed.base import ShardingConfig
 from mstar.distributed.communication import GlobalParallelConfig, WorkerParallelGroups
+from mstar.distributed.utils import keep_bootstrap_sockets_on_loopback
 from mstar.engine.resources import KVReqConfig, ResourceReqConfig
 from mstar.engine.resources.kv.config import (
     KVSpec,
@@ -188,22 +189,6 @@ def _pick_free_tcp_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("", 0))
         return s.getsockname()[1]
-
-
-def keep_bootstrap_sockets_on_loopback() -> None:
-    """Have NCCL and Gloo open their sockets on loopback, unless the user
-    picked an interface (or, for NCCL, an address family).
-
-    Unset, NCCL listens on a routable interface and Gloo on whatever address
-    the hostname resolves to (a pod or container IP), for as long as the
-    deployment runs. Every rank is spawned by this conductor on this host, so
-    loopback reaches all of them; a launcher that places ranks on other hosts
-    must not call this. Data between GPUs on one host goes over NVLink, PCIe
-    P2P or SHM either way.
-    """
-    if "NCCL_SOCKET_IFNAME" not in os.environ and "NCCL_SOCKET_FAMILY" not in os.environ:
-        os.environ["NCCL_SOCKET_IFNAME"] = "lo"
-    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
 
 
 def _exit_when_orphaned(

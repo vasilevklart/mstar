@@ -10,14 +10,16 @@ at ``lo`` unless the user chose an interface (or, for NCCL, a family).
 
 import multiprocessing
 import os
+import pathlib
 import socket
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
 
 from mstar.conductor import conductor
-from mstar.conductor.conductor import keep_bootstrap_sockets_on_loopback
+from mstar.distributed.utils import keep_bootstrap_sockets_on_loopback
 
 _LOOPBACK = {"127.0.0.1", "::1"}
 
@@ -132,11 +134,10 @@ def _rank(rank: int, store_port: int, backend: str, queue) -> None:
     dist.destroy_process_group()
 
 
-def _run_two_ranks(backend: str, conductor_default: bool = True) -> None:
+def _run_two_ranks(backend: str) -> None:
     import torch.distributed as dist
 
-    if conductor_default:
-        keep_bootstrap_sockets_on_loopback()
+    keep_bootstrap_sockets_on_loopback()
     # The store listens before the ranks spawn: a port probed free and closed
     # could be taken by another test before rank 0 bound it.
     store = dist.TCPStore("127.0.0.1", 0, 2, is_master=True, wait_for_workers=False)
@@ -161,12 +162,17 @@ def test_gloo_listens_on_loopback_only(clean_env):
     _run_two_ranks("gloo")
 
 
-def test_ranks_a_test_spawns_listen_on_loopback():
-    """conftest.py gives the session the conductor's default, so ranks a test spawns itself
-    reach each other wherever the hostname resolves."""
-    if os.environ.get("GLOO_SOCKET_IFNAME", "lo") != "lo":
-        pytest.skip("GLOO_SOCKET_IFNAME names another interface")
-    _run_two_ranks("gloo", conductor_default=False)
+def test_the_session_starts_with_the_conductors_default(request):
+    """Ranks a test spawns itself reach each other wherever the hostname resolves: the repo's own
+    conftest.py, which a session loads whichever directories it collects, gives it the conductor's
+    default, so applying the default again changes nothing."""
+    root = request.config.rootpath / "conftest.py"
+    loaded = {pathlib.Path(p.__file__) for p in request.config.pluginmanager.get_plugins() if hasattr(p, "__file__")}
+    assert root in loaded, "the default comes from the repo's conftest.py, which this session didn't load"
+    session = dict(os.environ)
+    with mock.patch.dict(os.environ):
+        keep_bootstrap_sockets_on_loopback()
+        assert dict(os.environ) == session
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 CUDA GPUs")
