@@ -15,7 +15,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from flashinfer_reference import reference_flashinfer
+from flashinfer_reference import install_reference_flashinfer
 
 sys.path.insert(0, ".")
 
@@ -89,7 +89,7 @@ def _resources(cfg: LTX25Config, joint: JointGroups) -> dict:
 
 @torch.inference_mode()
 def _denoise(rank, frames, height, width):
-    sys.modules["flashinfer"] = reference_flashinfer()
+    install_reference_flashinfer()
     cfg = _toy_config()
     torch.manual_seed(0)
     dit = LTX2DiT(cfg.transformer)

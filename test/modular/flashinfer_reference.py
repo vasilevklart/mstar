@@ -1,5 +1,5 @@
 """FlashInfer's attention wrappers as dense torch math on CPU, for tests that run the real
-attention managers without a GPU (install with ``sys.modules["flashinfer"] = reference_flashinfer()``).
+attention managers without a GPU (install with ``install_reference_flashinfer()``).
 
 A helper module rather than ``conftest.py``: several ``conftest.py`` share CPU Core's paths, so a
 test can't import one of them by name reliably."""
@@ -7,6 +7,7 @@ test can't import one of them by name reliably."""
 import importlib.machinery
 import itertools
 import math
+import sys
 import types
 
 import torch
@@ -122,4 +123,21 @@ def reference_flashinfer() -> types.ModuleType:
     fi.BatchPrefillWithPagedKVCacheWrapper = Paged
     fi.BatchDecodeWithPagedKVCacheWrapper = Decode
     fi.BatchPrefillWithRaggedKVCacheWrapper = Ragged
+    # the module only AMD's build has, which ROCm checks for before it runs FlashInfer
+    # (aiter.flashinfer_rocm_unavailable_reason)
+    fi.rocm = types.ModuleType("flashinfer.rocm")
+    return fi
+
+
+def install_reference_flashinfer(setitem=None) -> types.ModuleType:
+    """``reference_flashinfer()`` in ``sys.modules`` as ``flashinfer``, and its ``rocm`` as
+    ``flashinfer.rocm``, so it stands in for the FlashInfer each platform runs. ``setitem`` is
+    ``monkeypatch.setitem`` in the test's own process, which puts both back after the test. A rank
+    the test spawned leaves it out."""
+    fi = reference_flashinfer()
+    if setitem is None:
+        def setitem(mapping, key, value):
+            mapping[key] = value
+    setitem(sys.modules, "flashinfer", fi)
+    setitem(sys.modules, "flashinfer.rocm", fi.rocm)
     return fi
