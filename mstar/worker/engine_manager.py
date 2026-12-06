@@ -23,10 +23,9 @@ from mstar.engine.state.analysis import declaration_digests, digest_mismatch
 from mstar.graph.base import GraphNode
 from mstar.graph.runtime.base import GraphRuntime, inline_column
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
-from mstar.kernels.miopen_db import seed_user_db, untabled_first_start, warn_untabled
+from mstar.kernels.miopen_db import prepare_user_db, warn_untabled_convs
 from mstar.model.base import Model, deployment_setup, node_moe_parallel_configs, serving_resources
 from mstar.model.submodule_base import NodeSubmodule
-from mstar.platforms import current_platform
 from mstar.utils.device import DeviceCapability
 from mstar.utils.streams import reset_device_scheduling
 
@@ -476,13 +475,10 @@ class EngineManager:
         # every placed node's policy, this worker's or not (see deployment_precisions)
         policies = deployment_precisions(model, model_config, node_names)
 
-        # ROCm: MIOpen's shipped find results into its user db before any node is built, as a node's
+        # ROCm: MIOpen's user db and its shipped find results before any node is built, as a node's
         # constructor may run convs (LTX's vae_compile) and MIOpen reads MIOPEN_USER_DB_PATH at its
-        # first (docs/mintlify/cold-start.mdx, compile-cache)
-        untabled = None
-        if device.type == "cuda" and current_platform.is_rocm():
-            untabled = untabled_first_start(device)
-            seed_user_db(device)
+        # first (docs/mintlify/cold-start.mdx, compile-cache); off ROCm it does nothing
+        untabled = prepare_user_db(device)
 
         submodules: dict[str, torch.nn.Module] = {}
         # Checked by the conductor's get_sharding_config before spawn.
@@ -505,10 +501,7 @@ class EngineManager:
             _refuse_conflicting_shared_modules(name, submodule, precision, cast)
             # the one policy the load cast and every forward and capture use
             submodules[name] = apply_loaded_precision(submodule, precision)
-        if untabled and any(
-            isinstance(module, torch.nn.modules.conv._ConvNd) for sub in submodules.values() for module in sub.modules()
-        ):
-            warn_untabled(untabled)
+        warn_untabled_convs(untabled, submodules.values())
         _refuse_split_combined_walks(submodules, model)
         _refuse_speculated_spans(submodules, model)
         _refuse_unroutable_withholds(submodules, model)

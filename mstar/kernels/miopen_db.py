@@ -19,7 +19,8 @@ MI300X that search takes hours for Kokoro's convs.
 :func:`seed_user_db` adds a table's records to MIOpen's user find-db, only for the problems it
 lacks: a record MIOpen wrote is never replaced. Unless ``MIOPEN_USER_DB_PATH`` says otherwise
 that db is in a directory M* owns (:func:`owned_user_db_dir`), not the ``~/.config/miopen``
-every MIOpen program under the home reads.
+every MIOpen program under the home reads. A start does both through :func:`prepare_user_db`,
+before it builds its nodes.
 """
 
 from __future__ import annotations
@@ -29,16 +30,18 @@ import ctypes
 import errno
 import fcntl
 import functools
+import grp
 import gzip
 import logging
 import mmap
 import os
+import pwd
 import re
 import stat
 import tempfile
 import time
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -60,9 +63,12 @@ SEED_VAR = "MSTAR_MIOPEN_SEED"
 LOCKED_IN_DB_DIR = frozenset({"HIP.3_5_1_dabb6df2b9"})
 # how a MIOpen build names its databases: "<backend>.<major>_<minor>_<patch>_<git hash>"
 _VERSION = re.compile(rb"\0((?:HIP|OpenCL)\.\d+_\d+_\d+_[0-9A-Za-z]*)\0")
-# statfs f_type of the filesystems MIOpen counts as networked (expanduser.cpp): NFS, SMB, SMB2,
-# CIFS, Coda, OCFS2, AFS, Lustre, Ceph
-NETWORK_FS = {0x6969, 0x517B, 0xFE534D42, 0xFF534D42, 0x73757245, 0x7461636F, 0x5346414F, 0x0BD00BD0, 0x00C36400}
+# statfs f_type of the filesystems known to be local, where a POSIX lock keeps out every MIOpen
+# that can reach the db: ext2/3/4, XFS, Btrfs, tmpfs, ramfs, overlayfs (containers), ZFS, F2FS,
+# bcachefs. Anything else (NFS, Lustre, GPFS, BeeGFS, FUSE, ...) counts as shared.
+LOCAL_FS = frozenset({
+    0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0x858458F6, 0x794C7630, 0x2FC12FC1, 0xF2F52010, 0xCA451A4E,
+})
 LOCK_TIMEOUT_S = 60.0  # as long as MIOpen waits for a db lock
 
 
@@ -106,10 +112,10 @@ def _fs_type(path: Path) -> int | None:
     return ctypes.c_long.from_buffer(buf).value & 0xFFFFFFFF
 
 
-def _on_network_fs(path: Path) -> bool:
-    """Whether ``path``, or its nearest existing parent, is on a filesystem MIOpen counts as
-    networked (``IsNetworkedFilesystem``); False when statfs fails, as MIOpen decides."""
-    return _fs_type(path) in NETWORK_FS
+def _on_local_fs(path: Path) -> bool:
+    """Whether ``path``, or its nearest existing parent, is on a filesystem in :data:`LOCAL_FS`;
+    False when statfs fails."""
+    return _fs_type(path) in LOCAL_FS
 
 
 def seeding_on() -> bool:
@@ -117,15 +123,66 @@ def seeding_on() -> bool:
     return os.environ.get(SEED_VAR, "").strip().lower() not in ("0", "false", "no", "off")
 
 
-# (dir, why) refusals logged by this process: the conductor, each worker's env defaults and its
+# what this process logged about M*'s db dir: the conductor, each worker's env defaults and its
 # seeding all ask for the dir
-_refusals: set[tuple[str, str]] = set()
+_said: set[str] = set()
+
+
+def _once(level: int, message: str, *args: object) -> None:
+    text = message % args
+    if text not in _said:
+        _said.add(text)
+        logger.log(level, "%s", text)
 
 
 def _refuse(path: Path, why: str) -> None:
-    if (str(path), why) not in _refusals:
-        _refusals.add((str(path), why))
-        logger.warning("MIOpen: not using %s for its user db: %s", path, why)
+    _once(logging.WARNING, "MIOpen: not using %s for its user db: %s", path, why)
+
+
+def _private_group(gid: int) -> bool:
+    """Whether ``gid`` is this user's private group, as useradd makes one by default on Debian,
+    Ubuntu, RHEL and their kin: the user's primary group, named after the user, listing no other
+    member. Its write bit lets no other user in, and such systems give users a umask of 002, so
+    the directories M* and other tools make under the home are group-writable."""
+    try:
+        user = pwd.getpwuid(os.getuid())
+        group = grp.getgrgid(gid)
+    except KeyError:   # a uid or gid without a name, as a container may run under
+        return False
+    return gid == user.pw_gid and group.gr_name == user.pw_name and set(group.gr_mem) <= {user.pw_name}
+
+
+def _unsafe_dir(path: Path, owners: Collection[int]) -> str | None:
+    """Why another user could rename or replace what directory ``path`` holds, and so swap M*'s db
+    dir for their own after it is checked, or None. ``path`` must be a directory, not a symlink,
+    that one of ``owners`` owns and no other user may write: neither others nor a group but this
+    user's private one (:func:`_private_group`), unless it is sticky, where only an entry's owner
+    may rename it."""
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        return f"{path}: {e.strerror}"
+    if not stat.S_ISDIR(st.st_mode):
+        return f"{path} is a symlink" if stat.S_ISLNK(st.st_mode) else f"{path} is not a directory"
+    if st.st_uid not in owners:
+        return f"user {st.st_uid} owns {path}"
+    if not st.st_mode & stat.S_ISVTX and (
+        st.st_mode & stat.S_IWOTH or (st.st_mode & stat.S_IWGRP and not _private_group(st.st_gid))
+    ):
+        return f"{path} is writable by other users"
+    return None
+
+
+def _unsafe_above(path: Path, top: Path | None = None) -> str | None:
+    """:func:`_unsafe_dir` for each directory above ``path``, nearest first, each of which this
+    user or root must own; ``path`` has its symlinks resolved, so none of them is one. Stops after
+    ``top`` if it meets it (a test's tmp dir, whose host dirs above vary)."""
+    for parent in path.parents:
+        if (why := _unsafe_dir(parent, (os.getuid(), 0))) is not None:
+            return why
+        if parent == top:
+            break
+    return None
 
 
 def _private_dir(path: Path) -> Path | None:
@@ -158,21 +215,51 @@ def _private_dir(path: Path) -> Path | None:
 def owned_user_db_dir() -> Path | None:
     """The directory M* gives MIOpen for its user databases when ``MIOPEN_USER_DB_PATH`` is unset:
     ``$XDG_CACHE_HOME/mstar/miopen``, beside the Inductor cache, so what it seeds stays out of
-    MIOpen's default ``~/.config/miopen``. Where that is on a network filesystem it is
-    ``<temp dir>/mstar-miopen-<uid>``, as MIOpen keeps its own db off one so that a cluster's
-    nodes don't share it. Either is this user's alone (:func:`_private_dir`); None when seeding
-    is off or it isn't, or can't be made, writable."""
+    MIOpen's default ``~/.config/miopen``. It is ``<temp dir>/mstar-miopen-<uid>`` instead where
+    that is off a local filesystem (:data:`LOCAL_FS`), as MIOpen keeps its own db off NFS so
+    that a cluster's nodes don't share it; where another user could swap it for their own after
+    it is checked, through ``$XDG_CACHE_HOME/mstar`` or a directory above (:func:`_unsafe_dir`);
+    or where it can't be made or written. Either has its symlinks resolved and is this user's
+    alone (:func:`_private_dir`); None when seeding is off, when M*'s dir in the cache is refused,
+    or when the temp dir is no safer. Says once why it takes the temp dir, or neither."""
     if not seeding_on():
         return None
+    path: Path | str = "$XDG_CACHE_HOME/mstar/miopen"
     try:
-        path = user_cache_dir() / "mstar" / "miopen"
-        if _on_network_fs(path):
-            path = _temp_dir() / f"mstar-miopen-{os.getuid()}"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path = _private_dir(path)
-    except (OSError, RuntimeError):
+        cache = user_cache_dir()
+        path = cache / "mstar" / "miopen"
+        if not _on_local_fs(path):
+            why = "off a local filesystem"
+        else:
+            cache.mkdir(parents=True, exist_ok=True)
+            parent = cache.resolve(strict=True) / "mstar"
+            path = parent / "miopen"
+            with contextlib.suppress(FileExistsError):
+                parent.mkdir(mode=0o755)
+            why = _unsafe_dir(parent, (os.getuid(),)) or _unsafe_above(parent)
+            if why is None:
+                if (private := _private_dir(path)) is None:
+                    return None   # another user's, or a symlink: refused, and said so
+                if os.access(private, os.W_OK):
+                    return private
+                why = "not writable"
+    except (OSError, RuntimeError) as e:   # no home, or a read-only one
+        why = str(e)
+    temp: Path | str = f"<temp dir>/mstar-miopen-{os.getuid()}"
+    try:
+        base = _temp_dir()
+        base.mkdir(parents=True, exist_ok=True)
+        base = base.resolve(strict=True)
+        temp = base / f"mstar-miopen-{os.getuid()}"
+        _once(logging.INFO, "MIOpen: its user db goes in %s, not %s (%s)", temp, path, why)
+        if (unsafe := _unsafe_dir(base, (os.getuid(), 0)) or _unsafe_above(base)) is not None:
+            _refuse(temp, unsafe)
+            return None
+        private = _private_dir(temp)
+    except OSError as e:
+        _refuse(temp, str(e))
         return None
-    return path if path is not None and os.access(path, os.W_OK) else None
+    return private if private is not None and os.access(private, os.W_OK) else None
 
 
 def user_db_env() -> dict[str, str | Callable[[str | None], str]]:
@@ -182,6 +269,18 @@ def user_db_env() -> dict[str, str | Callable[[str | None], str]]:
     if os.environ.get("MIOPEN_USER_DB_PATH") or (owned := owned_user_db_dir()) is None:
         return {}
     return {"MIOPEN_USER_DB_PATH": lambda current: current or str(owned)}
+
+
+def use_owned_user_db_dir() -> bool:
+    """Whether ``MIOPEN_USER_DB_PATH`` is set (not empty): as it was, or else now to
+    :func:`owned_user_db_dir`. A worker has it from ``RocmPlatform.process_env_defaults``; this is
+    for an engine built outside one, before its MIOpen first reads the variable."""
+    if os.environ.get("MIOPEN_USER_DB_PATH"):
+        return True
+    if (owned := owned_user_db_dir()) is None:
+        return False
+    os.environ["MIOPEN_USER_DB_PATH"] = str(owned)
+    return True
 
 
 def user_db_dir() -> Path:
@@ -251,37 +350,79 @@ def _open_file(path: Path | str, flags: int, dir_fd: int | None = None) -> tuple
     try:
         return os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd), True
     except FileExistsError:
+        # refused before it is opened: a FIFO or a device is not opened at all
+        _regular(path, os.stat(path, dir_fd=dir_fd, follow_symlinks=False))
         fd = os.open(path, flags, dir_fd=dir_fd)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    try:
+        _regular(path, os.fstat(fd))
+    except OSError:
         os.close(fd)
-        raise OSError(errno.EINVAL, "not a regular file", str(path))
+        raise
     return fd, False
 
 
-def _read_file(path: Path) -> tuple[bytes, int | None]:
-    """``path``'s bytes and mode, or no bytes and None if it doesn't exist. Refuses a symlink or
-    anything but a regular file (OSError)."""
+def _regular(path: Path | str, st: os.stat_result) -> os.stat_result:
+    """``st``, if it is a regular file's; else OSError: a symlink, FIFO, socket or device where
+    MIOpen keeps a plain file is never followed, opened, or replaced."""
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "not a regular file", str(path))
+    return st
+
+
+def _existing(path: Path) -> os.stat_result | None:
+    """``path``'s own stat (not a symlink's target's) if it is a regular file, None if it doesn't
+    exist; else OSError (:func:`_regular`)."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        return _regular(path, os.lstat(path))
     except FileNotFoundError:
+        return None
+
+
+def _read_file(path: Path) -> tuple[bytes, os.stat_result | None]:
+    """``path``'s bytes and stat, or no bytes and None if it doesn't exist. Refuses anything but a
+    regular file (:func:`_regular`), before it opens it."""
+    if _existing(path) is None:
         return b"", None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     with open(fd, "rb") as f:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, "not a regular file", str(path))
-        return f.read(), stat.S_IMODE(st.st_mode)
+        st = _regular(path, os.fstat(fd))
+        return f.read(), st
 
 
-def _publish(path: Path, data: bytes, mode: int) -> None:
+class ForeignFileError(Exception):
+    """A db or stamp that :func:`merge_missing` won't replace: replacing it would take another
+    user's file over, or drop its ACL."""
+
+
+def _ours(path: Path, st: os.stat_result | None) -> None:
+    """Raise :class:`ForeignFileError` unless ``path`` (``st``, None when missing) is missing or a
+    file this user owns, may write, and that carries no POSIX ACL: a replaced file gets this user
+    as its owner and only its mode and group back (:func:`_publish`)."""
+    if st is None:
+        return
+    if st.st_uid != os.getuid():
+        raise ForeignFileError(f"user {st.st_uid} owns {path}")
+    if not st.st_mode & stat.S_IWUSR:
+        raise ForeignFileError(f"{path} is read-only")
+    try:
+        os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+    except OSError:   # ENODATA: no ACL; ENOTSUP: none possible there
+        return
+    raise ForeignFileError(f"{path} has an ACL")
+
+
+def _publish(path: Path, data: bytes, mode: int, gid: int | None = None) -> None:
     """Write ``data`` to a new file beside ``path`` and rename it over ``path``, as MIOpen rewrites
-    a db: a reader sees the old file or the new one, a write cut short (a full disk) leaves
-    ``path`` as it was, and a symlink at ``path`` is replaced, not followed. The file gets
-    ``mode``."""
+    a db: a reader sees the old file or the new one, and a write cut short (a full disk) leaves
+    ``path`` as it was. The file gets ``mode``, and ``gid`` as its group (the one it replaces);
+    its owner is this user."""
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".mstar")
     try:
         with open(fd, "wb") as f:
             f.write(data)
             f.flush()
+            if gid is not None and gid != os.fstat(fd).st_gid:
+                os.fchown(fd, -1, gid)
             os.fchmod(fd, mode)
             os.fsync(fd)
         os.replace(temp, path)
@@ -299,13 +440,19 @@ def miopen_lock(db: Path, timeout: float = LOCK_TIMEOUT_S) -> Iterator[None]:
     excludes nothing within this process, and closing it drops whatever lock this process holds
     on the file, so take it before this process's MIOpen has opened ``db``. MIOpen's exclusive
     lock is this POSIX lock and a hard-link lock beside it (``FSLockFile``), which this doesn't
-    take: on a local filesystem the POSIX lock alone keeps MIOpen out, but on a network one it
-    may not reach other hosts, so :func:`seed_user_db` seeds no db on a filesystem MIOpen counts
-    as networked. On one it doesn't (a FUSE mount, say) whose POSIX locks don't reach other
-    hosts, the worst case is a record that a MIOpen there writes meanwhile being lost: the db is
-    replaced whole (:func:`merge_missing`), never left half written. A lock file or directory
-    this creates is writable by all, as MIOpen makes them for other users' MIOpen; one that
-    exists keeps its mode, and neither may be a symlink."""
+    take: on a local filesystem the POSIX lock alone keeps MIOpen out, but on a shared one it
+    may not reach other hosts, so :func:`seed_user_db` seeds only a db on a filesystem in
+    :data:`LOCAL_FS`. A lock file or directory this creates is writable by all, as MIOpen makes
+    them for other users' MIOpen; one that exists keeps its mode, and neither may be a symlink or
+    another kind of file.
+
+    Not covered: a process whose other threads already run MIOpen while this holds the lock (an
+    application embedding M*'s engine after its own convs). The POSIX lock doesn't keep them out,
+    the merge's rename can drop a record one writes meanwhile, and closing this lock's fd drops
+    a lock one holds. A worker seeds before it builds a node (:func:`prepare_user_db`), when its
+    MIOpen hasn't run yet; a caller that builds nodes itself and loads them into an engine seeds
+    at the load, after their constructors, and must not run MIOpen on another thread then.
+    Running the merge in a child process would cover that case too."""
     path = lock_path(db)
     made_dir = True
     try:
@@ -351,10 +498,13 @@ def merge_missing(table: Path, user: Path) -> Merged:
     (:func:`miopen_lock`), so starts seeding at once add each record once. A key on any line of
     ``user`` counts as present, as MIOpen takes a key's first line, and what ``user`` holds is
     kept byte for byte. The merged file replaces ``user`` whole (:func:`_publish`), keeping its
-    mode; one this creates is writable by all, as MIOpen makes it. MIOpen's ``<db>.time``, which
-    makes a MIOpen that already read ``user`` read it again, is replaced the same way first: if
-    either fails, ``user`` holds no record of the table it didn't hold before, and the next start
-    adds them."""
+    mode and group; one this creates is writable by all, as MIOpen makes it. MIOpen's
+    ``<db>.time``, which makes a MIOpen that already read ``user`` read it again, is replaced the
+    same way first: if either fails, ``user`` holds no record of the table it didn't hold before,
+    and the next start adds them.
+
+    Either file, if it exists, must be a regular file (else OSError) that this user owns and may
+    write, with no ACL (else :class:`ForeignFileError`), checked before anything is written."""
     records: dict[bytes, bytes] = {}
     for line in gzip.decompress(table.read_bytes()).splitlines(keepends=True):
         key, sep, _ = line.partition(b"=")
@@ -363,21 +513,24 @@ def merge_missing(table: Path, user: Path) -> Merged:
     user.parent.mkdir(parents=True, exist_ok=True)
     stamp = user.with_name(user.name + ".time")
     with miopen_lock(user):
-        have, mode = _read_file(user)
+        have, was = _read_file(user)
+        stamp_was = _existing(stamp)
         present = _keys(have)
         add = b"".join(line for key, line in records.items() if key not in present)
         if add:
+            _ours(user, was)
+            _ours(stamp, stamp_was)
             if have and not have.endswith(b"\n"):
                 add = b"\n" + add
             # RamDb's clock: steady_clock, which libstdc++ reads from CLOCK_MONOTONIC in ns
-            try:
-                was = os.lstat(stamp)
-                stamp_mode = stat.S_IMODE(was.st_mode) if stat.S_ISREG(was.st_mode) else 0o666
-            except FileNotFoundError:
-                stamp_mode = 0o666
-            _publish(stamp, str(time.monotonic_ns()).encode(), stamp_mode)
-            _publish(user, have + add, 0o666 if mode is None else mode)
+            _publish(stamp, str(time.monotonic_ns()).encode(), *_mode_and_group(stamp_was))
+            _publish(user, have + add, *_mode_and_group(was))
     return Merged(len(records.keys() - present), len(records))
+
+
+def _mode_and_group(st: os.stat_result | None) -> tuple[int, int | None]:
+    """What a replaced file keeps; a new one is writable by all, as MIOpen makes its files."""
+    return (0o666, None) if st is None else (stat.S_IMODE(st.st_mode), st.st_gid)
 
 
 def db_name(device: torch.device | int | None = None) -> str | None:
@@ -431,6 +584,8 @@ def seed_user_db(device: torch.device | int | None = None, table_dir: Path = TAB
     if not seeding_on():
         logger.info("MIOpen: %s=%s, so no shipped find table is added", SEED_VAR, os.environ[SEED_VAR])
         return None
+    # before anything else, so that whether or not a table applies, MIOpen uses M*'s dir
+    has_dir = use_owned_user_db_dir()
     name = db_name(device)
     if name is None:
         logger.info("MIOpen: no build string found in %s, so no shipped find table applies", loaded_miopen())
@@ -447,27 +602,25 @@ def seed_user_db(device: torch.device | int | None = None, table_dir: Path = TAB
             "(mstar.kernels.miopen_db.LOCKED_IN_DB_DIR)", name, version,
         )
         return None
-    if not os.environ.get("MIOPEN_USER_DB_PATH"):
-        owned = owned_user_db_dir()
-        if owned is None:
-            logger.warning(
-                "MIOpen: no writable directory of M*'s own for its user db, so the shipped %s table is not "
-                "added; set MIOPEN_USER_DB_PATH to one", name,
-            )
-            return None
-        # a worker has it from RocmPlatform.process_env_defaults already; this is for an engine
-        # built outside one, before its MIOpen first reads the variable
-        os.environ["MIOPEN_USER_DB_PATH"] = str(owned)
+    if not has_dir:
+        logger.warning(
+            "MIOpen: no writable directory of M*'s own for its user db, so the shipped %s table is not "
+            "added; set MIOPEN_USER_DB_PATH to one", name,
+        )
+        return None
     user: Path | str = "MIOpen's user db"
     try:
         user = user_db_dir() / f"{name}.ufdb.txt"
-        if _on_network_fs(user.parent):
+        if not _on_local_fs(user.parent):
             logger.info(
-                "MIOpen: not adding the shipped %s table to %s: it is on a network filesystem, where a POSIX "
+                "MIOpen: not adding the shipped %s table to %s: it is not on a local filesystem, where a POSIX "
                 "lock may not keep out MIOpen on other hosts, which also lock with a hard link", name, user,
             )
             return None
         merged = merge_missing(table, user)
+    except ForeignFileError as e:
+        logger.info("MIOpen: not adding the shipped %s table to %s: %s", name, user, e)
+        return None
     except (OSError, EOFError, zlib.error) as e:
         logger.warning("MIOpen: could not add the shipped %s table to %s: %s", name, user, e)
         return None
@@ -475,3 +628,38 @@ def seed_user_db(device: torch.device | int | None = None, table_dir: Path = TAB
         "MIOpen: added %d of the %d records of the shipped %s table to %s", merged.added, merged.total, name, user,
     )
     return merged
+
+
+# the dbs this process prepared (prepare_user_db), by name and directory
+_prepared: set[tuple[str | None, str | None]] = set()
+
+
+def prepare_user_db(device: torch.device) -> str | None:
+    """MIOpen's user db for a start on ``device``, once per process and db: on a ROCm GPU,
+    ``MIOPEN_USER_DB_PATH`` set (:func:`use_owned_user_db_dir`), then the shipped table added
+    (:func:`seed_user_db`). Off ROCm it does nothing. Returns :func:`untabled_first_start`'s
+    answer, asked before the seeding, for :func:`warn_untabled_convs` once the nodes are built;
+    None on a later call for the same db.
+
+    ``EngineManager.build`` calls it before it builds a node, as a node's constructor may run
+    convs (LTX's vae_compile) and MIOpen reads ``MIOPEN_USER_DB_PATH`` at its first. So does
+    ``Engine.load_model``, for a caller that builds its nodes itself: after their constructors,
+    then, but before the warmup's convs."""
+    # a "cuda" device under a HIP build is a ROCm GPU; asked of the build, so that on NVIDIA and
+    # CPU this makes no device call
+    if torch.device(device).type != "cuda" or torch.version.hip is None:
+        return None
+    use_owned_user_db_dir()
+    key = (db_name(device), os.environ.get("MIOPEN_USER_DB_PATH"))
+    if key in _prepared:
+        return None
+    _prepared.add(key)
+    untabled = untabled_first_start(device)
+    seed_user_db(device)
+    return untabled
+
+
+def warn_untabled_convs(untabled: str | None, nodes: Iterable[torch.nn.Module]) -> None:
+    """:func:`warn_untabled` for :func:`prepare_user_db`'s answer, if a built node holds a conv."""
+    if untabled and any(isinstance(m, torch.nn.modules.conv._ConvNd) for node in nodes for m in node.modules()):
+        warn_untabled(untabled)

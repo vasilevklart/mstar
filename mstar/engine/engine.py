@@ -79,6 +79,7 @@ from mstar.engine.state.analysis import host_field_holders, split_read_problems
 from mstar.engine.state.contract import Array
 from mstar.engine.state.state_op import bind_state_ops
 from mstar.graph.runtime.base import GraphRuntime
+from mstar.kernels.miopen_db import prepare_user_db, warn_untabled_convs
 from mstar.model.base import keyed_labels
 from mstar.model.submodule_base import (
     EMPTY_INPUT_METADATA,
@@ -780,6 +781,9 @@ class Engine:
         A resource's dtype is its spec's, else the common dtype of every placed
         node it serves, on this worker or another."""
         self._device = device
+        # ROCm: MIOpen's user db and shipped find results, for a caller that built the nodes itself
+        # (EngineManager.build did it before it built them, which makes this a no-op)
+        warn_untabled_convs(prepare_user_db(device), submodules.values())
         if self._device_capability is None or self._device_capability.device != device:
             self._device_capability = DeviceCapability.of(device)
         self._enable_nvtx = nvtx_enabled(self._enable_nvtx, device)
