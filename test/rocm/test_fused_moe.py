@@ -3,11 +3,11 @@
 Covers the hipified align op (vs the torch version), and the Triton fused
 MoE with default tiles and with every tuned config shipped for this GPU,
 each vs an fp32 torch MoE at Qwen3-Omni's expert sizes (E=128, Thinker
-hidden 2048 / inter 768 / top-8, Talker 1024 / 384 / top-6) and, where the
-MI300X's table has them, Qwen3.5-35B-A3B's (E=256, hidden 2048 / inter 512 /
-top-8). Eager and graph replay, and a row's HIP options in the kernels it compiles to, eagerly
-and under torch.compile. The table checks skip on an AMD GPU other than the MI300X and the
-MI325X, the two Qwen3-Omni's tables ship for.
+hidden 2048 / inter 768 / top-8, Talker 1024 / 384 / top-6) and
+Qwen3.5-35B-A3B's (E=256, hidden 2048 / inter 512 / top-8). Eager and graph
+replay, and a row's HIP options in the kernels it compiles to, eagerly and
+under torch.compile. The table checks skip on an AMD GPU other than the
+MI300X, the one these tables ship for.
 
     pytest test/rocm/test_fused_moe.py
 """
@@ -30,7 +30,7 @@ pytestmark = pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm ker
 DEV = torch.device("cuda")
 THINKER = (128, 768, 2048, 8)  # E, inter, hidden, top_k
 TALKER = (128, 384, 1024, 6)
-QWEN35_35B = (256, 512, 2048, 8)  # Qwen3.5-35B-A3B's experts, tabled for the MI300X only
+QWEN35_35B = (256, 512, 2048, 8)  # Qwen3.5-35B-A3B's experts
 
 
 @pytest.fixture(autouse=True)
@@ -188,7 +188,7 @@ def _shipped_tables():
     return out
 
 
-TABLE_GPUS = ("AMD Instinct MI300X", "AMD Instinct MI325X")  # the AMD GPUs Qwen3-Omni's tables ship for
+TABLE_GPUS = ("AMD Instinct MI300X",)  # the AMD GPUs the moe_gemm tables ship for
 
 
 def _pci_id() -> int | None:
@@ -218,9 +218,9 @@ def _require_a_table_gpu() -> str:
         pci = _pci_id()
         assert pci is not None, (
             f"device_key names this GPU {name!r}, and sysfs gives no PCI id to tell whether it is "
-            f"one of the {' and '.join(TABLE_GPUS)}, which the moe_gemm tables ship for")
-        names = interface._AMD_PCI_NAMES
-        assert pci not in names, f"the platform mis-named this {names[pci]} {name!r}"
+            f"a GPU the moe_gemm tables ship for ({', '.join(TABLE_GPUS)})")
+        listed = interface._AMD_PCI_NAMES.get(pci)
+        assert listed is None or listed.removesuffix(" VF") == name, f"the platform mis-named this {listed} {name!r}"
         pytest.skip(f"no moe_gemm table ships for this GPU ({_this_gpu()})")
     return name
 
@@ -268,7 +268,7 @@ def test_every_shipped_config_matches_reference(monkeypatch):
     entries = _shipped_tables()
     assert entries, (
         f"no moe_gemm table entry at Qwen3-Omni's sizes loads for this GPU ({_this_gpu()}); "
-        f"they ship for {' and '.join(TABLE_GPUS)}"
+        f"they ship for {', '.join(TABLE_GPUS)}"
     )
     for dims, m, written in entries:
         without_kpack = tuple({name: v for name, v in c.items() if name != "kpack"} for c in written)
