@@ -273,14 +273,15 @@ def _hip_rows():
 
 
 def _rows_with_hip_options():
-    """Rows of :func:`_hip_rows` that together show any option lost and a down GEMM given its
-    gate/up's options."""
+    """Rows of :func:`_hip_rows` that together show any option lost and, where a row gives its down
+    GEMM options of its own, a down given its gate/up's. The rows #711's tuner wrote give both GEMMs
+    one set."""
     picked, shown = [], set()
     for row in _hip_rows():
         if _shows(row[2]) - shown:
             picked.append(row)
             shown |= _shows(row[2])
-    missing = {*_HIP_DEFAULTS, "down's own options"} - shown
+    missing = set(_HIP_DEFAULTS) - shown
     assert not missing, f"no row with HIP options in this GPU's tables shows {sorted(missing)} ({_this_gpu()})"
     return picked
 

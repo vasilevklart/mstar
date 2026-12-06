@@ -278,6 +278,8 @@ def _grid_rows(sorted_token_ids: torch.Tensor, topk_ids: torch.Tensor, block_m: 
 # Triton's HIP compiler options, which an AMD GPU's moe_gemm rows carry (the sweep tunes them).
 HIP_OPTIONS = ("waves_per_eu", "matrix_instr_nonkdim", "kpack")
 _LAUNCH_OPTIONS = ("num_warps", "num_stages", *HIP_OPTIONS)
+# What Triton's HIP backend compiles a launch without warps or stages with (HIPOptions)
+_HIP_WARPS, _HIP_STAGES = 4, 2
 _OPTION_KERNELS: dict[tuple, Any] = {}
 
 
@@ -287,11 +289,14 @@ def _with_launch_options(options: tuple) -> Any:
     row's ``(name, value)`` launch options with HIP options among them. Passed at a traced launch,
     the HIP options are lost: dynamo moves the warps and stages into a config of its own, and
     Inductor passes on only the kernel's arguments. On HIP, Inductor gives ``triton.compile`` the
-    HIP options of a config's kwargs. One wrapper per set of options, a constant to dynamo."""
+    HIP options of a config's kwargs. A row without warps or stages gets the HIP backend's, as
+    an eager launch of it would (``triton.Config``'s own default is 3 stages). One wrapper per
+    set of options, a constant to dynamo."""
     if options not in _OPTION_KERNELS:
         opts = dict(options)
         config = triton.Config({name: opts[name] for name in HIP_OPTIONS if name in opts},
-                               num_warps=opts["num_warps"], num_stages=opts["num_stages"])
+                               num_warps=opts.get("num_warps", _HIP_WARPS),
+                               num_stages=opts.get("num_stages", _HIP_STAGES))
         _OPTION_KERNELS[options] = triton.autotune(configs=[config], key=[])(fused_moe_kernel)
     return _OPTION_KERNELS[options]
 
@@ -771,9 +776,6 @@ def _entry_tiles(entry: TableEntry) -> tuple:
         up = dict(choice.config)
         down_overrides = up.pop("down", {})
         down = {**up, **down_overrides, "BLOCK_SIZE_M": up["BLOCK_SIZE_M"]}
-        for config in (up, down):
-            if any([name in config for name in HIP_OPTIONS]) and not {"num_warps", "num_stages"} <= config.keys():
-                raise ValueError(f"{entry.source}: a moe_gemm row with HIP options needs num_warps and num_stages")
         if m is not None:
             bounds.append(m)
         configs.append((tuple(up.items()), tuple(down.items())))

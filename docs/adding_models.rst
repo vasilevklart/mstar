@@ -4063,8 +4063,7 @@ ragged backends. A table can also be named for an architecture (``sm_103.json``)
 GPU model, for rows that hold on every GPU of it; the sweep's ``--arch`` writes that file.
 
 ``python -m benchmark.kernels.sweep`` times the candidates at those shapes on one GPU, checks
-each against a reference output, and writes the winners with where they were measured. On AMD
-GPUs the sweep tunes Triton's HIP compiler options too.
+each against a reference output, and writes the winners with where they were measured.
 ``--out DIR`` with ``MSTAR_KERNEL_TABLES=DIR`` serves a sweep before it is committed;
 ``benchmark/kernels/README.md`` has the workflow and how to add an op.
 

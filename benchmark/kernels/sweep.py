@@ -26,7 +26,9 @@ import torch
 
 from mstar.kernels import Choice, device_key, get_op, op_names, table_dirs
 from mstar.kernels.registry import KernelOp, describe_rows, reset_lookups
-from mstar.kernels.table import TABLE_DIR, Rows, TableEntry, dtype_name, file_stem, load_table, write_entry
+from mstar.kernels.table import (
+    AMD_UNNAMED, TABLE_DIR, Rows, TableEntry, dtype_name, file_stem, load_table, write_entry,
+)
 
 # op -> the class that sweeps it ("module:Class")
 OP_SWEEPS = {
@@ -55,9 +57,10 @@ class BucketResult:
 def pick_row(r: BucketResult, min_gain: float) -> tuple[Choice, float] | None:
     """The row a bucket gets: what runs now unless the best candidate beats it by ``min_gain``
     (near-ties would otherwise flip between sweeps, and every re-sweep would rewrite rows that
-    measure the same), the best when what runs now failed the reference check, and nothing when
-    no choice passed it."""
-    if not math.isnan(r.current_us) and (r.best is None or r.current_us <= r.best_us * (1 + min_gain)):
+    measure the same) or it is pinned, the best when what runs now failed the reference check, and
+    nothing when no choice passed it."""
+    if not math.isnan(r.current_us) and (
+            r.current.pinned or r.best is None or r.current_us <= r.best_us * (1 + min_gain)):
         return r.current, r.current_us
     if r.best is not None:
         return r.best, r.best_us
@@ -161,6 +164,10 @@ def sweep(op_name: str, shape: dict[str, int], dtype: torch.dtype, buckets, quic
     cls = _sweeper(op_name)
     device = torch.device("cuda", torch.cuda.current_device())
     dev = device_key(device)
+    if out_dir is not None and not arch and dev.name == AMD_UNNAMED:
+        raise SystemExit(f"libdrm can't name this AMD GPU ({AMD_UNNAMED!r}), and a table under that name would "
+                         "apply to every AMD GPU it can't name: add the GPU's PCI id to _AMD_PCI_NAMES in "
+                         "mstar/kernels/table.py, or write the architecture's file (--arch)")
     reasons = op.unavailable(op.target(dtype, shape, device))
     if len(reasons) == len(op.impls):
         raise SystemExit(f"{op_name} can't run {dtype_name(dtype)} {shape} here: {reasons}")
@@ -189,7 +196,9 @@ def sweep(op_name: str, shape: dict[str, int], dtype: torch.dtype, buckets, quic
                        "best": None if r.best is None else r.best.to_json(), "best_us": r.best_us,
                        "chosen": row.to_json(), "timed": r.timed, "rejected": r.rejected})
         print(f"{bucket:>8} {_us(r.current_us):>8} {_us(r.default_us):>8} {_us(r.best_us):>8} {_us(us):>8}  "
-              f"{row.describe()}", flush=True)
+              f"{row.describe()}" + (f" (pinned: {row.pinned})" if row.pinned else ""), flush=True)
+        if r.current.pinned and row != r.current:
+            print(f"# {bucket}: the pinned row failed the reference check, so the pin is dropped", flush=True)
     if not chosen:
         print("# no rows: nothing to write", flush=True)
         return True

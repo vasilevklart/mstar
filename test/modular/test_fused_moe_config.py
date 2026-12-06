@@ -74,27 +74,12 @@ def test_a_row_without_its_tiles_is_refused(tuned_table):
 TILE = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 1}
 
 
-@pytest.mark.parametrize("missing", ["num_warps", "num_stages"])
-def test_a_row_with_hip_options_but_not_its_warps_and_stages_is_refused(tuned_table, missing):
-    """Its options launch in a config of their own, which takes the warps and stages too. The down
-    GEMM's come from its gate/up's."""
-    row = {**TILE, "num_warps": 4, "num_stages": 2}
-    _write(tuned_table, {"*": {**row, "down": {"waves_per_eu": 2}}})
-    assert kernels.get_config(M=4, E=8, N=64, K=32, top_k=2)[1]["waves_per_eu"] == 2
-
-    del row[missing]
-    _write(tuned_table, {"*": {**row, "kpack": 2}})
-    registry.reset_lookups()
-    kernels._TILE_ROWS.clear()
-    with pytest.raises(ValueError, match="needs num_warps and num_stages"):
-        kernels.get_config(M=4, E=8, N=64, K=32, top_k=2)
-
-
 def test_a_rows_hip_options_launch_in_a_config_and_plain_rows_at_the_launch(monkeypatch):
     """HIP options passed at a traced launch never reach triton.compile, so a row with them
     launches fused_moe_kernel under a one-config autotune that carries them with the row's warps
     and stages, one per set of options; a plain row launches the kernel itself, warps and stages
-    at the launch."""
+    at the launch. A row with HIP options but no warps or stages compiles with the HIP backend's,
+    as its eager launch does, not with triton.Config's three stages."""
     launches = []
 
     class Kernel:
@@ -129,6 +114,8 @@ def test_a_rows_hip_options_launch_in_a_config_and_plain_rows_at_the_launch(monk
     config = autotuner.configs[0]
     assert (config.kwargs, config.num_warps, config.num_stages) == (
         {name: hip[name] for name in kernels.HIP_OPTIONS}, 8, 2)
+    bare = real((("kpack", 2),)).configs[0]
+    assert (bare.kwargs, bare.num_warps, bare.num_stages) == ({"kpack": 2}, 4, 2)
 
 
 @CUDA

@@ -151,11 +151,12 @@ class MoeGemmSweep:
         current_us = pair_us(*self.tiles(current))
         default_us = pair_us(*self.tiles(default_choice))
         amd = current_platform.is_rocm()
-        # GEMM -> BLOCK_SIZE_M -> the fastest tiles, best first (several on AMD, for the option sweep)
+        # GEMM -> BLOCK_SIZE_M -> [(us, tiles)] of its fastest tiles, best first
         ranked: dict[str, dict[int, list[tuple[float, dict]]]] = {"up": {}, "down": {}}
-        # On AMD the plain tiles only seed the option sweep and are never the best candidate: both
-        # its GEMMs carry HIP options that were timed for them (a row's "down" inherits the gate/up's
-        # keys). What runs now, plain or not, keeps its bucket unless the best beats it (pick_row).
+        # On AMD the plain tiles only seed the option sweep (the AMD_SWEPT_TILES fastest of each GEMM
+        # and BLOCK_SIZE_M) and are never the best candidate, whose two GEMMs each carry HIP options
+        # timed for that GEMM (a row's "down" inherits the gate/up's keys). What runs now, plain or
+        # not, keeps its bucket unless the best beats it (pick_row).
         seeds = {"up": {}, "down": {}} if amd else ranked
         tried = rejected = 0
 
@@ -176,10 +177,10 @@ class MoeGemmSweep:
                 consider(cfg, gemm, AMD_SWEPT_TILES if amd else 1, seeds)
         if amd:
             for gemm in gemms:
-                for top in list(seeds[gemm].values()):
-                    for _, cfg in list(top):
+                for top in seeds[gemm].values():
+                    for _, cfg in top:
                         for variant in amd_variants(cfg):
-                            consider(variant, gemm, AMD_SWEPT_TILES, ranked)
+                            consider(variant, gemm, 1, ranked)
         best = {gemm: {bm: top[0] for bm, top in by_bm.items()} for gemm, by_bm in ranked.items()}
         result = BucketResult(bucket=m, current=current, current_us=current_us, default_us=default_us,
                               best=None, best_us=float("nan"), timed=tried - rejected, rejected=rejected)

@@ -75,6 +75,8 @@ def test_rows_name_their_implementation_and_star_sorts_last():
     (_table("op", _entry(rows={"1": {"x": 1}})), "naming its 'impl'"),
     (_table("op", _entry(rows={"1": {"impl": "fast", "config": [1]}})), "'config' must be an object"),
     (_table("op", _entry(rows={"1": {"impl": "fast", "tiles": {}}})), "unknown keys"),
+    (_table("op", _entry(rows={"1": {"impl": "fast", "pinned": True}})), "'pinned' must say why"),
+    (_table("op", _entry(rows={"1": {"impl": "fast", "pinned": " "}})), "'pinned' must say why"),
     (_table("op", _entry(backend="triton")), "unknown keys"),
     (_table("op", _entry(shape={"N": "8"})), "integers"),
     (_table("op", _entry(dtype="bf17")), "torch dtype"),
@@ -127,6 +129,19 @@ def test_write_entry_replaces_its_shape_and_keeps_the_rest(tmp_path):
     assert entries[0].rows[1] == (None, Choice("big"))
     # one line per row, so a re-sweep diffs bucket by bucket
     assert sum('"2": {"impl"' in line for line in path.read_text().splitlines()) == 2
+
+
+def test_a_pinned_row_keeps_its_reason_outside_its_config_through_a_write(tmp_path):
+    """The reason is the row's: the implementation's config never carries it, and a rewritten
+    table keeps it."""
+    why = "served slower than it timed"
+    (entry,) = parse_table(_table("op", _entry(rows={
+        "1": {"impl": "fast", "config": {"x": 1}, "pinned": why}, "*": {"impl": "big"}})), "op", "t")
+    assert [(c.pinned, None if c.config is None else dict(c.config)) for _, c in entry.rows] == [(why, {"x": 1}),
+                                                                                              (None, None)]
+    path = tmp_path / "op" / "Test_GPU.json"
+    write_entry(path, entry)
+    assert parse_table(json.loads(path.read_text()), "op", str(path))[0].rows == entry.rows
 
 
 # --- ops and their rows --------------------------------------------------------------------------
@@ -248,6 +263,21 @@ def test_a_bucket_keeps_its_current_row_unless_the_best_beats_it_by_min_gain():
     # what runs now failed the reference check, so the best replaces it whatever min_gain says
     assert pick_row(result(math.nan, 20.0), 10.0)[0] == Choice("big")
     assert pick_row(result(math.nan, math.nan), 0.02) is None
+
+
+def test_a_pinned_row_keeps_its_bucket_unless_it_fails_the_reference_check():
+    """However much faster the best candidate times. A pinned row that fails the check is
+    replaced like any other."""
+    from benchmark.kernels.sweep import BucketResult, pick_row
+
+    pinned = Choice("fast", {"x": 1}, "served slower than it timed")
+
+    def result(current_us):
+        return BucketResult(bucket=4, current=pinned, current_us=current_us, default_us=9.0,
+                            best=Choice("big"), best_us=1.0)
+
+    assert pick_row(result(10.0), 0.02) == (pinned, 10.0)
+    assert pick_row(result(math.nan), 0.02) == (Choice("big"), 1.0)
 
 
 def test_winners_become_rows_ending_with_star():
@@ -423,6 +453,65 @@ def test_the_moe_decode_sweep_refuses_rows_the_kernels_would_refuse(fake_moe_dec
     assert not run(winners)
     assert match in capsys.readouterr().out
     assert not path.exists()
+
+
+MOE_SHAPE = {"E": 8, "N": 64, "K": 32, "top_k": 2}
+PREFILL_TILE = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}
+FASTER_TILE = {**PREFILL_TILE, "BLOCK_SIZE_M": 32}
+
+
+@pytest.fixture
+def fake_moe_gemm_sweep(on_gpu, monkeypatch):
+    """benchmark.kernels.sweep.sweep over the real moe_gemm op on a GPU the sweep knows by ``name``:
+    what runs now is the "Test GPU" table's row (PREFILL_TILE without one), as on a GPU, and every
+    bucket's best candidate, FASTER_TILE, times twice as fast as it."""
+    pytest.importorskip("triton")
+    from benchmark.kernels import moe_gemm
+    from benchmark.kernels import sweep as sweep_mod
+
+    class Sweep(moe_gemm.MoeGemmSweep):
+        def __init__(self, shape, dtype, device, quick=False):
+            pass
+
+        def run_bucket(self, m, current):
+            return sweep_mod.BucketResult(bucket=m, current=current or Choice("triton", PREFILL_TILE), current_us=2.0,
+                                          default_us=2.0, best=Choice("triton", FASTER_TILE), best_us=1.0)
+
+    monkeypatch.setattr(sweep_mod, "_sweeper", lambda op: Sweep)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def run(name="Test GPU", arch=False):
+        monkeypatch.setattr(sweep_mod, "device_key", lambda device: DeviceKey(name, "gfx942"))
+        return sweep_mod.sweep("moe_gemm", MOE_SHAPE, torch.bfloat16, [256, 512], quick=True, note=None,
+                               out_dir=on_gpu / "out", report=[], min_gain=0.02, arch=arch)
+
+    return run, on_gpu / "out" / "moe_gemm"
+
+
+def test_a_re_sweep_writes_a_pinned_row_back_pinned(fake_moe_gemm_sweep, on_gpu, capsys):
+    """The sweep reads what runs now from the table and keeps a pinned row however much faster
+    the best candidate times; the other buckets take the best."""
+    run, out = fake_moe_gemm_sweep
+    why = "served slower than it timed"
+    _write(on_gpu, "moe_gemm", "Test_GPU", _table("moe_gemm", _entry(shape=MOE_SHAPE, rows={
+        "256": {"impl": "triton", "config": PREFILL_TILE},
+        "*": {"impl": "triton", "config": PREFILL_TILE, "pinned": why}})))
+    assert run()
+    assert f"(pinned: {why})" in capsys.readouterr().out
+    path = out / "Test_GPU.json"
+    (entry,) = parse_table(json.loads(path.read_text()), "moe_gemm", str(path))
+    assert [(key, dict(c.config), c.pinned) for key, c in entry.rows] == [
+        (256, FASTER_TILE, None), (None, PREFILL_TILE, why)]
+
+
+def test_the_sweep_files_no_table_under_libdrms_name_for_an_amd_gpu_it_cant_name(fake_moe_gemm_sweep):
+    """Every AMD GPU libdrm can't name would read it. The architecture's file is still written."""
+    run, out = fake_moe_gemm_sweep
+    with pytest.raises(SystemExit, match="libdrm can't name this AMD GPU"):
+        run(table.AMD_UNNAMED)
+    assert not out.exists()
+    assert run(table.AMD_UNNAMED, arch=True)
+    assert [p.name for p in out.iterdir()] == ["gfx942.json"]
 
 
 # --- the shipped tables and the ops that read them ------------------------------------------
