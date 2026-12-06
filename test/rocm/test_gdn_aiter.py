@@ -327,11 +327,12 @@ def test_eager_prefill_with_a_zero_span_row():
 @pytest.mark.parametrize("prepare", ["flydsl", "triton"])
 def test_eager_prefill_without_qk_l2norm_reads_the_models_column_views(prepare, monkeypatch):
     """With qk_l2norm off nothing normalises q and k before the kernel, so they
-    arrive as column views of the fused projection, each token's row strided
-    by its whole width. AITER's output stage reads q and k as packed rows, and
-    its Triton prepare, where its own check declines FlyDSL's (``triton``),
-    reads k that way. q and k are unit rows already, which the reference's own
-    norm leaves as they are."""
+    reach `GDNManager.run` as column views of the fused projection, each
+    token's row strided by its whole width. AITER's output stage reads q and k
+    as packed rows, and its Triton prepare, where its own check declines
+    FlyDSL's (``triton``), reads k that way, so the eager prefill takes no
+    strided inputs and the manager packs them. q and k are unit rows already,
+    which the reference's own norm leaves as they are."""
     from aiter.ops.flydsl import linear_attention_prefill_kernels as prepare_kernels
 
     if prepare == "flydsl" and not gdn_kernels_aiter._flydsl_prepares(DEV):
@@ -365,7 +366,7 @@ def test_eager_prefill_without_qk_l2norm_reads_the_models_column_views(prepare, 
     before = state.clone()
     out = run(manager, pool, x, w)
     torch.cuda.synchronize()
-    assert handed == [(False, False)], "q and k reached the kernel already copied"
+    assert handed == [(True, True)], "q and k reached the kernel as the projection's column views"
     assert bool(prepared) is (prepare == "flydsl")
     check_rows(out, state, before, rows, slots_of(pool, [r for r, _ in rows]), [False] * len(rows),
                x, w, torch.float32, 128 ** -0.5)

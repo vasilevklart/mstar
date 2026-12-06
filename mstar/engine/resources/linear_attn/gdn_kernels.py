@@ -127,8 +127,10 @@ class GDNPrefillKernel(ABC):
     # Whether the kernel normalises q and k itself; otherwise
     # `GDNManager.run` does, before the call.
     qk_l2norm_in_kernel: bool = False
-    # Whether the kernel reads strided `v`/`a`/`b` (column views of the fused
-    # projection and conv output) as they are, sparing the caller a copy each.
+    # Whether the kernel reads strided `q`/`k`/`v`/`a`/`b` (column views of the
+    # fused projection and conv output) as they are. Otherwise `GDNManager.run`
+    # hands it each one packed, a copy where it is a view; a kernel that reads
+    # some strided and not others says True and packs those itself.
     takes_strided_inputs: bool = False
     # Whether the kernel blanks a capture bucket's padded tail itself (reading
     # q/k/v through the token mask); otherwise `run_conv` zeroes it.

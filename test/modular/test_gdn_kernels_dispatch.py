@@ -1123,23 +1123,35 @@ def _fake_aiter_prefill(monkeypatch) -> list[dict]:
     return calls
 
 
-def test_the_eager_prefill_hands_aiter_packed_q_and_k(monkeypatch):
-    """With qk_l2norm off, q and k reach the eager prefill as column views of
-    the fused projection. AITER's output stage reads them as packed rows, so
-    the kernel hands it contiguous copies of the same values."""
-    calls = _fake_aiter_prefill(monkeypatch)
-    kernel = AiterChunkedPrefill(_aiter_kernels())
-    plan = _prefill_plan((5, 3), [1, 2], [False, False])
-    kernel.plan(plan)
-    tokens, heads = 8, 2
-    fused = torch.randn(tokens, 3 * heads * 128, dtype=torch.bfloat16)
-    q, k, v = (t.view(tokens, heads, 128) for t in fused.split(heads * 128, dim=1))
-    assert not q.is_contiguous() and not k.is_contiguous()
-    gate = torch.zeros(tokens, heads, dtype=torch.bfloat16)
-    kernel.run(plan, q, k, v.contiguous(), gate, gate, torch.zeros(8, 1), torch.zeros(heads), torch.zeros(heads))
-    got = calls[0]
-    assert got["q"].is_contiguous() and got["k"].is_contiguous()
-    assert torch.equal(got["q"].squeeze(0), q) and torch.equal(got["k"].squeeze(0), k)
+@pytest.mark.parametrize("strided", [False, True], ids=["packed", "strided"])
+def test_a_kernel_is_handed_column_views_only_where_it_reads_them(strided):
+    """A split projection hands `GDNManager.run` column views of its fused
+    output. A kernel that doesn't read them strided (AITER's eager prefill,
+    whose output stage reads q and k as packed rows; FlashInfer's unstaged
+    one) gets all five packed, q and k too: with qk_l2norm off no norm copies
+    them. One that does gets the views as they are."""
+    manager = build(qk_l2norm=False)
+    handed = []
+
+    class Kernel:
+        qk_l2norm_in_kernel = False
+        takes_strided_inputs = strided
+
+        def run(self, q, k, v, a, b, state, a_log, dt_bias):
+            handed.append((q, k, v, a, b))
+            return v
+
+    manager._current = {manager._default_label: Kernel()}
+    tokens, heads, hv = 6, 2, 4
+    fused = torch.randn(tokens, 2 * heads * 128 + hv * 128 + 2 * hv)
+    q, k, v, a, b = fused.split([heads * 128, heads * 128, hv * 128, hv, hv], dim=1)
+    views = (q.view(tokens, heads, 128), k.view(tokens, heads, 128), v.view(tokens, hv, 128), a, b)
+    assert not any(t.is_contiguous() for t in views)
+    manager.run(*views, state_layer=torch.zeros(8, hv, 128, 128), a_log=torch.zeros(hv), dt_bias=torch.zeros(hv))
+    (got,) = handed
+    for name, given, view in zip("qkvab", got, views, strict=True):
+        assert given.is_contiguous() is not strided, name
+        assert torch.equal(given, view), name
 
 
 @pytest.mark.parametrize("rows, hip", [(8, True), (16, False)])

@@ -67,8 +67,9 @@ class GDNWrapper(ABC):
 
     @property
     def takes_strided_inputs(self) -> bool:
-        """Whether the kernel reads strided `v`/`a`/`b` (column views of the
-        fused projection and conv output) as they are, sparing a copy each."""
+        """Whether the kernel reads strided `q`/`k`/`v`/`a`/`b` (column views of
+        the fused projection and conv output) as they are; see
+        `GDNPrefillKernel.takes_strided_inputs`."""
         return self._kernel.takes_strided_inputs
 
     @abstractmethod

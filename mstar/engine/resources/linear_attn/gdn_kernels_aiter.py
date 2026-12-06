@@ -426,6 +426,9 @@ class AiterGDNKernels(GDNKernels):
         own check (``gdn_prepare_flydsl_supported``) declines a v of 2**31
         elements or more, whose counts its launch keeps in 32 bits, and runs
         its Triton prepare instead, which the captured chunked kernel refuses
+    # AITER's output stage (Triton, whichever prepare and hidden-state stages
+    # run) reads q and k as packed rows, a row stride of heads x K, and its
+    # Triton prepare and hidden-state stages read k that way
         (`AiterCapturedChunkedPrefill.run`). The heads are a rank's (the
         geometry is the sharded pool's): 524288 tokens at 32 value heads of 128
         on a rank. A bucket that long takes the sequential kernel."""
@@ -510,13 +513,6 @@ class AiterChunkedPrefill(GDNPrefillKernel):
         assert q.shape[0] == plan.real_tokens, (q.shape, plan.real_tokens)
         self._fresh.zero(state)
         g, beta = gdn_gates(a, b, a_log, dt_bias)
-        # AITER's output stage (Triton, whichever prepare and hidden-state
-        # stages run) reads q and k as packed rows, a row stride of heads x K,
-        # and its Triton prepare and hidden-state stages read k that way. The
-        # caller's L2 norm hands over copies;
-        # with qk_l2norm off they are still the projection's column views,
-        # and only those are copied here.
-        q, k = q.contiguous(), k.contiguous()
         # the token `plan` gave each zero-span row, past the real ones
         if plan.borrowed:
             q, k, v, g, beta = (

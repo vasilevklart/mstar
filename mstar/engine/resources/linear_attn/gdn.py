@@ -351,12 +351,11 @@ class GDNManager(LinearAttnManager):
         in_kernel = plan.qk_l2norm_in_kernel and (split is None or self._split_exchange == "ulysses")
         if self.config.qk_l2norm and not in_kernel:
             q, k = compiled(_l2norm_qk, dynamic_args=(0, 1))(q, k)
-        # a split projection gives column views; copy only for a kernel that
-        # needs them contiguous
+        # A split projection gives column views. A kernel that doesn't read them
+        # strided gets each packed, which costs nothing where it already is (q
+        # and k out of the L2 norm above).
         if not plan.takes_strided_inputs:
-            v = v.contiguous()
-            a = a.contiguous()
-            b = b.contiguous()
+            q, k, v, a, b = (t.contiguous() for t in (q, k, v, a, b))
         if split is None:
             return plan.run(q, k, v, a, b, state_layer, a_log, dt_bias)
         decode, prefill, _ = plan.halves if isinstance(plan, GDNMixedWrapper) else (None, plan, 0)
