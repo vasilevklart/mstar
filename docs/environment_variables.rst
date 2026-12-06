@@ -774,14 +774,15 @@ Worker scheduling
        master and the next step reads its input ids from it, so the worker
        routes the signal with no tensor (no per-request store, hold or
        cleanup per step). Only nodes that declare the read
-       (``DeviceLoopback``: the decode walks of Qwen3.5, Glimmer, Higgs Audio,
-       Qwen3-ASR, the Cosmos3 reasoner, Qwen3-Omni's text-only Thinker and Whisper, which also keeps its timestamp rule state in
-       the sampler's declared loop-back state; the other
-       ``SampledTokenDecoder`` nodes turn it off with
-       ``device_loopback = None``) and only when the sampler has graph
-       buffers; the sampler keeps the masters for those nodes alone, so a
-       node that takes its tokens on the host does not pay the eager-step
-       master write. ``0`` keeps every node on the per-request tensor path.
+       (``ARNodeSubmodule.device_loopback``, a ``DeviceLoopback``) take it,
+       and only when the sampler has graph buffers. Every
+       ``SampledTokenDecoder`` declares it for its decode walk unless it sets
+       ``device_loopback = None`` to take its token from the routed tensor;
+       another node declares its own, as Whisper does (it keeps its timestamp
+       rule state in its own ``decoder_state`` Value). The sampler keeps the
+       masters for those nodes alone, so a node that takes its tokens on the
+       host does not pay the eager-step master write. ``0`` keeps every node
+       on the per-request tensor path.
    * - ``MSTAR_INGRAPH_DECODE_ROPE``
      - config's ``knobs: ingraph_decode_rope``, else ``0``
      - A captured Qwen3.5 text prefill or mixed step builds its rotary tables
