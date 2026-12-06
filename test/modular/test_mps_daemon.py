@@ -47,8 +47,9 @@ def fake_control(tmp_path, monkeypatch):
 def launch(monkeypatch, fake_conductor):
     """``Conductor._launch_workers`` for two workers on GPU 0 of a deployment with
     ``mps: true``, on the platform given; returns the conductor. ``launch.started``
-    lists the ``(worker_id, env)`` of each worker started. A daemon the launch
-    started is stopped at teardown, even if the launch raised."""
+    lists the ``(worker_id, env)`` of each worker started, and ``launch.shutdown(c)``
+    runs the real ``Conductor.shutdown`` on it. A daemon the launch started is also
+    stopped at teardown, even if the launch or the test raised."""
     from mstar.conductor import conductor
 
     started = []
@@ -60,6 +61,12 @@ def launch(monkeypatch, fake_conductor):
 
         def start(self):
             started.append((self.kwargs["worker_id"], self.kwargs["env"]))
+
+        def is_alive(self):
+            return False  # start() only records the worker, so there is nothing to stop
+
+        def join(self, timeout=None):
+            pass
 
     class Daemon(MpsDaemon):
         def __init__(self, *args, **kwargs):
@@ -81,7 +88,12 @@ def launch(monkeypatch, fake_conductor):
         conductor.Conductor._launch_workers(spawner)
         return spawner
 
+    def shutdown(spawner):
+        spawner._stop_workers = lambda: conductor.Conductor._stop_workers(spawner)
+        conductor.Conductor.shutdown(spawner)
+
     run.started = started
+    run.shutdown = shutdown
     yield run
     for daemon in daemons:
         daemon.stop()
@@ -101,6 +113,8 @@ def test_rocm_runs_an_mps_config_without_a_daemon(launch, monkeypatch, caplog):
     assert spawner._mps is None
     assert launch.started == [("w0", None), ("w1", None)]
     assert len([r for r in caplog.records if "ROCm" in r.getMessage()]) == 1
+    launch.shutdown(spawner)
+    assert spawner._worker_processes == []
 
 
 def test_cuda_still_runs_the_workers_under_the_daemon(launch, fake_control):
@@ -108,6 +122,15 @@ def test_cuda_still_runs_the_workers_under_the_daemon(launch, fake_control):
     assert isinstance(spawner._mps, MpsDaemon)
     assert os.path.exists(os.path.join(spawner._mps.client_env["CUDA_MPS_PIPE_DIRECTORY"], "daemon"))
     assert launch.started == [("w0", spawner._mps.client_env), ("w1", spawner._mps.client_env)]
+
+
+def test_cuda_shutdown_stops_the_daemon_the_launch_started(launch, fake_control):
+    spawner = launch(CudaPlatform())
+    proc, directory = spawner._mps._proc, spawner._mps.directory
+    launch.shutdown(spawner)
+    assert spawner._worker_processes == []
+    assert proc.poll() == 0  # quit through the pipe, not killed by the fixture
+    assert not os.path.exists(directory)
 
 
 @pytest.mark.parametrize("platform", [XpuPlatform(), CpuPlatform()], ids=repr)
