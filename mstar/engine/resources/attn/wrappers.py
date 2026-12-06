@@ -35,30 +35,37 @@ logger = logging.getLogger(__name__)
 # (vLLM's fast_plan_decode over FlashInfer's fast_decode_plan, SGLang's
 # fast_prefill_plan) with FlashInfer pinned to one version, because the
 # direct call restates FlashInfer's planner arguments and per-plan state.
-# So it runs only on the versions here, which test_flashinfer_direct_plan.py
-# and test_attn_mixed_split.py have compared with ``plan()`` on a GPU; on any
-# other, a captured wrapper plans with ``plan()``. pyproject.toml pins the
-# same version.
-DIRECT_PLAN_FLASHINFER_VERSIONS = frozenset({"0.7.2"})
+# So it runs only on the one version checked for each platform here; on any
+# other, a captured wrapper plans with ``plan()``. NVIDIA's is the release
+# pyproject.toml pins. ROCm's is AMD's build the install docs name: its
+# prefill and decode planners take 0.7.2's arguments (the prefill module's,
+# which tensor-core decode also plans with, through
+# ``_plan_with_upstream_signature``), and its plan keeps the row count as a
+# view of the qo_indptr it was given (``_pin_row_count``). Before changing a
+# version, run on that platform's GPU test_flashinfer_direct_plan.py, which
+# compares the direct path with ``plan()``, and the captured mixed step's
+# replans: test_attn_mixed_split.py on NVIDIA, test/rocm/
+# test_attn_mixed_split_rocm.py on ROCm.
+DIRECT_PLAN_FLASHINFER_VERSIONS = {"cuda": "0.7.2", "rocm": "0.6.18+amd.2"}
 
 
 @functools.cache
 def _direct_plan_supported() -> bool:
     import flashinfer
 
+    rocm = current_platform.is_rocm()
+    checked = DIRECT_PLAN_FLASHINFER_VERSIONS["rocm" if rocm else "cuda"]
     # a stand-in module (CPU tests) has no version: not a checked one
     version = getattr(flashinfer, "__version__", None)
-    if version in DIRECT_PLAN_FLASHINFER_VERSIONS:
+    if version == checked:
         return True
-    checked = ", ".join(sorted(DIRECT_PLAN_FLASHINFER_VERSIONS))
     logger.warning(
-        "FlashInfer %s is not a version the attention wrappers' direct planner calls were "
+        "FlashInfer %s is not the version the attention wrappers' direct planner calls were "
         "checked against (%s), so captured wrappers plan with FlashInfer's plan(), which is "
-        "slower. Install the pinned version (pip install flashinfer-python==%s) to use them.",
-        version, checked, max(
-            DIRECT_PLAN_FLASHINFER_VERSIONS,
-            key=lambda v: tuple(int(p) for p in v.split(".") if p.isdigit()),
-        ),
+        "slower. Install %s to use them.",
+        version, checked,
+        f"AMD's FlashInfer v{checked} (installation docs)" if rocm
+        else f"the pinned version (pip install flashinfer-python=={checked})",
     )
     return False
 
@@ -264,8 +271,9 @@ class FlashInferPrefillWrapper(PagedKernel):
         # page-locked staging for an inline plan's host arrays (`_stage_pinned`)
         self._pinned: dict[str, torch.Tensor] = {}
         self._pinned_done = None
-        # set by the first staged plan when ``_plan_direct`` may take the later
-        # ones, for the (dtype, causal) it was built for
+        # set by a staged full plan when ``_plan_direct`` may take the later
+        # ones, for the (dtype, causal, window) it was built for; any other full
+        # plan drops them (``_plan_full``)
         self._planner_args: list | None = None
         self._planner_key = None
 
@@ -347,11 +355,9 @@ class FlashInferPrefillWrapper(PagedKernel):
             finally:
                 # also on a raise: copies already issued still read the pinned buffers
                 self._pinned_done.record()
-            self._pin_row_count()
             return
         self.dtype = dtype
-        self._workspace.plan(
-            self.attn_wrapper.plan,
+        self._plan_full(
             qo_indptr=qo_indptr,
             paged_kv_indptr=paged_kv_indptr,
             paged_kv_indices=paged_kv_indices,
@@ -367,7 +373,6 @@ class FlashInferPrefillWrapper(PagedKernel):
             seq_lens=kv_lens,
             window_left=window_left,
         )
-        self._pin_row_count()
 
         # Allow the qo_indptr to be accessible by BatchedCacheManager.get_qo_indptr_buf,
         # even if we're not in a cuda graph
@@ -376,6 +381,24 @@ class FlashInferPrefillWrapper(PagedKernel):
             if qo_indptr.device.type != "cuda":
                 qo_indptr = qo_indptr.to(self.device, non_blocking=True)
             self._qo_indptr_buf = qo_indptr
+
+    def _plan_full(self, **kwargs) -> None:
+        """FlashInfer's own ``plan``. It rewrites the wrapper state the direct
+        planner's arguments restate (``_causal`` for one, which ``run`` reads),
+        so those are dropped first and rebuilt only off a plan that succeeded."""
+        w = self.attn_wrapper
+        self._planner_args = self._planner_key = None
+        rows = getattr(w, "_max_total_num_rows", None)
+        try:
+            self._workspace.plan(w.plan, **kwargs)
+        except Exception:
+            if rows is None and getattr(w, "_max_total_num_rows", None) is not None:
+                # FlashInfer keeps a first plan's row count before checking its
+                # batch size (both builds): a failed first plan leaves it unset
+                # for the next one
+                w._max_total_num_rows = None
+            raise
+        self._pin_row_count()
 
     def _pin_row_count(self) -> None:
         # AMD's FlashInfer keeps a captured wrapper's row count as a view of the
@@ -401,8 +424,9 @@ class FlashInferPrefillWrapper(PagedKernel):
             )
             return
         self._paged_kv_indices_buf[:n].copy_(paged_kv_indices, non_blocking=True)
-        self._workspace.plan(
-            self.attn_wrapper.plan,
+        # pins the row count before the planner arguments take it: AMD's build keeps it as a
+        # view of the staging buffer, which every plan rewrites
+        self._plan_full(
             qo_indptr=qo_indptr,
             paged_kv_indptr=paged_kv_indptr,
             paged_kv_indices=self._paged_kv_indices_buf[:n],
@@ -451,7 +475,8 @@ class FlashInferPrefillWrapper(PagedKernel):
         """What FlashInfer's ``plan`` does per step on the path
         ``_direct_planner_args`` checked: its checks, the four index copies
         into the captured buffers, the per-step lengths it keeps, then its
-        planner. Not its ``_kv_lens_buffer`` copy, which fa2/fa3 do not read."""
+        planner. Not its ``_kv_lens_buffer`` copy, which fa2/fa3 do not read
+        (nor does AMD's fa2 paged run, which takes it and drops it)."""
         w = self.attn_wrapper
         n = indices.shape[0]
         qo = qo_indptr.numpy()
@@ -466,7 +491,9 @@ class FlashInferPrefillWrapper(PagedKernel):
         w._paged_kv_indptr_buf.copy_(kv_indptr, non_blocking=True)
         w._paged_kv_last_page_len_buf.copy_(last_page_len, non_blocking=True)
         w._paged_kv_indices_buf[:n].copy_(indices, non_blocking=True)
-        w._qo_indptr_last = total
+        # FlashInfer 0.7.2's plan keeps the step's row count; AMD's build has no such state
+        if hasattr(w, "_qo_indptr_last"):
+            w._qo_indptr_last = total
         w._max_q_len = int((qo[1:] - qo[:-1]).max())
         w._max_kv_len = int(kv_lens.numpy().max())
         args = self._planner_args
@@ -552,10 +579,12 @@ class FlashInferDecodeWrapper(PagedKernel):
         self.head_dim = head_dim
         self.page_size = page_size
         self.dtype = None
-        # set by the first plan when ``_plan_direct`` may take the later ones,
-        # with where in them the per-step indptr and lengths go
+        # set by a full plan when ``_plan_direct`` may take the later ones, with
+        # where in them the per-step indptr and lengths go, and the indptr dtype
+        # FlashInfer built the planner for; every full plan drops them first
         self._planner_args: list | None = None
         self._planner_slots: tuple[int, int | None] = (4, 5)
+        self._planner_index_dtype: torch.dtype | None = None
         self._workspace = workspace_buffer
 
         import flashinfer
@@ -627,14 +656,17 @@ class FlashInferDecodeWrapper(PagedKernel):
             paged_kv_indices = self._paged_kv_indices_buf[:n]
 
         if (
-            self._planner_args is not None and dtype is self.dtype and kv_lens is not None
-            and window_left == -1
-            # the planner reads host int32 by raw pointer; plan() converts anything else
-            and kv_lens.dtype == torch.int32 and kv_lens.device.type == "cpu"
+            self._planner_args is not None and dtype is self.dtype and window_left == -1
+            # plan() takes any other: it copies the lengths to the host and builds a planner
+            # for the indptr's dtype
+            and self._planner_takes(paged_kv_indptr, kv_lens)
         ):
             self._plan_direct(paged_kv_indptr, paged_kv_indices, paged_kv_last_page_len, kv_lens)
             return
 
+        # a full plan rewrites the state the planner arguments restate (``_window_left`` for
+        # one, which run reads): they are rebuilt below only off a plan that succeeded
+        self._planner_args = None
         if self.enable_nvtx:
             from mstar.utils.profiler import range_pop, range_push
 
@@ -663,6 +695,7 @@ class FlashInferDecodeWrapper(PagedKernel):
         self.dtype = dtype
         if self.accelerator_graph and kv_lens is not None:
             self._planner_args = self._direct_planner_args(n_req)
+            self._planner_index_dtype = paged_kv_indptr.dtype
 
     @property
     def lengths_move(self) -> bool:
@@ -672,6 +705,16 @@ class FlashInferDecodeWrapper(PagedKernel):
         fixes only pages and chunks. The CUDA-core kernel's chunk size underflows
         on a chunk past the row's end."""
         return _decode_direct_variant(self.attn_wrapper) == _TENSOR_CORE_DECODE
+
+    def _planner_takes(self, indptr: torch.Tensor, kv_lens: torch.Tensor | None) -> bool:
+        """Whether the direct path can hand the planner these as they are. It
+        reads the indptr by raw pointer on the host, as the index type
+        FlashInfer built it for; the lengths, which it doesn't read, go as
+        plan() passes them, host int32, so the arguments are plan()'s own."""
+        return (
+            kv_lens is not None and kv_lens.dtype == torch.int32 and kv_lens.device.type == "cpu"
+            and indptr.dtype == self._planner_index_dtype and indptr.device.type == "cpu"
+        )
 
     def _direct_planner_args(self, n_req: int) -> list | None:
         """FlashInfer's planner arguments for this wrapper, fixed but for the
@@ -734,16 +777,27 @@ class FlashInferDecodeWrapper(PagedKernel):
         """Whether a resident step can fill this wrapper's paged arrays in its
         graph (``gather_resident``) and leave the host only the schedule:
         ``plan_schedule`` stands for a full plan once the first plan took the
-        path ``_plan_direct`` reproduces."""
-        return self._planner_args is not None
+        path ``_plan_direct`` reproduces. Not on ROCm: AMD's build plans
+        directly, but resident steps (and the repeats that need them) are
+        unchecked there."""
+        return self._planner_args is not None and not current_platform.is_rocm()
 
     def plan_schedule(self, indptr: torch.Tensor, kv_lens: torch.Tensor) -> None:
         """FlashInfer's planner alone, from the host indptr and lengths, for a
         captured wrapper whose paged arrays its graph writes (``gather_resident``)."""
         w = self.attn_wrapper
+        args = self._planner_args
+        if args is None:
+            raise RuntimeError("a schedule-only plan needs a full plan on the direct path first; "
+                               "this wrapper's last full plan failed or left it")
+        if not self._planner_takes(indptr, kv_lens):
+            lens = "no lengths" if kv_lens is None else f"{kv_lens.dtype} lengths on {kv_lens.device}"
+            raise ValueError(
+                f"a schedule-only plan takes host int32 lengths and a host {self._planner_index_dtype} indptr, "
+                f"got {lens} and a {indptr.dtype} indptr on {indptr.device}"
+            )
         if int(indptr[-1]) > w._paged_kv_indices_buf.shape[0]:
             raise ValueError("more page indices than the captured buffer holds")
-        args = self._planner_args
         at_indptr, at_lens = self._planner_slots
         args[at_indptr] = indptr
         if at_lens is not None:

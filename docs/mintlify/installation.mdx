@@ -128,11 +128,11 @@ The [AMD backend](/hardware#amd) is still being built, so use current main in a 
 printf '%s\n' 'flashinfer-python; sys_platform == "never"' > rocm-overrides.txt
 uv pip install --overrides rocm-overrides.txt -e '.[bagel]'
 git clone --branch 'v0.6.18+amd.2' https://github.com/ROCm/flashinfer.git amd-flashinfer
-SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER=0.6.18+amd.2 uv pip install ./amd-flashinfer
+uv pip install ./amd-flashinfer
 python -c 'import aiter; import flashinfer.rocm'
 ```
 
-Then build the two [Rust components](#install-from-source) in the same environment. Pass the overrides file again whenever you change extras. The AMD fork compiles its HIP kernels with `hipcc` the first time they run, and caches them in `~/.cache/flashinfer`.
+Then build the two [Rust components](#install-from-source) in the same environment. Pass the overrides file again whenever you change extras. The AMD fork compiles its HIP kernels with `hipcc` the first time they run, and caches them in `~/.cache/flashinfer`. Use the `v0.6.18+amd.2` tag: M* plans captured attention faster on it, and on another tag it falls back to FlashInfer's own planner with a warning.
 
 <Accordion title="Which attention steps need AMD FlashInfer">
 AITER runs paged, cross and ragged attention for the cases it supports. AMD FlashInfer is needed for power-of-two page sizes up to 64, windowed or scaled paged attention, context parallelism and sequence-parallel split steps. Non-causal multi-query paged steps and block-causal ragged attention may need it too. If they do, you'll see it at warmup or on the first request that uses them.

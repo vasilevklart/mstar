@@ -2,7 +2,8 @@
 must leave the wrapper as FlashInfer's own plan does and attend the same.
 
 These are what checks a FlashInfer version for the direct path: run them on
-a GPU before adding a version to ``DIRECT_PLAN_FLASHINFER_VERSIONS``."""
+the platform's GPU before changing its version in
+``DIRECT_PLAN_FLASHINFER_VERSIONS``."""
 
 from __future__ import annotations
 
@@ -14,11 +15,49 @@ pytest.importorskip("flashinfer")
 if not torch.cuda.is_available():
     pytest.skip("needs CUDA", allow_module_level=True)
 
+from test_ragged_attention_cpu import _assert_same_planner_args  # noqa: E402
+
 from mstar.engine.resources.attn import wrappers  # noqa: E402
 from mstar.engine.resources.attn.workspace import Workspace  # noqa: E402
 from mstar.engine.resources.attn.wrappers import FlashInferDecodeWrapper  # noqa: E402
+from mstar.platforms import current_platform  # noqa: E402
 
 PAGE, BS, QO, KV, HD, PAGES = 16, 8, 8, 2, 128, 512
+
+_WORKSPACES = ("_float_workspace_buffer", "_int_workspace_buffer", "_pin_memory_int_workspace_buffer")
+
+
+def _record_planner(monkeypatch, full, direct):
+    """From here on, each call FlashInfer's planner gets from the two wrappers,
+    as the planner took it: tensors copied, each wrapper's workspaces by name."""
+    a, b = full.attn_wrapper, direct.attn_wrapper
+    module = a._cached_module
+    assert b._cached_module is module, "both wrappers plan with one FlashInfer module"
+    names = {id(getattr(w, n)): n for w in (a, b) for n in _WORKSPACES}
+    calls, plan = [], module.plan
+
+    def record(*args):
+        calls.append(tuple(names.get(id(x)) or (x.clone() if isinstance(x, torch.Tensor) else x) for x in args))
+        return plan(*args)
+
+    monkeypatch.setattr(module, "plan", record)
+    return calls
+
+
+def _full_plans(monkeypatch, wrapper):
+    """From here on, one entry per call of the wrapper's FlashInfer ``plan()``."""
+    calls, plan = [], wrapper.attn_wrapper.plan
+    monkeypatch.setattr(wrapper.attn_wrapper, "plan", lambda *a, **k: calls.append(1) or plan(*a, **k))
+    return calls
+
+
+def _check_direct_step(calls, direct_full_plans):
+    """One step after the first: the full wrapper's planner call, then the
+    direct one's, which went around plan()."""
+    assert not direct_full_plans, "a captured wrapper's later plans skip FlashInfer's plan()"
+    assert len(calls) == 2, f"{len(calls)} planner calls in a step, not one per wrapper"
+    _assert_same_planner_args(*calls)
+    calls.clear()
 
 
 def _wrapper(use_tensor_cores=True, qo=QO, kv=KV, backend="auto"):
@@ -43,13 +82,15 @@ def _batch(rng):
 
 @pytest.mark.parametrize("use_tensor_cores,qo,kv,backend", [
     (True, QO, KV, "auto"),
+    # a GQA group of 6, which ROCm decodes on tensor cores (`flashinfer_kwargs`)
+    (True, 12, KV, "auto"),
     # CUDA-core decode: GQA, and MHA (Whisper), which keeps it for its kernel,
     # under "auto" and under "fa2" (a model that picks fa2 for its prefills)
     (False, QO, KV, "auto"),
     (False, QO, QO, "auto"),
     (False, QO, QO, "fa2"),
 ])
-def test_direct_plan_matches_flashinfer_plan(use_tensor_cores, qo, kv, backend):
+def test_direct_plan_matches_flashinfer_plan(monkeypatch, use_tensor_cores, qo, kv, backend):
     rng = np.random.default_rng(0)
     full = _wrapper(use_tensor_cores, qo, kv, backend)
     direct = _wrapper(use_tensor_cores, qo, kv, backend)
@@ -61,6 +102,9 @@ def test_direct_plan_matches_flashinfer_plan(use_tensor_cores, qo, kv, backend):
         direct.plan(dtype=torch.bfloat16, **batch)
         if step == 0:
             assert direct._planner_args is not None, "this configuration should take the direct path"
+            calls, direct_full_plans = _record_planner(monkeypatch, full, direct), _full_plans(monkeypatch, direct)
+        else:
+            _check_direct_step(calls, direct_full_plans)
         a, b = full.attn_wrapper, direct.attn_wrapper
         assert list(a._plan_info) == list(b._plan_info)
         for name in ("_paged_kv_indptr_buf", "_paged_kv_last_page_len_buf"):
@@ -106,25 +150,49 @@ def _prefill_batch(rng, short=False):
     )
 
 
-# fa2 is what "auto" resolves to before Hopper; it takes four more planner arguments than fa3
-@pytest.mark.parametrize("backend", ["auto", "fa2"])
-def test_prefill_direct_plan_matches_flashinfer_plan(backend):
+def _skip_unless_backend_runs(backend):
+    if backend == "fa3" and (current_platform.is_rocm() or torch.cuda.get_device_capability()[0] != 9):
+        pytest.skip("fa3 runs on Hopper only")
+
+
+# fa2 is what "auto" resolves to before Hopper; it takes four more planner arguments than fa3,
+# which is checked by name on Hopper, whatever "auto" resolves to there. AMD's build resolves
+# "auto" to AITER, which has no planner to call directly, or to fa2 where AITER can't run the
+# step; M* pins fa2 there (`flashinfer_kwargs`). Non-causal is pi05's and cross attention's
+# prefill. Every other step is shorter than the captured rows, which a plan for the step's own
+# rows would partition differently (`_pin_row_count`).
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("backend", ["auto", "fa2", "fa3"])
+def test_prefill_direct_plan_matches_flashinfer_plan(monkeypatch, backend, causal):
+    _skip_unless_backend_runs(backend)
     rng = np.random.default_rng(1)
     full, direct = _prefill_wrapper(backend), _prefill_wrapper(backend)
     cache = torch.randn(PAGES, 2, PAGE, KV, HD, dtype=torch.bfloat16, device="cuda")
     for step in range(12):
         batch = _prefill_batch(rng, short=step % 2 == 1)
         full._planner_key = None  # forget the direct planner: a full FlashInfer plan
-        full.plan(causal=True, dtype=torch.bfloat16, **batch)
-        direct.plan(causal=True, dtype=torch.bfloat16, **batch)
+        full.plan(causal=causal, dtype=torch.bfloat16, **batch)
+        direct.plan(causal=causal, dtype=torch.bfloat16, **batch)
         if step == 0:
-            assert direct._planner_args is not None, "this configuration should take the direct path"
+            resolved = direct.attn_wrapper._backend
+            assert backend in ("auto", resolved), f"{backend!r} resolved to {resolved!r}"
+            assert (direct._planner_args is not None) == (resolved in ("fa2", "fa3")), (
+                f"{backend!r} resolved to {resolved!r}: the direct path is fa2's and fa3's"
+            )
+            if not current_platform.is_rocm():
+                assert resolved in ("fa2", "fa3"), f"{backend!r} resolved to {resolved!r}: no direct path on CUDA"
+            elif direct._planner_args is None:
+                pytest.skip(f"{backend!r} resolved to {resolved!r}: no planner to call directly")
+            calls, direct_full_plans = _record_planner(monkeypatch, full, direct), _full_plans(monkeypatch, direct)
+        else:
+            _check_direct_step(calls, direct_full_plans)
         a, b = full.attn_wrapper, direct.attn_wrapper
         assert list(a._plan_info) == list(b._plan_info)
         for name in ("_qo_indptr_buf", "_paged_kv_indptr_buf", "_paged_kv_last_page_len_buf"):
             assert torch.equal(getattr(a, name), getattr(b, name)), name
-        for name in ("_qo_indptr_last", "_max_q_len", "_max_kv_len"):
-            assert getattr(a, name) == getattr(b, name), name
+        # the per-step state FlashInfer's plan keeps (AMD's build keeps no ``_qo_indptr_last``)
+        assert getattr(a, "_qo_indptr_last", None) == getattr(b, "_qo_indptr_last", None)
+        assert (a._max_q_len, a._max_kv_len) == (b._max_q_len, b._max_kv_len)
         n = batch["paged_kv_indices"].shape[0]
         assert torch.equal(a._paged_kv_indices_buf[:n], b._paged_kv_indices_buf[:n])
         # eager run takes exactly the step's rows (a replay runs the bucket's)
@@ -132,8 +200,26 @@ def test_prefill_direct_plan_matches_flashinfer_plan(backend):
         assert torch.equal(full.run(q, cache), direct.run(q, cache))
 
 
+@pytest.mark.parametrize("backend", ["fa2", "fa3"])
+def test_a_full_plan_drops_the_direct_planner(backend):
+    """A captured wrapper planned causally on host indices, then without a
+    mask on device ones (which plan() takes), then causally again attends as a
+    causal full plan does: the direct planner restating its first plan would
+    leave ``run`` unmasked, each query seeing the tokens after it."""
+    _skip_unless_backend_runs(backend)
+    batch = _prefill_batch(np.random.default_rng(2))
+    wrapper, reference = _prefill_wrapper(backend), _prefill_wrapper(backend)
+    on_device = {**batch, "paged_kv_indices": batch["paged_kv_indices"].cuda()}
+    for causal, step in ((True, batch), (True, batch), (False, on_device), (True, batch)):
+        wrapper.plan(causal=causal, dtype=torch.bfloat16, **step)
+    reference.plan(causal=True, dtype=torch.bfloat16, **batch)
+    cache = torch.randn(PAGES, 2, PAGE, KV, HD, dtype=torch.bfloat16, device="cuda")
+    q = torch.randn(TOKENS, QO, HD, dtype=torch.bfloat16, device="cuda")
+    assert torch.equal(wrapper.run(q, cache), reference.run(q, cache))
+
+
 def test_an_unchecked_flashinfer_version_plans_with_flashinfer(monkeypatch):
-    monkeypatch.setattr(wrappers, "DIRECT_PLAN_FLASHINFER_VERSIONS", frozenset({"0.0.0"}))
+    monkeypatch.setattr(wrappers, "DIRECT_PLAN_FLASHINFER_VERSIONS", {"cuda": "0.0.0", "rocm": "0.0.0"})
     wrappers._direct_plan_supported.cache_clear()
     try:
         w = _wrapper()
@@ -144,20 +230,22 @@ def test_an_unchecked_flashinfer_version_plans_with_flashinfer(monkeypatch):
         wrappers._direct_plan_supported.cache_clear()
 
 
-def test_direct_plan_only_takes_host_int32_lengths(monkeypatch):
-    """The planner reads ``kv_lens`` by raw pointer as host int32; any other
-    lengths go through ``plan()``, which converts them. Any FlashInfer version:
-    the direct planner is stubbed, only the gate is under test."""
+def test_direct_plan_only_takes_host_lengths_and_indptr(monkeypatch):
+    """The planner reads ``kv_lens`` and the indptr by raw pointer on the host,
+    the lengths as int32; any others go through ``plan()``, which copies and
+    converts them. Any FlashInfer version: the direct planner is stubbed, only
+    the gate is under test."""
     wrapper = _wrapper()
     batch = _batch(np.random.default_rng(0))
-    wrapper.plan(dtype=torch.bfloat16, **batch)  # sets the dtype the gate compares
+    wrapper.plan(dtype=torch.bfloat16, **batch)  # sets the dtypes the gate compares
     calls = []
     monkeypatch.setattr(wrapper, "_plan_direct", lambda *a: calls.append(a[-1]))
-    lens = batch["kv_lens"]
-    for kv_lens, direct in (
-        (lens, True), (lens.long(), False), (lens.cuda(), False),
+    lens, indptr = batch["kv_lens"], batch["paged_kv_indptr"]
+    for change, direct in (
+        ({}, True), ({"kv_lens": lens.long()}, False), ({"kv_lens": lens.cuda()}, False),
+        ({"paged_kv_indptr": indptr.cuda()}, False),
     ):
         calls.clear()
         wrapper._planner_args = []  # as if the first plan resolved to the direct path
-        wrapper.plan(dtype=torch.bfloat16, **{**batch, "kv_lens": kv_lens})
-        assert bool(calls) == direct, (kv_lens.dtype, kv_lens.device)
+        wrapper.plan(dtype=torch.bfloat16, **{**batch, **change})
+        assert bool(calls) == direct, change
