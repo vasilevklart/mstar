@@ -4,10 +4,11 @@
 //! behind the bridge; the reply comes back through [`glm_reply::ReplyParser`].
 //!
 //! `tool_choice` is `"auto"` (default), `"none"` (the tools stay out of the
-//! prompt), `"required"` over one tool or a named function. With no grammar,
-//! the prompt forces the call: it ends in `<tool_call>` and the name.
-//! `"required"` over several tools is a 400, since the model would name the
-//! function and could name one not offered. The call opens the reply, so a
+//! prompt), `"required"` or a named function. With no grammar, the prompt
+//! forces the call: it ends in `<tool_call>` and the name, of the named
+//! function or of the one tool offered. `"required"` over several tools ends
+//! it in `<tool_call>` alone, and the model names the function: a name not
+//! offered stays text, as under `"auto"`. The call opens the reply, so a
 //! forced call does not reason, and `enable_thinking` with it is a 400.
 //! `parallel_tool_calls: false` ends the request at the end of its first call,
 //! as does a named function: it is the one call asked for.
@@ -54,12 +55,6 @@ pub fn template_facts() -> &'static TemplateFacts {
     facts().as_ref().expect("checked at startup (GlmChat::check_startup)")
 }
 
-/// Without a grammar the prompt can open a call but not hold its name to the
-/// tools offered: a name the model made up would come back as text with a 200,
-/// to a request that required a call (`_REQUIRED_OVER_SEVERAL`).
-const REQUIRED_OVER_SEVERAL: &str = "tool_choice 'required' takes one tool, since the model would name \
-    the function and could name one not offered; name it in tool_choice, or use 'auto'";
-
 /// GLM-5.2 and GLM-5.3: chat with roles, tools and reasoning.
 pub struct GlmChat;
 
@@ -67,7 +62,9 @@ pub struct GlmChat;
 struct Options {
     tools: Option<Value>,
     template_kwargs: Map<String, Value>,
-    /// The function a forced `tool_choice` opens the reply's call to.
+    /// The function a forced `tool_choice` opens the reply's call to: empty when
+    /// the call opens without a name, which the model writes (`"required"` over
+    /// several tools).
     forced: Option<String>,
 }
 
@@ -316,10 +313,11 @@ fn options(mk: &mut Map<String, Value>) -> Result<Options, String> {
             ));
         }
         let name = if required {
-            if names.len() > 1 {
-                return Err(REQUIRED_OVER_SEVERAL.to_string());
+            // one tool is the call's; over several the model names it, from what the prompt lists
+            match names.as_slice() {
+                [one] => one.clone(),
+                _ => String::new(),
             }
-            names[0].clone()
         } else {
             let function = choice
                 .get("function")
@@ -543,4 +541,58 @@ fn call_for_template(call: &Value) -> Result<Value, String> {
     let mut obj = obj.clone();
     obj.insert("function".to_string(), Value::Object(function));
     Ok(Value::Object(obj))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reply::Delta;
+    use serde_json::json;
+
+    fn chat(fields: Value) -> ChatCompletionRequest {
+        let mut body = json!({"messages": [{"role": "user", "content": "weather in Paris?"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        serde_json::from_value(body).unwrap()
+    }
+
+    /// The text, and each call's name, the reply makes through the request's parser.
+    fn read(req: &ChatCompletionRequest, reply: &str) -> (String, Vec<String>) {
+        let mut p = GlmChat.output_parser(req).unwrap().unwrap();
+        let (mut text, mut names) = (String::new(), Vec::new());
+        for d in p.feed(reply).into_iter().chain(p.finish()) {
+            match d {
+                Delta::Content(t) | Delta::Reasoning(t) => text.push_str(&t),
+                Delta::Call { head: Some(head), .. } => names.push(head.name),
+                _ => {}
+            }
+        }
+        (text, names)
+    }
+
+    #[test]
+    fn required_over_several_tools_opens_a_call_the_model_names() {
+        let tool = |name: &str| json!({"type": "function", "function": {"name": name, "parameters": {
+            "type": "object", "properties": {"city": {"type": "string"}}}}});
+        let req = chat(json!({"tools": [tool("get_weather"), tool("get_time")], "tool_choice": "required"}));
+        let mk = GlmChat.chat_args(&req, Path::new("/unused"), false).unwrap().model_kwargs;
+        // the call opens without a name, in a turn that does not reason
+        assert_eq!(mk["reply_prefix"], "<tool_call>");
+        assert_eq!(mk["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(mk["tools"].as_array().unwrap().len(), 2);
+        let args = "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
+        assert_eq!(
+            read(&req, &format!("get_time{args}\n<tool_call>get_weather{args}")),
+            (String::new(), vec!["get_time".to_string(), "get_weather".to_string()])
+        );
+        // a name not offered stays text, as under auto
+        let (text, names) = read(&req, &format!("rm_rf{args}"));
+        assert!(names.is_empty() && text.starts_with("<tool_call>rm_rf<arg_key>"), "{text}");
+        // over one tool, the prompt names it
+        let one = chat(json!({"tools": [tool("get_weather")], "tool_choice": "required"}));
+        let mk = GlmChat.chat_args(&one, Path::new("/unused"), false).unwrap().model_kwargs;
+        assert_eq!(mk["reply_prefix"], "<tool_call>get_weather");
+        assert_eq!(read(&one, args), (String::new(), vec!["get_weather".to_string()]));
+    }
 }

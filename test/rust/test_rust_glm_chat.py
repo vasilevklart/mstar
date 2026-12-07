@@ -400,6 +400,11 @@ REPLY_CASES = {
     "tool-call": ("glm52", {"tools": [WEATHER]}, "I need the weather.</think>\n" + CALL, "stop", False),
     "two-calls": ("glm5_next", {"tools": [WEATHER, TIME]}, "Plan</think>\n" + CALL + "\n" + TIME_CALL, "stop", False),
     "forced-one": ("glm52", {"tools": [WEATHER], "tool_choice": "required"}, ARGS, "stop", False),
+    # over several tools the prompt opens the call and the model names it; a name not offered stays text
+    "required-of-two": ("glm5_next", {"tools": [WEATHER, TIME], "tool_choice": "required"},
+                        "get_time</tool_call>\n<tool_call>get_weather" + ARGS, "stop", False),
+    "required-of-two-unoffered": ("glm52", {"tools": [WEATHER, TIME], "tool_choice": "required"},
+                                  UNOFFERED.removeprefix("ok</think><tool_call>"), "stop", False),
     # a named function's call is the reply, which ends with it
     "forced-named": ("glm5_next", {"tools": [WEATHER, TIME], "tool_choice": {
         "type": "function", "function": {"name": "get_weather"}}}, ARGS, "stop", True),

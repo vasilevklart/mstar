@@ -115,6 +115,11 @@ STRUCTURED = [
     ("weather", "ok</think>Let me check. <tool_call>"),
     ("weather", "_hourly<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"),
     ("weather", "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"),
+    # a call opened without a name ("required" over several tools): the model names it, one offered or not
+    ("weather", "get_weather_hourly</tool_call>"),
+    ("weather", "\nget_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>\n"
+                "<tool_call>get_weather_hourly</tool_call>"),
+    ("weather", "rm_rf<arg_key>path</arg_key><arg_value>/</arg_value></tool_call>"),
     ("edit", 'plan</think>Sure. <tool_call>edit<arg_key>old</arg_key><arg_value>if a < b and "q" in s:\n\treturn \\x'
              '</arg_value><arg_key>new</arg_key><arg_value>é√ 😀 </arg_valu </arg_value></tool_call>'),
     ("edit", 'plan</think><tool_call>edit<arg_key>line</arg_key><arg_value>3.0</arg_value><arg_key>opts</arg_key>'
@@ -151,11 +156,12 @@ def parsed(text: str, tools: str | None, thinking: bool, forced: str | None, sin
     """What ``GlmReplyParser`` makes of the whole reply ``text`` under these settings: its
     reasoning, content, and calls as [name, arguments], its finish reason and whether it
     ended the reply. ``forced`` is the function the prompt opened a call to, which the chat
-    route takes only from the tools offered, and holds the parser to."""
+    route takes only from the tools offered, and holds the parser to; ``""`` opened it
+    without a name, which the model writes."""
     from mstar.api_server.openai import glm_chat
 
     params = glm_chat.tool_parameters(TOOL_SETS[tools]) if tools else None
-    if forced is not None:
+    if forced:
         params = {forced: params[forced]}
     p = glm_chat.GlmReplyParser(thinking=thinking, tools=params, forced_call=forced, single_call=single_call)
     deltas = [*p.feed(text), *p.finish()]
@@ -253,7 +259,7 @@ def cases() -> list[dict]:
     """The reference's cases, in order."""
     out = []
     for tools, text in STRUCTURED:
-        for forced in (None, "get_weather") if tools == "weather" else (None,):
+        for forced in (None, "get_weather", "") if tools == "weather" else (None,):
             for thinking in (True, False):
                 out.append({"tools": tools, "thinking": thinking, "forced_call": forced, "single_call": False,
                             "text": text, **parsed(text, tools, thinking, forced, False)})

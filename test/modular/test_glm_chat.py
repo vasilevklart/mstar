@@ -623,6 +623,9 @@ ARGS = "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
     ("glm5_next", "required", [WEATHER], "</think><tool_call>get_weather", None, ARGS),
     ("glm5_next", {"type": "function", "function": {"name": "get_weather"}}, [WEATHER, TIME],
      "</think><tool_call>get_weather", None, ARGS),
+    # over several tools the call opens without a name, and the model writes it
+    ("glm52", "required", [TIME, WEATHER], "<tool_call>", False, "get_weather" + ARGS),
+    ("glm5_next", "required", [TIME, WEATHER], "</think><tool_call>", None, "\nget_weather" + ARGS),
 ])
 def test_a_forced_tool_choice_opens_the_call_in_the_prompt(model, choice, tools, prefix, thinking, reply, tmp_path):
     adapter = adapters.get_adapter(model)
@@ -662,14 +665,20 @@ def test_a_named_function_is_the_replys_one_call(model):
 
 
 @pytest.mark.parametrize("model", ["glm52", "glm5_next"])
-def test_required_over_several_tools_is_refused(model, tmp_path):
-    """The prompt can open a call but not hold its name to the tools offered: a name the model made up would be
-    text with a 200, to a request that required a call."""
+def test_required_over_several_tools_leaves_the_name_to_the_model(model, tmp_path):
+    """The prompt opens the call and the model names any tool offered, in as many calls as it makes; a name not
+    offered stays text where it was written, as under ``auto``."""
     adapter = adapters.get_adapter(model)
     req = _chat(tools=[WEATHER, TIME], tool_choice="required")
-    for build in (lambda: adapter.chat_to_request(req, tmp_path, LIMITS), lambda: adapter.make_output_parser(req)):
-        with pytest.raises(ValueError, match="'required' takes one tool"):
-            build()
+    assert adapter.chat_to_request(req, tmp_path, LIMITS).model_kwargs["reply_prefix"].endswith("<tool_call>")
+    p = adapter.make_output_parser(req)
+    msg = _message(p, "get_time</tool_call>\n<tool_call>get_weather" + ARGS)
+    assert [c["function"]["name"] for c in msg["tool_calls"]] == ["get_time", "get_weather"]
+    assert msg["content"] is None and p.finish_reason == "tool_calls"
+    p = adapter.make_output_parser(req)
+    msg = _message(p, "rm_rf<arg_key>path</arg_key><arg_value>/</arg_value></tool_call>")
+    assert not msg.get("tool_calls") and p.finish_reason == "stop"
+    assert msg["content"] == "<tool_call>rm_rf<arg_key>path</arg_key><arg_value>/</arg_value></tool_call>"
 
 
 class _RecordingTokenizer:

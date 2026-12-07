@@ -1829,22 +1829,17 @@ class TextChatAdapter(OpenAIAdapter):
         return stops
 
 
-# Without a grammar the prompt can open a call but not hold its name to the tools offered: a name the
-# model made up would come back as text with a 200, to a request that required a call.
-_REQUIRED_OVER_SEVERAL = ("tool_choice 'required' takes one tool, since the model would name the function and "
-                          "could name one not offered; name it in tool_choice, or use 'auto'")
-
-
 class GlmChatAdapter(TextChatAdapter):
     """GLM-5.2 / GLM-5.3: the messages with their roles, and ``tools``, go to
     the checkpoint's chat template; the reply comes back with
     ``reasoning_content`` and ``tool_calls`` split out (see ``glm_chat``).
 
     ``tool_choice`` is ``"auto"`` (default), ``"none"`` (the tools stay out of
-    the prompt), ``"required"`` over one tool or a named function. With no
-    grammar, the prompt forces the call: it ends in ``<tool_call>`` and the
-    name. ``"required"`` over several tools is a 400, since the model would
-    name the function and could name one not offered. The call opens the
+    the prompt), ``"required"`` or a named function. With no grammar, the
+    prompt forces the call: it ends in ``<tool_call>`` and the name, of the
+    named function or of the one tool offered. ``"required"`` over several
+    tools ends it in ``<tool_call>`` alone, and the model names the function:
+    a name not offered stays text, as under ``"auto"``. The call opens the
     reply, so a forced call does not reason, and ``enable_thinking`` with it
     is a 400. ``parallel_tool_calls: false`` ends the request at the end of
     its first call, as does a named function: it is the one call asked for.
@@ -1907,7 +1902,7 @@ class GlmChatAdapter(TextChatAdapter):
         # truthiness, as the GLM-5.2 template reads it
         thinking = self.always_thinks or bool(template_kwargs.get("enable_thinking", True))
         params = glm_chat.tool_parameters(tools) if tools else None
-        if forced is not None:
+        if forced:
             # the prompt opened a call to this function: a name the model goes on to write
             # (get_weather -> get_weather_hourly) is not another tool's call
             params = {forced: params[forced]}
@@ -1918,7 +1913,8 @@ class GlmChatAdapter(TextChatAdapter):
     def _options(self, mk: dict) -> tuple[list | None, dict, str | None]:
         """Takes ``tools``, ``tool_choice`` and the template's keys out of ``mk``.
         The third is the function a forced ``tool_choice`` opens the reply's
-        call to."""
+        call to: empty when the call opens without a name, which the model
+        writes (``"required"`` over several tools)."""
         if "reply_prefix" in mk:
             raise ValueError("reply_prefix is not served; tool_choice sets what the reply opens with")
         # the deprecated names of tools and tool_choice: an off value drops
@@ -1942,9 +1938,8 @@ class GlmChatAdapter(TextChatAdapter):
             if not names:
                 raise ValueError(f"tool_choice {choice!r} needs tools")
             if choice == "required":
-                if len(names) > 1:
-                    raise ValueError(_REQUIRED_OVER_SEVERAL)
-                forced = names[0]
+                # one tool is the call's; over several the model names it, from what the prompt lists
+                forced = names[0] if len(names) == 1 else ""
             else:
                 fn = choice.get("function")
                 forced = fn.get("name") if choice.get("type") == "function" and isinstance(fn, dict) else None
