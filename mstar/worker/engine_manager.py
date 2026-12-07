@@ -526,6 +526,7 @@ class EngineManager:
             token_ladders=walk_ladders,
             region_ladders=region_ladders,
             node_precisions=policies,
+            admitted_requests=model_config.get("max_concurrent_requests"),
         )
         if not all(isinstance(flag, bool) for flag in override_mixed.values()):
             raise ValueError(f"can_override_mixed_max_tokens takes node -> true/false, not {override_mixed!r}")

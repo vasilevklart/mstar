@@ -230,6 +230,32 @@ def test_a_shipped_config_s_ladders_reach_their_batch_sizes(overrides):
     assert captured == {1: ladders[1], 4: ladders[2], 16: ladders[2]}
 
 
+@pytest.mark.parametrize(("admitted", "decode"), [
+    (None, [1, 2, 4, 8, 16, 32, 64]),
+    (64, [1, 2, 4, 8, 16, 32, 64]),
+    (192, [1, 2, 4, 8, 16, 32, 64, 128, 192]),
+    (256, [1, 2, 4, 8, 16, 32, 64, 128, 256]),
+])
+def test_the_decode_ladder_runs_to_the_requests_the_deployment_admits(admitted, decode):
+    """GLM-5.2 names no decode ladder, and a walk's largest captured batch is the most rows the
+    scheduler gives one step, so past 64 admitted requests the default ladder runs on to their
+    count: with it left at 64, a deployment that admits 192 decoded 64 at a time. The prefill
+    ladder, a step's prompts, stays the config's."""
+    from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
+
+    config = glm_config("glm52_tp8.yaml", ())
+    model = Glm52Model("", tokenizer_mode="byte", config_variant="full", **config["model_kwargs"])
+    runner = AcceleratorGraphRunner(
+        submodule_name="LLM", submodule=_submodule(model.config), resources={}, step_runner=None,
+        device=torch.device("cpu"), autocast_dtype=None, joint_comm_group=SimpleNamespace(world_size=1),
+        num_slots=1, head_shards=1, admitted_requests=admitted,
+    )
+    rows = {walk: sorted({spec.bucket.bs for spec in runner._get_slot_specs() if spec.bucket.graph_walk == walk})
+            for walk in ("decode", "prefill")}
+    assert rows == {"decode": decode, "prefill": config["model_kwargs"]["prefill_capture_batch_sizes"]}
+    assert runner.max_batch_size_for("decode") == decode[-1]
+
+
 # ── the router's top-k kernel (kernels: auto) ──
 
 

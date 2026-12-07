@@ -27,6 +27,7 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseCaptureShape,
     PiecewiseConfigType,
     apply_token_ladders,
+    geometric_batch_sizes,
 )
 from mstar.engine.resources import BucketKey, CGSlotSpec, KVStep, Resource, SlotLease, StepContext, StepRunner
 from mstar.engine.resources.resident import ResidentPlanner
@@ -751,12 +752,17 @@ class AcceleratorGraphRunner:
         capture_stream: Any = None,
         token_ladders: Mapping[str, Any] | None = None,
         step_tokens: Callable[[str, int], int | None] = lambda walk, max_rows: None,
+        admitted_requests: int | None = None,
     ):
         """``head_shards`` is the node's `EngineResourceInfo.head_shards`.
         ``token_ladders``: the serving config's ``prefill_token_buckets``
         for this node, applied to its packed captures under ``step_tokens``
         ((walk, the capture's widest batch) -> the most tokens the scheduler
-        gives such a step, None for no budget; `apply_token_ladders`)."""
+        gives such a step, None for no budget; `apply_token_ladders`).
+        ``admitted_requests``: the serving config's ``max_concurrent_requests``,
+        which a batched capture that names no ladder runs its own to
+        (`_batch_sizes`)."""
+        self._admitted_requests = admitted_requests
         self._submodule_name = submodule_name
         self._capture_stream = capture_stream
         self._submodule = submodule
@@ -854,8 +860,21 @@ class AcceleratorGraphRunner:
         return bool(self._buckets)
 
     def _batch_sizes(self, config: AcceleratorGraphConfig) -> list[int]:
-        # None defers to the defaults; [] captures nothing, as in the piecewise runner
-        return self.CAPTURE_BATCH_SIZES if config.capture_batch_sizes is None else config.capture_batch_sizes
+        """The batch sizes ``config`` captures: its own, [] capturing nothing as in the piecewise
+        runner, else the defaults. A batched capture's rows are a step's requests and its largest
+        bucket caps them (`max_batch_size_for`), so where the deployment admits more requests than
+        the defaults' largest, the defaults run on to that count: under it, admitted requests
+        would take turns. The capture plan still drops what the device has no room for."""
+        if config.capture_batch_sizes is not None:
+            return config.capture_batch_sizes
+        admitted, largest = self._admitted_requests, max(self.CAPTURE_BATCH_SIZES)
+        if (
+            admitted is None or admitted <= largest or not config.caps_eager_batch_size
+            or config.get_config_type() is not AcceleratorGraphConfigType.BASIC_BATCHED
+        ):
+            return self.CAPTURE_BATCH_SIZES
+        # doubling, then the count itself: rows padded up to a larger bucket would still run
+        return [*self.CAPTURE_BATCH_SIZES, *(size for size in geometric_batch_sizes(admitted) if size > largest)]
 
     def _recompile_limit(self) -> int | None:
         """The dynamo recompile limit this node's compiled calls run under, None where the

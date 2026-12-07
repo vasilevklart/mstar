@@ -726,6 +726,8 @@ class Engine:
         # the share of the device this worker's allocations may hold once
         # capture is done, None for whatever is free
         self._gpu_memory_fraction = gpu_memory_fraction
+        # the serving config's max_concurrent_requests (`load_model`), None where it sets none
+        self._admitted_requests: int | None = None
         # node -> `chunk_alignment`, filled on first ask
         self._chunk_alignment: dict[str, int] = {}
         self._resources: dict[str, Resource] = {}
@@ -776,12 +778,15 @@ class Engine:
         region_ladders: Mapping[str, Any] | None = None,
         moe_parallel: "Mapping[str, MoeParallelConfig] | None" = None,
         node_precisions: Mapping[str, NodePrecision] | None = None,
+        admitted_requests: int | None = None,
     ):
         """``token_ladders`` and ``region_ladders``: the serving config's
         ``prefill_token_buckets``, node -> capture walk -> ladder and node ->
         piecewise region label -> ladder, which the node's captures take at warmup.
         ``moe_parallel``: each node's ``ep_config``, which a node splitting its steps over SP
-        ranks can't take.
+        ranks can't take. ``admitted_requests``: the serving config's
+        ``max_concurrent_requests``, which the default decode ladders run to
+        (`AcceleratorGraphRunner._batch_sizes`).
 
         ``node_precisions`` is each node's resolved policy, as the engine
         manager cast it, for every node the deployment places (a prefix-cache
@@ -790,6 +795,7 @@ class Engine:
         A resource's dtype is its spec's, else the common dtype of every placed
         node it serves, on this worker or another."""
         self._device = device
+        self._admitted_requests = admitted_requests
         if self._device_capability is None or self._device_capability.device != device:
             self._device_capability = DeviceCapability.of(device)
         self._enable_nvtx = nvtx_enabled(self._enable_nvtx, device)
@@ -1186,6 +1192,7 @@ class Engine:
                 capture_stream=capture_stream,
                 token_ladders=submodule_mgmt.token_ladders,
                 step_tokens=functools.partial(self._chunking.max_step_tokens, node_name),
+                admitted_requests=self._admitted_requests,
             )
             self._build_resident_planner(node_name, runner)
             piecewise[node_name] = self._build_piecewise_runners(
