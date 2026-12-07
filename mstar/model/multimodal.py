@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
+from jinja2 import TemplateError
 
 from mstar.conductor.request_info import FINAL_PREFILL, WalkStep
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Parallel, Sequential
@@ -143,6 +144,96 @@ def messages_from_parts(
     if default_system is not None and not any(m["role"] == "system" for m in messages):
         messages.insert(0, {"role": "system", "content": default_system})
     return messages
+
+
+# What GLM-5.2's and GLM-5.3's chat templates read of ``chat_template_kwargs``; other keys
+# are dropped, as some would collide with apply_chat_template's own arguments.
+GLM_TEMPLATE_KWARGS = ("enable_thinking", "reasoning_effort", "clear_thinking")
+
+
+def render_chat_template(
+    tokenizer, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict,
+    switches: tuple[str, ...] = (),
+) -> torch.Tensor:
+    """Token ids of a chat through ``tokenizer``'s chat template, with the assistant turn
+    opened: the chat API's ``messages`` and ``tools``, else the prompt's turns, each in its
+    own role. ``chat_template_kwargs`` may set only ``switches``; other keys collide with
+    ``apply_chat_template``'s own arguments. A tokenizer with no chat template tokenizes a
+    bare ``prompt`` as it is, and refuses a chat: its roles, tools, switches and forced
+    call need the template, and a reply parser would read an answer the model never
+    opened as reasoning or a call. The ids of ``reply_prefix``, what the reply opens
+    with (a forced tool call), follow the template's. A malformed chat, or one the
+    template refuses, is a ValueError, which reaches the client as a 400."""
+    if getattr(tokenizer, "chat_template", None):
+        input_ids = _apply_chat_template(tokenizer, prompt, prompt_parts, request_kwargs, switches)
+    elif any(request_kwargs.get(k) for k in ("messages", "tools", "chat_template_kwargs", "reply_prefix")):
+        raise ValueError("this checkpoint's tokenizer has no chat template, which a chat's roles, tools "
+                         "and reasoning need; send a bare prompt to /generate")
+    else:
+        input_ids = tokenizer(prompt, return_tensors="pt").input_ids[0]
+    if prefix := request_kwargs.get("reply_prefix"):
+        # no special tokens: the template's opening ones would land mid prompt
+        prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
+        input_ids = torch.cat([input_ids, torch.tensor(prefix_ids, dtype=input_ids.dtype)])
+    return input_ids
+
+
+class GlmPrompt:
+    """The prompt GLM-5.2 and GLM-5.3 render, for ``process_prompt`` (`glm_prompt_ids`) and for the agent
+    routes' ``count_tokens`` (`count_prompt_tokens`), on a model with ``tokenizer``, ``_tokenizer_mode`` and
+    ``config.vocab_size``."""
+
+    def glm_prompt_ids(self, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict) -> torch.Tensor:
+        """The chat template's ids (`render_chat_template`, with `GLM_TEMPLATE_KWARGS`); in the reduced byte
+        mode, which avoids the tokenizer's IO, the prompt's UTF-8 bytes as ids, then the reply prefix's (a
+        forced tool call)."""
+        if self._tokenizer_mode == "byte":
+            vocab = self.config.vocab_size
+            text = (prompt.encode("utf-8") or b"\0") + (request_kwargs.get("reply_prefix") or "").encode("utf-8")
+            return torch.tensor([min(b, vocab - 1) for b in text], dtype=torch.long)
+        return render_chat_template(self.tokenizer, prompt, prompt_parts, request_kwargs, GLM_TEMPLATE_KWARGS)
+
+    def count_prompt_tokens(
+        self,
+        prompt: str | None,
+        input_modalities: list[str],  # noqa: ARG002
+        output_modalities: list[str],  # noqa: ARG002
+        prompt_parts: list[PromptPart] | None = None,
+        **kwargs,
+    ) -> int:
+        """The tokens ``process_prompt`` renders a prompt to, past the serving limit too: a client counts to
+        learn whether a conversation still fits."""
+        return 0 if prompt is None else self.glm_prompt_ids(prompt, prompt_parts, kwargs).numel()
+
+
+def _apply_chat_template(
+    tokenizer, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict, switches: tuple[str, ...],
+) -> torch.Tensor:
+    messages = request_kwargs.get("messages")
+    if messages and not isinstance(messages, list):
+        raise ValueError("messages must be a list of chat messages")
+    if not messages:
+        parts = prompt_parts or [PromptPart(modality=TEXT, text=prompt, role="user")]
+        messages = [
+            {"role": turn.role, "content": "\n".join(p.text or "" for p in turn.parts if p.modality == TEXT)}
+            for turn in chat_turns(parts)
+        ]
+    template_kwargs = request_kwargs.get("chat_template_kwargs") or {}
+    if not isinstance(template_kwargs, dict):
+        raise ValueError(f"chat_template_kwargs must be an object; got {template_kwargs!r}")
+    try:
+        input_ids = tokenizer.apply_chat_template(
+            messages,
+            tools=request_kwargs.get("tools"),
+            add_generation_prompt=True,
+            return_tensors="pt",
+            # transformers 5.x returns a BatchEncoding by default; [0] wants the bare tensor
+            return_dict=False,
+            **{k: v for k, v in template_kwargs.items() if k in switches},
+        )
+    except TemplateError as exc:
+        raise ValueError(f"the chat template refused the chat: {exc}") from exc
+    return input_ids[0]
 
 
 def prefill_plan(
