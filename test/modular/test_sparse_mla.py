@@ -1,5 +1,8 @@
 """sparse_mla on CPU: the torch reference against a masked dense softmax, a sharded row
 selection against the unsharded one, the plan's packed layout and its workspace."""
+import sys
+import types
+
 import pytest
 import torch
 
@@ -123,6 +126,93 @@ def test_pack_lays_the_slots_out_as_the_plan_describes():
     sparse_mla._pack(dst, slots, seen["kv"], seen["lens"])
     # what a row leaves unused lands on the spare last entry
     assert dst[:9].tolist() == [10, 11, 20, 21, 22, 30, -7, -7, -7]
+
+
+class _Wrapper:
+    """FlashInfer's MLA wrapper as a plan drives it: under a graph a plan copies its offsets and
+    lengths into the buffers the wrapper was built on, and a run reads each row's slots out of
+    the index buffer. ``read`` keeps what every run read."""
+
+    def __init__(self, workspace=None, use_cuda_graph=False, qo_indptr=None, kv_indptr=None,
+                 kv_indices=None, kv_len_arr=None, backend="auto"):
+        self.indptr, self.indices, self.lens = kv_indptr, kv_indices, kv_len_arr
+        self.read: list[list[list[int]]] = []
+
+    def plan(self, qo, kv, indices, lens, *args):
+        self.indptr.copy_(kv)
+        self.lens.copy_(lens)
+
+    def run(self, q_nope, q_pe, ckv, kpe):
+        self.read.append([
+            self.indices[start:start + length].tolist()
+            for start, length in zip(self.indptr.tolist(), self.lens.tolist(), strict=False)
+        ])
+        return torch.zeros_like(q_nope)
+
+
+@pytest.fixture
+def packs(monkeypatch):
+    """How many times a pick was laid out, counted around the real ``_pack``."""
+    count, pack = [], sparse_mla._pack
+    monkeypatch.setattr(sparse_mla, "_pack", lambda *args: (count.append(1), pack(*args))[1])
+    return count
+
+
+def _attend(plan, slots):
+    rows, heads, rank, kpe = slots.shape[0], 2, 4, 2
+    return plan.attend(torch.zeros(rows, heads, rank), torch.zeros(rows, heads, kpe),
+                       torch.zeros(4, 8, rank + kpe), slots)
+
+
+def test_a_graph_plan_lays_a_pick_out_once_for_the_layers_that_share_it(monkeypatch, packs):
+    """GLM-5.2's SHARED layers attend the last FULL layer's pick, the same tensor, which the
+    plan's index buffer holds already. Every run still reads the pick it was handed, laid out
+    by the plan in force: another pick is packed, and so is the same one after the next plan."""
+    monkeypatch.setitem(
+        sys.modules, "flashinfer", types.SimpleNamespace(mla=types.SimpleNamespace(
+            BatchMLAPagedAttentionWrapper=_Wrapper)))
+    monkeypatch.setattr(torch.cuda, "Event", lambda: types.SimpleNamespace(
+        record=lambda: None, synchronize=lambda: None))
+    plan = sparse_mla.SparseGraphPlan(3, 3, _workspace())
+    pick = torch.tensor([[10, 11, 12], [20, 21, 22], [30, 31, 32]], dtype=torch.int32)
+
+    plan.plan([2, 3, 1], 2, 4, 2, 0.1)
+    _attend(plan, pick)
+    _attend(plan, pick)
+    assert plan.wrapper.read == [[[10, 11], [20, 21, 22], [30]]] * 2 and len(packs) == 1
+
+    other = pick + 1
+    _attend(plan, other)
+    assert plan.wrapper.read[-1] == [[11, 12], [21, 22, 23], [31]] and len(packs) == 2
+
+    plan.plan([1, 1, 3], 2, 4, 2, 0.1)
+    _attend(plan, other)
+    assert plan.wrapper.read[-1] == [[11], [21], [31, 32, 33]] and len(packs) == 3
+
+    del other
+    assert plan._packed() is None, "the plan keeps a pick alive"
+
+
+def test_an_eager_plan_lays_a_pick_out_once_for_the_layers_that_share_it(packs):
+    """As the graph plan, a chunk at a time: a forward's layers share one eager plan."""
+    lens = [[2, 3], [1]]
+    chunks = []
+    for r0, chunk in zip((0, 2), lens, strict=True):
+        indices = torch.full((len(chunk) * 3 + 1,), -7, dtype=torch.int32)
+        indptr = torch.tensor([0, *chunk]).cumsum(0).to(torch.int32)
+        wrapper = _Wrapper(kv_indptr=indptr, kv_indices=indices, kv_len_arr=torch.tensor(chunk))
+        chunks.append(sparse_mla.SparseChunk(r0, r0 + len(chunk), wrapper, indices, indptr, wrapper.lens))
+    plan = sparse_mla.EagerSparsePlan(chunks)
+    pick = torch.tensor([[10, 11, 12], [20, 21, 22], [30, 31, 32]], dtype=torch.int32)
+
+    _attend(plan, pick)
+    _attend(plan, pick)
+    assert [chunk.wrapper.read for chunk in chunks] == [[[[10, 11], [20, 21, 22]]] * 2, [[[30]]] * 2]
+    assert len(packs) == 2, "a pack a chunk"
+
+    _attend(plan, pick + 1)
+    assert [chunk.wrapper.read[-1] for chunk in chunks] == [[[11, 12], [21, 22, 23]], [[31]]]
+    assert len(packs) == 4
 
 
 def test_a_plan_short_of_workspace_grows_it_until_the_pool_is_sealed():

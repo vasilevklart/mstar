@@ -7,6 +7,7 @@ under a CUDA graph a ``SparseGraphPlan`` re-planned outside the graph every step
 """
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -65,6 +66,13 @@ def _pack(dst: torch.Tensor, slots: torch.Tensor, indptr: torch.Tensor,
     dst.scatter_(0, pos.reshape(-1).long(), slots.reshape(-1).to(dst.dtype))
 
 
+def _is_packed(packed: weakref.ref | None, slots: torch.Tensor) -> bool:
+    """Whether a plan's index buffer holds ``slots`` already: the pick it packed last, the same
+    tensor, as a layer that attends the last layer's pick hands over. ``packed`` is weak, so a
+    plan keeps no pick alive, and a freed pick's address never passes for a new one."""
+    return packed is not None and packed() is slots
+
+
 def _split(q_nope: torch.Tensor, q_pe: torch.Tensor, latent: torch.Tensor):
     rank = q_nope.shape[-1]
     flat = latent.view(-1, 1, latent.shape[-1])
@@ -95,6 +103,8 @@ class SparseGraphPlan:
             workspace.tensor, use_cuda_graph=True, qo_indptr=self._qo, kv_indptr=self._kv,
             kv_indices=self.indices, kv_len_arr=self._lens, backend="auto")
         self._planned: torch.cuda.Event | None = None
+        # the pick the index buffer holds, laid out by the last plan's offsets
+        self._packed: weakref.ref | None = None
 
     def plan(self, lens: list[int], heads: int, kv_lora_rank: int, kpe: int,
              sm_scale: float) -> None:
@@ -106,10 +116,14 @@ class SparseGraphPlan:
               kv_lora_rank, kpe, sm_scale)
         self._planned = torch.cuda.Event()
         self._planned.record()
+        self._packed = None
 
     def attend(self, q_nope, q_pe, latent, slots) -> torch.Tensor:
-        # the plan's offsets and lengths are in the wrapper's device buffers by now
-        _pack(self.indices, slots, self._kv, self._lens)
+        # The plan's offsets and lengths are in the wrapper's device buffers by now. A capture
+        # records a pack per pick, so its replays pack as often.
+        if not _is_packed(self._packed, slots):
+            _pack(self.indices, slots, self._kv, self._lens)
+            self._packed = weakref.ref(slots)
         return self.wrapper.run(*_split(q_nope, q_pe, latent))
 
 
@@ -131,14 +145,19 @@ class EagerSparsePlan:
 
     def __init__(self, chunks: list[SparseChunk]):
         self.chunks = chunks
+        # the pick the chunks' index buffers hold
+        self._packed: weakref.ref | None = None
 
     def attend(self, q_nope, q_pe, latent, slots) -> torch.Tensor:
         q_nope, q_pe, ckv, kpe = _split(q_nope, q_pe, latent)
         out = q_nope.new_empty(q_nope.shape)
+        packed = _is_packed(self._packed, slots)
         for chunk in self.chunks:
             rows = slice(chunk.r0, chunk.r1)
-            _pack(chunk.indices, slots[rows], chunk.indptr, chunk.lens)
+            if not packed:
+                _pack(chunk.indices, slots[rows], chunk.indptr, chunk.lens)
             out[rows] = chunk.wrapper.run(q_nope[rows], q_pe[rows], ckv, kpe)
+        self._packed = weakref.ref(slots)
         return out
 
 
