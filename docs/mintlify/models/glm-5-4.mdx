@@ -71,10 +71,10 @@ Each decode step drafts tokens with the checkpoint's MTP layer and verifies them
 ```yaml
 # glm_loop: MTP drafting
 model_kwargs:
-  mtp_num_draft_tokens: 1
+  mtp_num_draft_tokens: 3
 ```
 
-The layer was trained to draft one token. A higher count runs it again on its own output, so later drafts are kept less often. The configs' pools hold up to 3. It works with images and video too. A request with a `repetition_penalty` other than 1 gets a 400, and a prompt and its output together get two steps' tokens less of the window.
+The layer was trained to draft one token. A higher count runs it again on its own output, so later drafts are kept less often. The configs' pools hold up to 3. On the NVFP4 checkpoint at eight GPUs, with 512 tokens in and 128 out, three drafts served 31% more tokens a second than one with one request at a time, 11% more with 16, and about the same with 64. On prompts of 8,192 tokens they served 20% more with one request, and about the same with 16 and 64. Both scored the same on GSM8K and HumanEval. It works with images and video too. A request with a `repetition_penalty` other than 1 gets a 400, and a prompt and its output together get two steps' tokens less of the window.
 </Accordion>
 
 <a id="prompt-steps"></a>
