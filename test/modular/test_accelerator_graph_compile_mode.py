@@ -3,6 +3,7 @@ turned into ``torch.compile``'s arguments by ``accelerator_graph_runner.compile_
 and how many cache entries a forward compiled with them takes per bucket."""
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -106,9 +107,16 @@ def test_a_torch_without_the_deterministic_mode_says_so(monkeypatch, caplog, fre
     assert caplog.text.count("has no Inductor deterministic mode") == 1
 
 
+class _MLAPlan:
+    """A plan as the MLA resource holds one: by identity, in a set."""
+
+    def __init__(self, qo):
+        self._qo_indptr_buf = qo
+
+
 @pytest.mark.parametrize("manager_cls, plans_attr, plan", [
     (FlashInferManager, "_current_plan_states", lambda qo: SimpleNamespace(_qo_indptr_buf=qo)),
-    (FlashInferMLAManager, "_current_plan_states", lambda qo: SimpleNamespace(_qo_indptr_buf=qo)),
+    (FlashInferMLAManager, "_current_plan_states", _MLAPlan),
     (XPUPagedAttentionManager, "_current_plans", lambda qo: SimpleNamespace(cu_q=qo)),
 ])
 def test_select_last_hidden_compiles_no_frame_per_prefill_bucket(manager_cls, plans_attr, plan):
@@ -119,6 +127,8 @@ def test_select_last_hidden_compiles_no_frame_per_prefill_bucket(manager_cls, pl
     # and what __init__ sets that FlashInfer's qo_indptr_buf reads first: no split label's whole-step
     # layout (`kv_gather`)
     manager._step_qo = {}
+    # nor any plan the MLA resource's forward took (`FlashInferMLAManager._taken`)
+    manager._read_plans = set()
     head = torch.nn.Linear(8, 4)
 
     def forward(hidden):
@@ -186,3 +196,35 @@ def test_inductor_options_go_over_the_compile_level(monkeypatch, level):
     want.update(plain.get("options", {}))
     want["max_autotune_gemm_backends"] = "ATEN"
     assert "mode" not in kwargs and kwargs["options"] == want
+
+
+@pytest.mark.parametrize("pinned", [True, False], ids=["as the engine compiles", "CONTROL torch's own default"])
+def test_inductors_patch_of_a_setting_leaves_what_compiled_before_it_alone(pinned):
+    """An all-reduce's trace reads ``compile_on_one_rank``, which Inductor patches in its first compile. The first
+    bucket captured compiled before that, and its capture refuses to compile again."""
+    from mstar.engine import apply_dynamo_config
+
+    config = torch.compiler.config
+    if not hasattr(config, "compile_on_one_rank"):
+        pytest.skip("this torch has no such setting")
+
+    def compiled_before_the_patch():
+        # what the other case compiled would serve this one
+        torch.compiler.reset()
+        if pinned:
+            apply_dynamo_config()
+        forward = torch.compile(lambda x: x if torch.compiler.config.compile_on_one_rank else x + 1, backend="eager")
+        forward(torch.ones(2))
+        with config.patch(compile_on_one_rank=False):
+            pass
+        with torch.compiler.set_stance("fail_on_recompile"):
+            return forward(torch.ones(2))
+
+    # a thread of its own, since the settings are each thread's
+    with ThreadPoolExecutor(1) as pool:
+        ran = pool.submit(compiled_before_the_patch)
+        if pinned:
+            assert torch.equal(ran.result(), torch.full((2,), 2.0))
+        else:
+            with pytest.raises(RuntimeError, match="compile_on_one_rank"):
+                ran.result()

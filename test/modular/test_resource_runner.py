@@ -571,6 +571,23 @@ def test_dropping_a_rid_invalidates_the_padded_list():
     assert ctx.padded_request_ids == ["a"], "the padded list outlived the drop"
 
 
+def test_dropping_a_rid_takes_its_metadata_out_of_the_batch_alone():
+    """The capture key is read off every row's metadata, and the scheduled batch may share the mapping."""
+    from mstar.engine.engine import ExecutingBatch
+    from mstar.model.submodule_base import InputMetadata
+
+    shared = {"a": InputMetadata(), "b": InputMetadata(chunk_start=4)}
+    batch = ExecutingBatch(
+        node_name="llm", per_request_info={"a": object(), "b": object()},
+        step_context=_ctx(request_ids=("a", "b")), per_request_input_metadata=shared,
+    )
+
+    batch.drop_rids({"b"})
+
+    assert batch.per_request_input_metadata == {"a": InputMetadata()}
+    assert set(shared) == {"a", "b"}
+
+
 def test_reassigning_the_same_rids_keeps_the_padded_list():
     """Only an actual change invalidates it — a no-op write must not throw
     away padding the step is still going to replay against."""

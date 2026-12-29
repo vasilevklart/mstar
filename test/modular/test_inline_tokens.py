@@ -21,6 +21,7 @@ from mstar.api_server.request_types import APIServerMessage, ResultChunk, Result
 from mstar.communication import wire
 from mstar.communication.event import EventWakeup
 from mstar.engine.resources.sampler.config import SAMPLED_LOGPROB
+from mstar.engine.verify_cut import VERIFY_EMITTED, VERIFY_TOKENS
 from mstar.graph.base import GraphEdge
 from mstar.graph.loop_indices import NestedLoopIndices
 from mstar.model.submodule_base import HostRows
@@ -442,6 +443,24 @@ def test_a_step_with_logprobs_routes_through_the_store():
     assert plain.inline is not None and plain.inline.signals == ("text_inputs",)
     rows = HostRows((7,), {"new_token": tokens, SAMPLED_LOGPROB: torch.tensor([-0.5])})
     assert w._get_postprocess_request(batch, rows, engine, False, None, None).inline is None
+
+
+def test_a_verify_step_sends_each_rows_run_inline():
+    """MTP: the block and the token cut's run lengths, in the padded replay's row order, and nothing stored. A step that
+    has to store (its anchor routed, say) sends its runs as tensors, never a first token as a value."""
+    rows = HostRows((7, 8), {
+        VERIFY_TOKENS: torch.tensor([[70, 71], [80, 81], [0, 0]]), VERIFY_EMITTED: torch.tensor([2, 1])})
+    inline = {"text_inputs": VERIFY_TOKENS}
+    w, engine, batch = _inline_step(inline=inline, rids=(8, 7))
+    request = w._get_postprocess_request(batch, rows, engine, False, None, {})
+    assert request.inline.signals == ("text_inputs",) and request.inline.column.tolist() == [70, 80, 0]
+    assert (request.token_width, request.token_counts, request.row_rids) == (2, [2, 1], (7, 8))
+    w, engine, batch = _inline_step(inline=inline, rids=(8, 7))
+    engine.device_loopback_signals = lambda node, walk: ()
+    request = w._get_postprocess_request(batch, rows, engine, False, None, {})
+    assert (request.inline, request.token_width, request.token_counts) == (None, 1, None)
+    batch.batch.request_walks = {}
+    assert w._inline_emit_values(engine, batch, rows, [8, 7], ["text_inputs"]) == ((), [])
 
 
 SPOKEN = {"text_inputs": "new_token", "speech_ids": "new_token"}

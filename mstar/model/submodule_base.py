@@ -1197,9 +1197,11 @@ class NodeSubmodule(torch.nn.Module, ABC):
         row-addressed stop buffer holding it. The worker then sends those values
         inline, one frame per step, instead of one tensor per request: to the
         client on an emit edge that is not persisted, and down a stream whose
-        ``Connection`` goes ``by_value``. A step carries one column of these:
-        the first it outputs, and every other it outputs that reads the same
-        buffer. A row whose stop check withheld one of them sends nothing for
+        ``Connection`` goes ``by_value``. A verify step's rows go as their
+        runs, which the token cut ended (``VERIFY_TOKENS``), to the client
+        alone: startup refuses a ``by_value`` stream of them. A step carries
+        one column of these: the first it outputs, and every other it outputs
+        that reads the same buffer. A row whose stop check withheld one of them sends nothing for
         it. The step keeps its rows on the device (rows-only) when every
         output is a ``device_loopback_signals`` one or rides the column on
         every edge: a client emit, or a ``by_value`` stream. A rows-only step
@@ -1594,6 +1596,9 @@ class ARNodeSubmodule(NodeSubmodule):
     # engine can plan each verify step while the last one runs, and synchronously
     # where it can't (`Engine._plan_verify_ahead`) instead of refusing to start.
     verify_ahead_optional: bool = False
+    # Set beside it by one that stays asynchronous where only its lengths on the
+    # host stand in the way: each admit then waits for the last step's counts.
+    verify_ahead_waits: bool = False
     # The walks a deployment asks to repeat (``step_repeats:``): their stop is
     # the runtime's. Empty otherwise, so a deployment that doesn't ask runs the
     # node as declared. Whether they also run on resident tables and loop their

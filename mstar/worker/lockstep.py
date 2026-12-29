@@ -4,9 +4,10 @@ Rank 0 of an instance decides what runs and broadcasts each step as a
 ``ScheduleTPNode``; every other rank keeps those in a FIFO and builds the same step
 from its own copy of the inputs (AGENTS.md invariant 11). This holds what that
 takes on each side, except the choice between the follow head and a
-colocated node, which is ``MicroScheduler``'s. ``build_follow_step`` opens the
-head on the serial path; ``Worker._try_follow_speculation`` repeats that
-sequence by hand on the async path, popping only the fresh rows.
+colocated node, which is ``MicroScheduler``'s. ``build_follow_step`` opens a head
+with inputs of its own, on the serial path or beside the step in flight;
+``Speculator.follow`` repeats that sequence by hand for one built from the step in
+flight, popping only the fresh rows.
 """
 from __future__ import annotations
 
@@ -14,10 +15,13 @@ import logging
 from collections import defaultdict, deque
 from collections.abc import Collection, Iterable
 from dataclasses import replace
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from torch.distributed import ReduceOp
 
+from mstar.distributed.communication import raised_in_collective
+from mstar.engine.engine import StepStage
 from mstar.engine.resources import Residency
 from mstar.graph.runtime.base import ColumnarEdgeSpecs, RequestWalks
 from mstar.utils.containers import RecentSet
@@ -54,6 +58,9 @@ logger = logging.getLogger(__name__)
 _UNCHUNKED = (-1, -1, -1, -1)
 # How many closed steps a follower remembers: a head for a step this old cannot arrive
 _TP_NOSPEC_KEEP = 1024
+# How long a rank whose step failed waits for the others to report the same. The ranks run a step at about the same
+# time, so one that stays silent this long ran it.
+_FAILURE_DEADLINE_S = 30.0
 
 
 def parse_tp_async_sched(raw: str) -> tuple[bool, frozenset[str] | None]:
@@ -147,8 +154,14 @@ class Lockstep:
         # removals wait for its admit
         self._last_popped_seq = -1
         self._warned_removed_rid = False
+        # the rows of a step whose postprocess failed on this rank (``lose_rows``)
+        self._lost_rids: set[int] = set()
 
         # -- both --
+        # The seq of a step the other ranks run and this one has yet to launch, so a raise that drops it must stop
+        # this rank (``StepPipeline.run``). Set as rank 0 starts to send a step and as a follower starts to build one,
+        # and cleared once the step launches or no rank will run it.
+        self.committed: int | None = None
         # Rids an input read of which failed on this rank. A follower never gets
         # those inputs, so it builds the leader's step without the row and the
         # step's read check takes it out on every rank
@@ -238,6 +251,7 @@ class Lockstep:
                 self._streams, node_name=min(self._led), graph_walk="", request_ids=[],
                 per_request_input_tensors={}, per_request_info={},
             ))
+            self.committed = None  # it has no rows, so nothing launches
 
     @property
     def led(self) -> frozenset[str]:
@@ -251,6 +265,7 @@ class Lockstep:
 
     def broadcast(
         self, node_batch: ExecutingBatch, *, speculative: bool = False, spec_from_seq: int = -1,
+        beside_seq: int = -1,
     ) -> int:
         """Send this batch to the followers as a ``ScheduleTPNode``. Returns its
         seq, or ``-1`` when this worker does not lead the node (nothing sent)."""
@@ -258,6 +273,9 @@ class Lockstep:
             return -1
         seq = self._broadcast_seq
         self._broadcast_seq += 1
+        # Before the first send: a raise partway leaves the step with some of the followers, and the moves drained
+        # below with no one.
+        self.committed = seq
         # Drained once, outside the loop: every rank needs the same moves, so
         # draining per follower would give the first one everything and the rest
         # nothing. Each gets its own copy because each pops as it replays.
@@ -266,6 +284,7 @@ class Lockstep:
         # taken before the leases, since a follower checks it before it adopts them
         page_trails = engine.page_trails(node_batch.node_name)
         prefix_hits = engine.decide_cached_prefix(node_batch)
+        node_batch.tp_seq = seq
         read_check = self.step_reads(node_batch)
         if read_check:
             node_batch.read_check_rids = tuple(node_batch.request_ids)
@@ -299,6 +318,7 @@ class Lockstep:
                         speculative=speculative,
                         spec_seq=seq,
                         spec_from_seq=spec_from_seq,
+                        beside_seq=beside_seq,
                         resident_delta=resident_delta.copy(),
                         walks=walks,
                         walk_idx=walk_idx,
@@ -314,13 +334,38 @@ class Lockstep:
             )
         return seq
 
+    def leave_out_failed(self, batch: ScheduledBatch, node_batch: ExecutingBatch) -> dict[int, str]:
+        """Rank 0, before it sends a step: take the rows it couldn't build (``build_executing_batch``) out of it for
+        good, and return them with their errors for the caller to fail. No rank runs them, so they aren't failures of
+        this step: those void the head built from it, on every rank, and the followers never hear of these.
+
+        So nothing of them stays that a follower's step lacks: not their chunks, by which a model picks the captured
+        graph the step replays, nor the cached prefix this rank leased as it measured them, whose pages it would keep
+        until the rows are removed and the followers could evict."""
+        node = node_batch.node_name
+        if node not in self._led or not node_batch.failed_requests:
+            return {}
+        failed, node_batch.failed_requests = node_batch.failed_requests, {}
+        engine = self._engine_manager.get_engine(node)
+        for rid in failed:
+            engine.give_back_cached_prefix(node, rid, batch.walk_of(rid))
+            batch.discard_rid(rid)
+            batch.incomplete_node_rids.discard(rid)
+            for by_rid in (batch.chunk_ranges, node_batch.chunk_ranges, node_batch.per_request_input_metadata):
+                by_rid.pop(rid, None)
+        return failed
+
     def maybe_broadcast_nospec(self, pending: PendingBatch, speculation: Speculation | None) -> None:
-        """If this worker leads ``pending`` and no head went out for it (nothing
-        speculated, or a non-parallel target, never broadcast), tell the
-        followers none will, so each step they await settles on exactly one of
-        {head, marker}."""
-        if not self.leads_async(pending.node_name) or (speculation is not None and speculation.tp_seq >= 0):
+        """If this worker leads ``pending``, tell each of its followers that got no
+        step built from it or beside it (nothing built, a non-parallel target,
+        never broadcast, or one of a node the follower takes no part in) that none
+        will come, so each step they await settles on exactly one of {head, step
+        beside it, marker}."""
+        if not self.leads_async(pending.node_name):
             return
+        told = ()
+        if speculation is not None and speculation.tp_seq >= 0:
+            told = self._followers.get(speculation.node_batch.node_name, ())
         # Not ``pending.node_batch.request_ids``: the GPU thread may be
         # ``drop_rids``-ing that list right now (empty at B=1 on a veto).
         sample_rid = next(iter(pending.batch.request_to_worker_graph))
@@ -328,6 +373,8 @@ class Lockstep:
             pending.node_name, pending.batch.walk_of(sample_rid)
         )._workers[1:]
         for worker in workers:
+            if worker in told:
+                continue
             self._communicator.send(
                 worker, msg=WorkerMessage(
                     message_type=WorkerMessageType.TP_NO_SPEC,
@@ -473,8 +520,8 @@ class Lockstep:
             self._follow_count[rid] += 1
 
     def close_follow_step(self, pending: PendingBatch) -> None:
-        """This step's forward raised (symmetrically on the leader, which never
-        submitted its head): a head from it, queued or arriving later, becomes a step of moves alone."""
+        """This step failed, as it did on rank 0, which so never submitted a head from it: one that is queued or
+        arrives later becomes a step of moves alone."""
         self._no_spec.add(pending.tp_seq)
         head = self.follow_head()
         if head is not None and head.speculative and head.spec_from_seq == pending.tp_seq:
@@ -561,6 +608,25 @@ class Lockstep:
             # The error would repeat on every pass over this head, and failing its requests would
             # leave the other ranks stuck in its collective.
             raise SystemExit(f"TP ranks diverged: {exc}") from exc
+
+    def settle_beside(self, pending: PendingBatch) -> bool:
+        """``settle_delta`` for a head taken while step ``pending`` runs. Every poll
+        retries the owed moves, so a False here makes progress where reading the
+        half-applied state as "not ready" never could."""
+        # Of the steps before the head, only N may still index a page of the head's hit, or hold pages back
+        committed = pending.node_batch.commit_done
+        caught_up = committed.is_set()
+        while not self.settle_delta(caught_up):
+            if not self.awaits_commit(pending.node_batch.request_ids):
+                return False
+            if caught_up:
+                raise SystemExit(
+                    f"TP ranks diverged: rank 0's moves still wait on step seq {pending.tp_seq} after it committed here"
+                )
+            # every exit of N's step releases its commit
+            committed.wait()
+            caught_up = True
+        return True
 
     def pop_follow_head(self) -> ScheduleTPNode:
         """Sole exit for a queued follow step: every consumer (the serial path
@@ -672,20 +738,48 @@ class Lockstep:
             )
         return result
 
-    def build_follow_step(self) -> ScheduledBatch | None:
-        """The step at the head of the FIFO, popped, on the serial path: readiness
-        for every rid so it pops all or none, under the leader's graph walk. No
-        step of the node is in flight here. None to wait: every pending move has
-        to land before the step is built."""
-        if not self.settle_delta(caught_up=True):
+    def build_follow_step(self, pending: PendingBatch | None = None) -> ScheduledBatch | None:
+        """The step at the head of the FIFO, popped, with inputs of its own:
+        readiness for every rid so it pops all or none, under the leader's graph
+        walk. ``pending`` is the step in flight that rank 0 built it beside; without
+        one, no step of the node is in flight here. None to wait: every pending move
+        has to land before the step is built."""
+        if not (self.settle_delta(caught_up=True) if pending is None else self.settle_beside(pending)):
             return None
         head = self.follow_head()
         if not head.request_ids:
             # a step with no rows, so pop it rather than build an empty batch
             self.pop_follow_head()
             return None
+        batch = self._build_head(head, self.commit_to(head))
+        if batch is None:
+            self.committed = None  # nothing was popped, so a later pass tries again
+        return batch
+
+    def commit_to(self, head: ScheduleTPNode) -> list[int]:
+        """This rank starts to build ``head``, which rank 0 runs whatever happens here: from now until the step launches
+        a raise stops this rank (``committed``). One before the first pop does too, as it would come back on every
+        pass. Returns the head's rids."""
+        self.committed = head.spec_seq
         rids = self.tp_rids(head)
-        # before anything is popped: lists that do not match the rows raise
+        if not self._lost_rids.isdisjoint(rids):
+            lost = [wire_rid for wire_rid, rid in zip(head.request_ids, rids, strict=True) if rid in self._lost_rids]
+            raise SystemExit(
+                f"TP ranks diverged: rank 0 runs step seq {head.spec_seq} with {lost}, whose last step failed on this "
+                "rank alone"
+            )
+        return rids
+
+    def lose_rows(self, node_name: str, rids: Iterable[int]) -> None:
+        """A step of ``rids`` ended here without routing their outputs. If it did on rank 0 too, or rank 0 hears of
+        their failure in time, no later step holds them. If not, their next step waits for inputs this rank never made
+        while rank 0 waits in its collectives, so the rank stops when it gets to that step (``commit_to``). A step that
+        already launched with them runs out, and changes nothing: it routes their next inputs, but this rank's graph
+        never took the step that failed, so their loop counters stay one behind rank 0's."""
+        if self.follows(node_name):
+            self._lost_rids.update(rids)
+
+    def _build_head(self, head: ScheduleTPNode, rids: list[int]) -> ScheduledBatch | None:
         chunk_ranges = tp_chunk_ranges(head, rids)
         unread = self.unread_rows(head, rids)
         rebuild = self.follow_rebuilds(head.node_name, rids)
@@ -815,18 +909,19 @@ class Lockstep:
 
     def drop_rows_whose_read_failed(self, node_batch: ExecutingBatch) -> None:
         """Before preparing a step rank 0 sent with ``read_check``: take out the
-        rows whose input read failed on any rank of the instance, on every rank.
-        A follower already left such a row out of what it built; the rank that
-        failed the read reported it, and the others fail it here, so its outputs
-        and its pages never exist on any rank.
+        rows whose input read failed on any rank of the instance, on every rank,
+        and those a follower built without because it no longer holds an input
+        (``build_executing_batch``). A follower already left such a row out of what
+        it built; the rank that failed the read reported it, and the others fail it
+        here, so its outputs and its pages never exist on any rank.
 
         One vote of a flag per row over the instance (``JointGroups.agree``
         with MAX), in the leader's row order, on the GPU thread where every rank
         prepares the step."""
         rids = node_batch.read_check_rids
-        failed = self.read_failed_rids
+        failed, unresolved = self.read_failed_rids, node_batch.failed_requests
         votes = self._parallel_groups.get_joint_group_for_node(node_batch.node_name).agree(
-            [int(r in failed) for r in rids], ReduceOp.MAX,
+            [int(r in failed or r in unresolved) for r in rids], ReduceOp.MAX,
         )
         flagged = {r for r, f in zip(rids, votes, strict=True) if f}
         if not flagged:
@@ -837,9 +932,56 @@ class Lockstep:
             )
         node_batch.drop_rids(flagged)
 
+    def check_failure(
+        self, node_batch: ExecutingBatch, what: str, error: Exception, rid: int | None = None,
+    ) -> None:
+        """Once something of a step of the instance failed here with ``error``, on the thread it failed on. ``what``
+        names it the same way on any rank, with the row it failed for if it was one (``rid``). Returns if it failed on
+        every rank, as a prompt the model refuses does. Else the others run the step as rank 0 sent it, and this rank
+        would leave them in its collectives, or join those with fewer rows, so it stops.
+
+        Alike means after the same collectives too. A rank that raised before its forward has launched none of those
+        that another, which raised after it, still has queued, and the next ones would pair with them. So a rank
+        reports how far the step got, and torch's own count of what it launched. Where that count can't tell, or the
+        raise is a collective's own, it stops without asking. So does a rank that raised as the step was admitted, ahead
+        on the plan thread or not, planned or committed, or as its pre-plan was dropped, or as it gave back the cached
+        prefix of a row that failed: that changes its resources one after the other, so one that raised at another
+        point of it holds other pages, and would report the same.
+
+        Only a rank with a failure asks, so a step that runs costs nothing. A rank that ran the step doesn't answer,
+        which is why this has a deadline. If the asking itself raises, this rank can't know what the others did, and
+        it stops."""
+        if node_batch.tp_seq < 0:
+            return
+        cause = error
+        try:
+            if rid is not None:
+                what = f"{what} {node_batch.per_request_info[rid].request_id}"
+            joint, stage = self._parallel_groups.get_joint_group_for_node(node_batch.node_name), node_batch.stage
+            if raised_in_collective(error):
+                why = "in a collective"
+            elif stage is StepStage.REPLAY or stage is StepStage.FORWARD and not joint.counts_collectives:
+                why = f"{stage}, after collectives this rank can't count"
+            elif stage in (StepStage.ADMIT, StepStage.PLAN, StepStage.RELEASE, StepStage.COMMIT):
+                why = f"{stage}, which can leave some of its resources changed and others not"
+            elif joint.every_rank_reports(
+                f"step {node_batch.tp_seq} {what} {stage}, row {node_batch.row}, "
+                f"after {joint.collectives()} collectives",
+                timedelta(seconds=_FAILURE_DEADLINE_S),
+            ):
+                return
+            else:
+                why = f"{stage} here, and not on every rank"
+        except Exception as e:
+            why, cause = f"here, and asking the other ranks about it raised {type(e).__name__}", e
+        raise SystemExit(
+            f"Worker {self._worker_id}: lockstep step seq {node_batch.tp_seq} {what} {why}"
+        ) from cause
+
     def clear(self, rid: int, wire_rid: str) -> None:
         """Forget a request; called from its teardown."""
         self._unread.pop(rid, None)
+        self._lost_rids.discard(rid)
         self.read_failed_rids.discard(rid)
         self.clear_wire_rid(wire_rid)
 

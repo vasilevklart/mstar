@@ -1,3 +1,4 @@
+import functools
 import logging
 import math
 import os
@@ -101,6 +102,31 @@ request_log = logging.getLogger(REQUEST_LOGGER)
 # request after each admit, commit, reset and remove, and after each change to
 # an admitted request's pages.
 _DEBUG_ASSERTS = os.environ.get("MSTAR_KV_DEBUG_ASSERTS", "0") == "1"
+
+
+class UncuttableLeaseError(RuntimeError):
+    """No cut of a stream's lease keeps the walks the cache served from it. Raised before anything changes, and on every
+    rank that holds the lease, since it depends on the lease's own pages alone."""
+
+
+def _whole_or_stop(change):
+    """For a change to the pages a stream's lease holds. They are given back one by one, so one that raises partway can
+    be neither undone nor made again. Above one rank it stops this rank, on whatever thread, since the ranks would then
+    evict different pages. An `UncuttableLeaseError` comes before anything changes, so it costs only its request."""
+    @functools.wraps(change)
+    def run(self, rid: str, *args, **kwargs):
+        try:
+            return change(self, rid, *args, **kwargs)
+        except UncuttableLeaseError:
+            raise
+        except Exception as error:
+            if self._world_size == 1:
+                raise
+            raise SystemExit(
+                f"KV {self.name}: giving back cached pages {rid} leased raised, which can leave this rank holding "
+                "other pages than the rest"
+            ) from error
+    return run
 
 
 class RoomMark(NamedTuple):
@@ -1425,6 +1451,7 @@ class KVManager(AttentionResource):
         self._arena.retain([page for group in groups for page in group])
         return end, groups
 
+    @_whole_or_stop
     def _recut(self, rid: str, stream: CacheStream, held: int, least: int) -> int:
         """Cut the stream's lease to the longest boundary at or under ``held`` the cache serves, matched again
         there, and return it. A window keeps other pages at a shorter boundary than at the lease's end, which
@@ -1437,7 +1464,7 @@ class KVManager(AttentionResource):
         among = None if self._world_size == 1 else set(lease.pages())
         end, groups = self._match(stream.chain.rooted, held // self.config.tokens_per_page, among)
         if end < least:
-            raise RuntimeError(
+            raise UncuttableLeaseError(
                 f"KV {self.name}: {rid}'s lease ends at {lease.end} tokens, and the cache doesn't hold what "
                 f"a stream holds at {least}"
             )
@@ -1579,6 +1606,22 @@ class KVManager(AttentionResource):
                 self._release_lease(rid, stream)
                 self._recount(rid)
 
+    def end_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> None:
+        """Cut the lease to the walks the cache served, as `apply_cached_prefix` does for a walk with no prefix. That
+        leaves the same pages whatever this rank had cut it to before."""
+        if self._world_size == 1:
+            return
+        with self._lock:
+            label = self._keyed_label(rid, node_name, graph_walk)
+            stream = self._streams.get(rid, {}).get(label)
+            if stream is None or stream.lease is None:
+                return
+            try:
+                self._drop_layout(rid, label, stream, f"failed before its {graph_walk} was admitted")
+            except UncuttableLeaseError:
+                self._release_lease(rid, stream)
+                self._recount(rid)
+
     def page_trail(self) -> tuple[int, ...] | None:
         """The arena's trail when it keeps one, then, when it carries the counts, the requests holding an allotment,
         the pages earmarked and the requests dropped, which every rank admits a step from. A step's admit and commit
@@ -1626,6 +1669,7 @@ class KVManager(AttentionResource):
         cursor.probed = cursor.done
         return CachedPrefix(label, tokens, position, cursor.consumed, prompt)
 
+    @_whole_or_stop
     def _drop_layout(
         self, rid: str, label: str, stream: CacheStream, disagreement: str,
     ) -> None:
@@ -1643,7 +1687,7 @@ class KVManager(AttentionResource):
         cursor = stream.span_cursor
         if cursor.done and stream.lease is not None:
             if cursor.consumed % self.config.tokens_per_page:
-                raise RuntimeError(
+                raise UncuttableLeaseError(
                     f"KV {self.name}: {rid}/{label}: the walks the cache served end "
                     f"inside a page ({cursor.consumed} slots), so their KV cannot be kept"
                 )
@@ -2300,15 +2344,17 @@ class KVManager(AttentionResource):
             allotment.pages -= len(stream.lent.intersection(groups[0]))
         self._readonly_epoch += 1
 
+    @_whole_or_stop
     def _release_lease(self, rid: str, stream: CacheStream, refund: bool = True) -> None:
         """Give back a lease `admit` never converted; a converted one is released
-        with `page_indices`."""
-        lease, stream.lease = stream.lease, None
+        with `page_indices`. The stream keeps it if that raises."""
+        lease = stream.lease
         if lease is not None:
             self._release(
                 rid, stream, lease.pages(), refund,
                 windows=[page for group in lease.groups[1:] for page in group] + lease.starts,
             )
+            stream.lease = None
 
     def _release_hold(self, rid: str, stream: CacheStream) -> None:
         hold, stream.hold = stream.hold, None

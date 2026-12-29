@@ -10,14 +10,30 @@ pages (KV) or dereferenced against a lease it does not hold (sampler).
 from __future__ import annotations
 
 import logging
+from concurrent.futures import Future, ThreadPoolExecutor
+from types import SimpleNamespace
 
+import pytest
 import torch
+from test_recurrent_prefix_snapshots import PAGE, A, _pool, _snapshot
 
 from mstar.communication.tensors import LocalTransferEngine
+from mstar.engine.engine import ExecutingBatch
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
-from mstar.engine.resources.step import AdmitOutcome, AllocationFailed, Segment, StepContext
+from mstar.engine.resources.recurrent.config import (
+    RecurrentBlockConfig,
+    RecurrentStateConfig,
+    RecurrentStateSpec,
+    RecurrentStep,
+)
+from mstar.engine.resources.recurrent.pool import RecurrentStatePool
+from mstar.engine.resources.step import AdmitOutcome, AllocationFailed, BucketKey, Segment, StepContext
+from mstar.model.submodule_base import ARNodeInputs, ARNodeSubmodule
+from mstar.testing_utils.engine import make_engine, make_mgmt
+from mstar.testing_utils.worker import make_tp_ranks
 
 PS = 8
 
@@ -196,6 +212,203 @@ def test_runner_promotes_the_stage_into_its_own_step_only() -> None:
     assert runner.plan(_step("a", "b", slot=2)) == {"kv": "fresh", "attn": "fresh"}
     runner.pre_plan(_step("a", "b", preplan=True))
     assert runner.plan(_step("a", "b", span=4)) == {"kv": "fresh", "attn": "fresh"}
+
+
+class _Decoder(ARNodeSubmodule):
+    """Runs nothing: each row takes a step of one token over a recurrent state."""
+
+    def prepare_inputs(self, **kwargs):
+        return ARNodeInputs(input_seq_len=1)
+
+    def can_batch(self, batch, model_inputs):
+        return True
+
+    def step_is_input_free(self, graph_walk):
+        return True
+
+    def declare_step(self, graph_walk, request_ids, inputs, **kwargs):
+        return SubmoduleStep(
+            steps={"state": RecurrentStep(), "later": ResourceStep()},
+            segments=[Segment(rid, "main", 1) for rid in request_ids],
+        )
+
+    def preprocess(self, graph_walk, engine_inputs, inputs):
+        raise AssertionError("no rank gets past its plan")
+
+    forward = preprocess
+
+
+def _rank_with_a_state(state=None, bucket=BucketKey("decode", 1, 1)):
+    """The engine of a rank over a real recurrent state, and a resource after it. Its steps replay the graph captured
+    for ``bucket``, so they can be planned ahead, or none."""
+    state = state or RecurrentStatePool.build(
+        RecurrentStateSpec("state", {"llm"}, RecurrentStateConfig(
+            num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(2,), dtype=torch.float32)}, max_slots=5,
+        )),
+        EngineResourceInfo(device=torch.device("cpu")),
+    )
+    resources = {"state": state, "later": _Blind(deps=("state",))}
+
+    def reserve(batch):
+        if bucket is not None and batch.step_context.slot_lease is None:
+            batch.lease_slot(SlotLease(slot=1, bucket=bucket))
+        return batch.step_context.slot_lease
+
+    return make_engine(
+        _resources=resources, _runner=StepRunner(resources, node_resources={"llm": list(resources)}),
+        _order_after_pre_plans=lambda: None, reserve_replay_slot=reserve,
+        _submodules={"llm": make_mgmt(_Decoder(), resources=resources, accelerator_graph_runner=SimpleNamespace(
+            declare_inputs_for=lambda lease: [ARNodeInputs(input_seq_len=1)] * lease.bucket.bs,
+            pad_inputs=lambda lease, inputs, uniform=None: inputs, step_ids=lambda lease, rids: tuple(rids),
+            step_metadata=lambda lease, rids, info: info, plan_stream=lambda: None, release=lambda lease, rows: None,
+        ))},
+    )
+
+
+class _NoEvent:
+    def __init__(self, device=None):
+        pass
+
+    def record(self, stream=None):
+        pass
+
+
+def _boom(*args):
+    raise ValueError("boom")
+
+
+STEP = SimpleNamespace(node_name="llm", graph_walk="decode", output_signals=(), request_walks={})
+
+
+def _step_of_a(tp_seq: int = -1) -> ExecutingBatch:
+    return ExecutingBatch("llm", {"a": SimpleNamespace(request_id="a")}, _ctx("a"), tp_seq=tp_seq)
+
+
+def _planned_ahead(monkeypatch, rank, tp_seq: int = -1) -> ExecutingBatch:
+    """A step of request a, which ``rank`` has planned ahead."""
+    monkeypatch.setattr(torch, "Event", _NoEvent)  # the CPU has none
+    runner, batch = rank.engine_manager.get_engine("llm")._runner, _step_of_a(tp_seq)
+    runner.ingest_request("a")
+    assert rank.executor._preplan_spec(None, SimpleNamespace(node_batch=batch, scheduled_batch=STEP)) and runner.staged
+    return batch
+
+
+PLANNED = Future()
+PLANNED.set_result(True)
+MID_PLAN = "raised as it was planned, or its pre-plan dropped, which can leave some of its resources changed"
+
+
+def _run_on_every_rank(ranks, batches) -> list[BaseException | None]:
+    """What each rank's step raised."""
+    with ThreadPoolExecutor(len(ranks)) as threads:
+        runs = [threads.submit(rank.executor._body, STEP, batch, PLANNED)
+                for rank, batch in zip(ranks, batches, strict=True)]
+        return [run.exception() for run in runs]
+
+
+def _next_slots(engines) -> list[int]:
+    """The slot each rank gives the next request."""
+    slots = []
+    for engine in engines:
+        state = engine._resources["state"]
+        state.ingest_request("b")
+        slots.append(state._alloc("b", "main").index)
+    return slots
+
+
+def test_a_raise_as_a_stage_is_promoted_leaves_none_of_it_to_the_next_step(monkeypatch) -> None:
+    """Else the resources after the one that raised keep their share, and plan another step's rows from it."""
+    engine = _rank_with_a_state()
+    state, later = engine._resources.values()
+    free, (rank,) = state.num_free_slots, make_tp_ranks(engine)
+    batch = _planned_ahead(monkeypatch, rank)
+    assert later._preplanned and state.num_free_slots == free - 1
+
+    with monkeypatch.context() as broken, pytest.raises(ValueError, match="boom"):
+        broken.setattr(state, "plan", _boom)
+        rank.executor._body(STEP, batch, PLANNED)
+
+    assert not later._preplanned and not state._preplanned and state.num_free_slots == free
+
+
+@pytest.mark.parametrize("breaks", [
+    pytest.param(({"state": "plan"}, {"later": "plan"}), id="on either side of the state's promotion"),
+    pytest.param(({"state": "plan"}, {"later": "plan", "state": "clear_preplan"}), id="and one as it drops the rest"),
+])
+def test_ranks_that_raise_at_different_resources_as_they_promote_a_pre_plan_stop(monkeypatch, breaks) -> None:
+    """The state gives its slot back when a pre-plan it hasn't promoted is dropped, as on rank 0, and can keep it once
+    it has, as on the follower. Both fail the same request at the same stage. If they went on, the next one would get
+    different slots."""
+    engines = [_rank_with_a_state() for _ in breaks]
+    ranks = make_tp_ranks(*engines)
+    batches = [_planned_ahead(monkeypatch, rank, tp_seq=3) for rank in ranks]
+    for engine, broken in zip(engines, breaks, strict=True):
+        for key, call in broken.items():
+            setattr(engine._resources[key], call, _boom)
+
+    errors, slots = _run_on_every_rank(ranks, batches), _next_slots(engines)
+
+    for error in errors:
+        assert isinstance(error, SystemExit), f"a rank went on ({error!r}), and the next request got slots {slots}"
+        assert MID_PLAN in str(error)
+
+
+def test_a_rank_that_planned_a_step_ahead_and_one_that_didnt_stop_as_neither_can_replay_it(monkeypatch) -> None:
+    """Each rank pre-plans or not by its own timing. The step is admitted on both, and its capture key isn't the one of
+    the graph they leased. Rank 0 drops its pre-plan, and the state's slot with it. The follower keeps the slot its
+    admit took."""
+    engines = [_rank_with_a_state(bucket=BucketKey("decode", 1, 1, cg_key_info="another")) for _ in range(2)]
+    ranks = make_tp_ranks(*engines)
+    engines[1]._runner.ingest_request("a")
+
+    errors = _run_on_every_rank(ranks, [_planned_ahead(monkeypatch, ranks[0], tp_seq=3), _step_of_a(tp_seq=3)])
+
+    slots = _next_slots(engines)
+    assert slots[0] != slots[1], "the ranks hold the same slots, so nothing is at stake"
+    for error in errors:
+        assert isinstance(error, SystemExit), f"a rank went on ({error!r}), and the next request got slots {slots}"
+        assert MID_PLAN in str(error) and "cg_key_info() and declare_step disagree" in str(error.__cause__)
+
+
+def test_ranks_that_raise_before_and_after_a_plan_restores_a_snapshot_stop() -> None:
+    """Nothing is planned ahead, and both raise in the state's plan. Restoring a snapshot makes it the last to evict,
+    which no teardown takes back, so the next one is saved over another snapshot on each rank."""
+    pools = [_pool(world_size=2), _pool(world_size=2)]
+    engines = [_rank_with_a_state(pool, bucket=None) for pool in pools]
+    for pool, engine in zip(pools, engines, strict=True):
+        _snapshot(pool, "older", A, 2 * PAGE, 1.0)
+        _snapshot(pool, "newer", A[::-1], 2 * PAGE, 2.0)
+        engine._runner.ingest_request("a")
+        pool._take_snapshot("a", "main", [pool._kv.chain_key("older", "main", n) for n in (1, 2)], 2 * PAGE)
+    pools[0]._apply_restores = pools[1]._build_addressing = _boom
+
+    errors = _run_on_every_rank(make_tp_ranks(*engines), [_step_of_a(tp_seq=3) for _ in pools])
+
+    for engine in engines:
+        engine._runner.remove_request("a")
+    evicted = [pool._reserve_snapshot() for pool in pools]
+    assert evicted[0] != evicted[1], "the ranks evict the same snapshot, so nothing is at stake"
+    for error in errors:
+        assert isinstance(error, SystemExit), f"a rank went on ({error!r}), and the next snapshot replaced {evicted}"
+        assert MID_PLAN in str(error)
+
+
+def test_a_step_that_declares_an_unknown_resource_is_admitted_ahead_on_none() -> None:
+    """Else the pages the known ones took stay reserved, with their rows marked in flight, and nothing gives them
+    back: the step has no record of an admit yet."""
+    kv = _manager()
+    runner = StepRunner({"kv": kv, "attn": _Blind(deps=("kv",))})
+    kv.ingest_request("a")
+    _grow(kv, "a", PS)  # a full page, so the next token takes one
+    free = kv._arena.num_free
+    step = SubmoduleStep(steps={"kv": KVStep(), "unknown": ResourceStep()}, segments=[Segment("a", "main", 1)])
+    step.set_ctx(_ctx("a", preplan=True))
+
+    with pytest.raises(KeyError, match="unknown"):
+        runner.pre_admit(step)
+
+    held = kv._arena.num_free, kv._streams["a"]["main"].step_in_flight, kv._admit_reserved_pages
+    assert held == (free, False, []), "the step's pages leaked"
 
 
 def test_runner_clear_preplan_reaches_every_resource() -> None:

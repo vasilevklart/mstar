@@ -8,13 +8,15 @@ stops.
 
 Two ranks with real KV pools and rebuild logs drop v, rebuild it over N and N+1, and the follower checks rank 0's
 trail on the step after. The follower builds N+1 with the real `Speculator.follow`, or with
-`MicroScheduler._try_schedule_tp_follow` when rank 0 sends N+1 after N, and both ranks post-process with the real
+`MicroScheduler._try_schedule_tp_follow` when rank 0 sends N+1 after N, or `MicroScheduler.follow_beside` when it sends
+a rebuild's first chunk beside a step v isn't in, and both ranks post-process with the real
 `StepExecutor._finish_rebuild_rows`.
 """
 
 from __future__ import annotations
 
 from array import array
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -140,6 +142,46 @@ def test_a_rebuild_over_two_steps_lands_on_the_follower_with_rank_0s(monkeypatch
         n_1 = sched._try_schedule_tp_follow()
     zero.post_process(_step(2))
     one.post_process(n_1)
+    lockstep.enqueue_follow(_head(lead, 3))
+
+    assert lockstep.settle_delta(caught_up=True)
+    assert follower.residency("v") is Residency.RESIDENT and _counts(leader) == _counts(follower)
+    assert not one.rebuilds.rebuilding("v", NODE), "the follower would take v's decode row for a rebuild row"
+
+
+def test_a_rebuild_started_beside_a_step_lands_on_the_follower_with_rank_0s(monkeypatch):
+    """Rank 0 yields from step N, which v isn't in, to the first chunk of v's rebuild, and sends it while N runs. The
+    follower takes it beside N too, before its own N has committed. The rebuild's last chunk then goes on from that
+    step, and both ranks land v between the same two steps."""
+    monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
+    (leader, lead), (follower, follow) = _both_short_then_drop(monkeypatch)
+    zero, one = _Rank(leader, lead), _Rank(follower, follow)
+    lockstep = one.lockstep
+
+    def running(seq, batch, committed):
+        return SimpleNamespace(
+            tp_seq=seq, node_name=NODE, graph_walk=PREFILL, batch=batch, partition="p",
+            node_batch=SimpleNamespace(commit_done=committed, request_ids=list(batch.request_to_worker_graph)),
+        )
+
+    # N: seq 0, of other rows, carries v's drop
+    lockstep.enqueue_follow(_head(lead, 0))
+    assert lockstep.settle_delta(caught_up=True)
+    lockstep.pop_follow_head()
+    n = running(0, ScheduledBatch(node_name=NODE, graph_walk="decode", request_to_worker_graph={"r": 0}), Event())
+
+    zero.scheduler.admission.start_rebuild(NODE, "v", "decode")
+    lockstep.enqueue_follow(_head(lead, 1, ["v"], beside_seq=0))
+    first = one.scheduler.follow_beside(n)
+    assert first.rebuild_rids == {"v"} and first.tp_seq == 1 and not n.node_batch.commit_done.is_set()
+
+    committed = Event()
+    committed.set()
+    lockstep.enqueue_follow(_head(lead, 2, ["v"], speculative=True, spec_from_seq=1))
+    last = one.worker.speculator.follow(running(1, first, committed)).scheduled_batch
+    for step, mine in ((_step(1), first), (_step(2), last)):
+        zero.post_process(step)
+        one.post_process(mine)
     lockstep.enqueue_follow(_head(lead, 3))
 
     assert lockstep.settle_delta(caught_up=True)

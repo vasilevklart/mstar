@@ -356,7 +356,9 @@ def _looping_worker(monkeypatch, sched, state, refuse=frozenset()) -> Worker:
     w = make_worker(
         worker_id="worker_0",
         parallel_groups=SimpleNamespace(barrier_all=stub, restore_default_timeout=stub),
-        engine_manager=SimpleNamespace(warmup_all=stub),
+        engine_manager=SimpleNamespace(
+            warmup_all=stub, get_engine=lambda node: SimpleNamespace(admit_awaits_counts=lambda node: False),
+        ),
         communicator=SimpleNamespace(send=stub, wait_for_work=idle),
         wakeup_event=SimpleNamespace(register_future=stub),
         scheduler=sched,
@@ -466,7 +468,7 @@ def _speculator(chain: ChainPick, prep, taken=None, asked=None) -> Speculator:
         request_state=SimpleNamespace(),
     ).speculator
     speculator._spec_preparer = SimpleNamespace(prepare=prep)
-    speculator._yield_away_speculation = lambda batch, gave_way=False: SimpleNamespace(
+    speculator.yield_away = lambda batch, gave_way=False: SimpleNamespace(
         scheduled_batch=batch, gave_way=gave_way,
     )
     return speculator

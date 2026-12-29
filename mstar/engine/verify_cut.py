@@ -100,7 +100,8 @@ class SpecCounts:
 
 class VerifyCut:
     """One node's token cut, its correction-holding verify runs, and whether its verify walk plans ahead. ``spec``: its
-    sampler's acceptance counts, whose ``k`` is the drafts of a verify row."""
+    sampler's acceptance counts, whose ``k`` is the drafts of a verify row. ``waits``: each step is prepared while the
+    last one runs, up to an admit that blocks until that one's counts land (`Engine._plan_verify_ahead`)."""
 
     def __init__(
         self, node: str, stop: TokenStop, spec: SpecCounts, *, runs: tuple[object, ...] = (), ahead: bool = False,
@@ -113,6 +114,7 @@ class VerifyCut:
         self.spec = spec
         self.runs = tuple(runs)
         self.ahead = ahead
+        self.waits = False
         self._buffer = stop.buffer
         self._sampler = stop.sampler
         self._stop_ids = np.array(sorted(stop.stop_ids), dtype=np.int64)
@@ -134,6 +136,8 @@ class VerifyCut:
                                f"{VERIFY_TOKENS} and {VERIFY_ACCEPTED} only")
         counts = self.cut(host_rows, request_infos)
         per_rid = outputs.per_rid_outputs
+        if not per_rid:
+            return  # a rows-only step
         for rid, count in zip(host_rows.request_ids, counts.tolist(), strict=False):
             tensors = per_rid.get(rid, {}).get(self._buffer)
             for i, tensor in enumerate(tensors or ()):
@@ -147,7 +151,11 @@ class VerifyCut:
         request left the step (no info) keeps its whole run and counts toward nothing."""
         request_ids = host_rows.request_ids
         n = len(request_ids)
-        tokens = host_rows.buffers[VERIFY_TOKENS].reshape(-1, self.k + 1)[:n].numpy()
+        block = host_rows.buffers[VERIFY_TOKENS]
+        if block.dim() != 2 or block.shape[1] != self.k + 1 or block.shape[0] < n:
+            raise RuntimeError(f"{self.node}: a verify step of {n} rows hands over [{n}, {self.k + 1}] "
+                               f"{VERIFY_TOKENS}, not {tuple(block.shape)}")
+        tokens = block[:n].numpy()
         accepted = host_rows.buffers[VERIFY_ACCEPTED].reshape(-1)[:n].numpy().astype(np.int64)
         counts = accepted + 1
         budget = np.full(n, np.iinfo(np.int64).max, dtype=np.int64)

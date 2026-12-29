@@ -3,6 +3,7 @@ in, and the teardowns between them."""
 from __future__ import annotations
 
 import logging
+import threading
 import time as _time
 import traceback
 from collections.abc import Collection, Iterable, Mapping
@@ -53,8 +54,8 @@ logger = logging.getLogger(__name__)
 # Speculation scope (currently): AR engine only, intra-worker, 1-deep,
 # for rids whose loop is still continuing.
 
-# How often the admit fence reports the step it is waiting for. The fence itself
-# never gives up; see ``StepPipeline._await_admit_settled``.
+# How often a wait that never gives up reports the step it is waiting for; see
+# ``StepPipeline._wait_out_launch``.
 _ADMIT_FENCE_WARN_S = 10.0
 
 
@@ -128,11 +129,6 @@ class StepPipeline:
         # ``Speculator.build`` settled, for a TP-async lead step. The error handler
         # owes the followers a marker for any other lead step it drops.
         self._decided: PendingBatch | None = None
-        # The seq of a lockstep step this leader broadcast and has not submitted:
-        # the followers run it unless N's verdict voids it on every rank, so a
-        # raise that drops it must stop this rank (see ``run``). A follower's own
-        # raises are not covered.
-        self._committed: int | None = None
         # lane -> the rows its step in flight holds; replaced, never updated in place
         self._rows_by_lane: Mapping[int, frozenset[int]] = MappingProxyType({})
         # every lane's rows: removes and drains for these are deferred. Shared
@@ -153,20 +149,29 @@ class StepPipeline:
                 self._pass()
             except Exception as e:
                 pending, spec_pending = self.pending, self._spec_pending
+                beside = self._launched_beside()
+                if beside is not None:
+                    # not N's to fail, so back to N's own rows
+                    spec_pending = None
+                    self._hold_rows(CHAIN_LANE, pending.batch.request_to_worker_graph if pending else ())
                 self._handle_error(e, (pending, spec_pending), self._batch, self._speculation)
-                if self._committed is not None:
-                    # Failing the step's rows is all this rank can do: the followers
+                if self.lockstep.committed is not None:
+                    # Failing the step's rows is all this rank can do: the other ranks
                     # are in its collectives, or will be, and no marker releases
                     # them. Stop, and the conductor's dead-worker check fails the
                     # rest instead of the group hanging.
                     raise SystemExit(
-                        f"Worker {self.worker_id}: dropped lockstep step seq {self._committed} "
-                        f"that the followers run ({e!r})"
+                        f"Worker {self.worker_id}: dropped lockstep step seq {self.lockstep.committed} "
+                        f"that the other ranks run ({e!r})"
                     ) from e
-                # Follower: a head from a step that raised must not sit at the
-                # FIFO front with failed rids.
+                for step in (pending, spec_pending):
+                    if step is not None:
+                        self.lockstep.lose_rows(step.node_name, step.batch.request_to_worker_graph)
+                # Follower: a head from a step that failed must not sit at the
+                # FIFO front with failed rids. Rank 0 runs one from any other step.
                 if pending is not None and self.speculator.is_tp_follow_pending(pending):
-                    self.lockstep.close_follow_step(pending)
+                    if pending.future.exception() is not None or self.speculator.step_voids_head(pending):
+                        self.lockstep.close_follow_step(pending)
                 # Leader: a dropped step whose decision never went out (the raise
                 # came before or in the speculation build, or N+1 was already
                 # submitted) leaves the followers awaiting it, and a drain
@@ -180,13 +185,22 @@ class StepPipeline:
                             self.lockstep.maybe_broadcast_nospec(dropped, None)
                 # Clear the in-flight step: its rows are failed and its future
                 # drained, and it must not be post-processed again.
-                self._set_pending(None)
+                self._set_pending(beside)
                 self.speculator.chain_ended()
                 _time.sleep(0.01)
 
     def _set_pending(self, step: PendingBatch | None) -> None:
         self.pending = step
         self._hold_rows(CHAIN_LANE, step.batch.request_to_worker_graph if step else ())
+
+    def _launched_beside(self) -> PendingBatch | None:
+        """Step N+1 when this rank follows its node, took it beside N and has
+        launched it. Rank 0 runs it and goes on from it whatever becomes of N here,
+        so an error in N leaves it in flight, as when it is taken after N."""
+        step, speculation = self._spec_pending, self._speculation
+        if step is None or not speculation.is_yield_away or not self.lockstep.follows(step.node_name):
+            return None
+        return step
 
     def _arm(self, speculation: Speculation) -> None:
         if self.speculator.plans_ahead(speculation):
@@ -196,7 +210,7 @@ class StepPipeline:
         # Reset per pass so the error handler sees only this pass's work: a stale
         # ``batch`` from a previous pass would otherwise be failed twice.
         self._batch = self._spec_pending = self._speculation = None
-        self._decided = self._committed = None
+        self._decided = self.lockstep.committed = None
         phase_period = profiler.PHASE_PERIOD
         iter_start = _time.perf_counter() if phase_period else 0.0
         iter_cpu = _time.thread_time() if phase_period else 0.0
@@ -210,8 +224,6 @@ class StepPipeline:
         speculation, yield_away_from_target = self.speculator.build(self.pending)
         self._speculation = speculation
         self._decided = self.pending
-        if speculation is not None and speculation.tp_seq >= 0 and not self.is_tp_follower:
-            self._committed = speculation.tp_seq
         # inclusive of `speculate` and `worker.schedule_yield_away`
         laps.lap("build_speculation")
         if speculation is not None:
@@ -262,21 +274,23 @@ class StepPipeline:
         batch_partition = self.request_state.get_partition_for_node(batch.node_name)
         if self.enable_nvtx:
             range_pop(synchronize=False)
+        if left_out := self.lockstep.leave_out_failed(batch, node_batch):
+            self.lifecycle.fail(left_out)
+            if not batch.request_to_worker_graph:
+                return
 
         # Nothing speculated this batch, so prepare it here. The GPU thread then
         # admits, plans and runs it inline; the slot is leased inside exec, once
         # the token count is known. A leader stamps the seq it sends; a follower's
         # batch keeps the one it came off the FIFO with; everyone else -1.
         broadcast_seq = self.lockstep.broadcast(node_batch)
-        if broadcast_seq >= 0:
-            self._committed = broadcast_seq
         tp_seq = broadcast_seq if broadcast_seq >= 0 else batch.tp_seq
 
         # Unlike the spec submit, this path doesn't hold off the GIL for the
         # launch, but it still has to be fenceable, or the next pass schedules
         # against an admit that hasn't run.
         step = self.executor.submit(batch, node_batch, partition=batch_partition, tp_seq=tp_seq)
-        self._committed = None
+        self.lockstep.committed = None
         logger.debug("Scheduling: %s %s", batch.node_name, node_batch.request_ids)
         self._set_pending(step)
         if phase_period:
@@ -384,7 +398,7 @@ class StepPipeline:
 
         speculation = self._speculation
         if speculation is not None and not speculation.is_yield_away and self.speculator.step_voids_head(pending):
-            self._committed = None  # when the verdict (a raise, say) is on every rank, every rank voids the head
+            self.lockstep.committed = None  # the verdict is every rank's, so every rank voids the head
         laps.skip()
         # the node has just completed
         self.executor.clear_in_flight(pending.batch)
@@ -512,21 +526,33 @@ class StepPipeline:
             # the GPU thread owns the pre-plan and the rids from here; see _handle_error
             speculation.plan_future = None
             speculation.submitted = True
-            self._committed = None
+            self.lockstep.committed = None
             if self.enable_nvtx:
                 range_pop(synchronize=False)
                 range_push("worker.gpu_submit_queued", synchronize=False)
             # Hold the main thread off the GIL until the GPU thread reaches the
-            # forward launch.
+            # forward launch. A step whose admit waits for the running one's
+            # counts gets there only as that one ends: past a timeout, the
+            # running step's postprocess would contend with that admit and plan
+            # for the GIL while the GPU has nothing to run. The node answers for
+            # every step it runs (``Engine.admit_awaits_counts``), so its prompt
+            # steps are waited out too.
+            engine = self.engine_manager.get_engine(spec_batch.node_name)
             with profiler.span("worker.submit_spec.launch_wait"):
-                spec_node_batch.launch_started_event.wait(timeout=self._launch_wait_s)
+                if engine.admit_awaits_counts(spec_batch.node_name):
+                    self._wait_out_launch(
+                        spec_node_batch.launch_started_event, spec_batch.node_name, spec_batch.graph_walk,
+                        "postprocess of the step before it waits",
+                    )
+                else:
+                    spec_node_batch.launch_started_event.wait(timeout=self._launch_wait_s)
             if profiler.PHASE_PERIOD:
                 profiler.phase_record("submit_spec", _time.perf_counter() - t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
         else:
             # Every rank drops the same rows, so none runs it.
-            self._committed = None
+            self.lockstep.committed = None
             if speculation.plan_future is not None:
                 # All continuing rids were dropped, so no spec batch was submitted.
                 # Drop the orphaned pre-plan so the next step to lease that slot
@@ -612,6 +638,21 @@ class StepPipeline:
 
     # -- steps -------------------------------------------------------------------
 
+    def _wait_out_launch(
+        self, event: threading.Event, node_name: str, graph_walk: str, waiting: str,
+    ) -> None:
+        """Block until a submitted step sets ``event``, its launch or its end
+        without one, however long that takes. A step that is stuck, as behind a
+        TP peer that stalled, is named in a warning every
+        ``_ADMIT_FENCE_WARN_S``, with what is ``waiting`` for it."""
+        waited = 0.0
+        while not event.wait(timeout=_ADMIT_FENCE_WARN_S):
+            waited += _ADMIT_FENCE_WARN_S
+            logger.warning(
+                "Worker %s: still waiting for node=%s walk=%s to admit after %.0f s; %s for it",
+                self.worker_id, node_name, graph_walk, waited, waiting,
+            )
+
     def _await_admit_settled(self, pending: "PendingBatch | None") -> None:
         """Block until the in-flight step has admitted.
 
@@ -626,23 +667,17 @@ class StepPipeline:
 
         It waits however long the admit takes: giving up lets the ranks split,
         and this thread blocks on the step's result later in the pass anyway.
-        Separate from the submitter's ``MSTAR_LAUNCH_WAIT_MS`` wait on the same
-        event, a GIL throttle that is meant to expire.
+        Separate from the submitter's wait on the same event, a GIL throttle
+        that expires after ``MSTAR_LAUNCH_WAIT_MS``, but for a node whose admit
+        waits for counts.
         """
         if pending is None:
             return
         event = pending.node_batch.launch_started_event
         if event is None or event.is_set():
             return
-        waited = 0.0
         with profiler.span("worker.await_admit_settled"):
-            while not event.wait(timeout=_ADMIT_FENCE_WARN_S):
-                waited += _ADMIT_FENCE_WARN_S
-                logger.warning(
-                    "Worker %s: still waiting for node=%s walk=%s to admit after "
-                    "%.0f s; scheduling and teardowns wait for it",
-                    self.worker_id, pending.node_name, pending.graph_walk, waited,
-                )
+            self._wait_out_launch(event, pending.node_name, pending.graph_walk, "scheduling and teardowns wait")
 
     def _hold_rows(self, lane: int, rids: Iterable[int]) -> None:
         """The rows ``lane``'s step in flight holds are now ``rids``. Teardown
@@ -748,9 +783,9 @@ class StepPipeline:
     def _step_result(self, pending: PendingBatch) -> BatchedModelOutput:
         """N's outputs. A forward that raised becomes N's verdict instead: no
         outputs and every row failed (``failed_requests``), which voids a head
-        built on N and lets a step independent of N run. When the raise is on
-        every rank, every rank does so alike. A raise on one rank alone leaves
-        the others in a step it won't run, and the group wedges (#1235)."""
+        built on N and lets a step independent of N run. Every rank of a lockstep
+        node does so alike: one that raises alone stops (``Lockstep.check_failure``),
+        since the others are in a step it won't run (#1235)."""
         try:
             return pending.future.result()
         except Exception as exc:
@@ -765,9 +800,10 @@ class StepPipeline:
     def _await_tp_follow_step(
         self, pending: PendingBatch,
     ) -> tuple[BatchedModelOutput | None, Speculation | None]:
-        """Wait for step N and settle the leader's decision about N+1. Returns
-        ``(outputs or None, armed head or None)``. Once N is done this never
-        returns without a decision: going serial early strands the leader."""
+        """Wait for step N and settle the leader's decision about N+1: a head built
+        from N, a step built beside it, or neither. Returns ``(outputs or None, armed
+        step or None)``. Once N is done this never returns without a decision:
+        going serial early strands the leader."""
         s = pending.tp_seq
         outputs: BatchedModelOutput | None = None
         t_done = last_warn = 0.0
@@ -778,7 +814,18 @@ class StepPipeline:
             if self.lockstep.is_no_spec(s):
                 return outputs, None
             head = self.lockstep.follow_head()
-            if head is not None and head.speculative and head.spec_from_seq == s:
+            beside = head is not None and head.beside_seq == s
+            if beside:
+                # Rank 0 built it from rows that wait on nothing of N's and runs it
+                # whatever N comes to, so N's verdict doesn't matter here.
+                spec = self._follow_beside(pending)
+                if spec is not None:
+                    return outputs, spec
+                if self.executor.landed(pending) or self.lockstep.follow_head() is not head:
+                    # Nothing left to overlap: the serial path takes it once N is
+                    # done. Or it held no rows, and was popped.
+                    return outputs, None
+            elif head is not None and head.speculative and head.spec_from_seq == s:
                 void = self.speculator.step_voids_head(pending) if outputs is not None else None
                 if void is not None and not self.speculator.prefix_cache_open(head.node_name):
                     # The leader clears its speculation on this verdict too.
@@ -792,22 +839,14 @@ class StepPipeline:
                 # leader pre-plans every head it sends and this rank's pages must move as the leader's do.
                 spec = self.speculator.follow(pending)
                 if spec is not None:
-                    # Its rids count as in flight now, so a remove landing before
-                    # submit is deferred like any other; ``_set_pending`` re-derives
-                    # the set on submit.
-                    self._hold_rows(
-                        CHAIN_LANE,
-                        self._rows_by_lane.get(CHAIN_LANE, frozenset()).union(
-                            spec.scheduled_batch.request_to_worker_graph,
-                        ),
-                    )
-                    self._arm(spec)
+                    self._arm_followed(spec)
                     return outputs, spec
                 # Not buildable yet (fresh rid / stream chunk): poll and retry.
             elif head is not None and head.spec_seq > s:
                 self.lockstep.leader_passed(s, head)
                 return outputs, None
-            self.communicator.wait_for_work(20)
+            # N landing wakes nothing, and a step beside it waits here only until then
+            self.communicator.wait_for_work(1 if beside else 20)
             self.ingest.poll()
             self._report_failures()
             # Rank 0 released these before it sends the head this loop waits for.
@@ -820,8 +859,27 @@ class StepPipeline:
                         "Worker %s: still waiting for the leader's decision on "
                         "step seq %d, %.1fs after it finished (head queued: %s)",
                         self.worker_id, s, now - t_done,
-                        head is not None and head.spec_from_seq == s,
+                        head is not None and s in (head.spec_from_seq, head.beside_seq),
                     )
+
+    def _follow_beside(self, pending: PendingBatch) -> Speculation | None:
+        """The step rank 0 built beside ``pending``, built and armed, or None while this
+        rank can't build it."""
+        batch = self.scheduler.follow_beside(pending)
+        if batch is None:
+            return None
+        spec = self.speculator.yield_away(batch)
+        self._arm_followed(spec)
+        return spec
+
+    def _arm_followed(self, spec: Speculation) -> None:
+        # Its rids count as in flight now, so a remove landing before submit is
+        # deferred like any other; ``_set_pending`` re-derives the set on submit.
+        self._hold_rows(
+            CHAIN_LANE,
+            self._rows_by_lane.get(CHAIN_LANE, frozenset()).union(spec.scheduled_batch.request_to_worker_graph),
+        )
+        self._arm(spec)
 
     def _handle_error(
         self,

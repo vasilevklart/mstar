@@ -33,6 +33,7 @@ from mstar.graph.runtime.base import (
     PhasedPostprocess,
     PostprocessNeed,
     PostprocessRequest,
+    RouteInput,
     RouteTensors,
     SendInput,
 )
@@ -309,6 +310,118 @@ def test_a_repeated_step_stops_a_row_at_its_iteration_and_emits_up_to_it(tmp_pat
         for rid, value in zip(frame.body.request_ids, frame.body.values, strict=True):
             sent.setdefault(rid, []).append(value)
     assert sent == {"r0": [1, 2, 3], "r1": [4, EOS]}
+
+
+BOTH = pytest.mark.parametrize("cls", [rust_runtime.RustGraphRuntime, _Reference], ids=["native", "reference"])
+
+
+@BOTH
+@pytest.mark.parametrize("permuted", [False, True], ids=["in_order", "permuted"])
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int32])
+def test_a_verify_steps_runs_leave_as_values_cut_to_their_counts(tmp_path, dtype, permuted, cls):
+    """Each row's block side by side, of which its count goes to the client, in order and in one frame, with nothing
+    stored. The step is one iteration of the loop however long its runs, and the stops are the worker's cut's."""
+    box = ZmqCommunicator("api_server", str(tmp_path))
+    rt = _runtime(cls, str(tmp_path))
+    rids = _start(rt, 3, limits=False)
+    assert rt.pop_rids(NODE, WALK, rids) is not None
+    blocks = {rids[0]: [1, 2, 3], rids[1]: [4, EOS, 5], rids[2]: [6, 7, 8]}
+    counts = dict(zip(rids, (3, 2, 1), strict=True))
+    row_rids = rids[::-1] if permuted else rids
+    # a replay's padding row past the real ones
+    wide = torch.tensor([blocks[r] for r in row_rids] + [[0, 0, 0]], dtype=dtype)
+
+    def request(**changes):
+        return PostprocessRequest(**{**dict(
+            partition=PART, node_name=NODE, graph_walk=WALK, output_signals=[SIG],
+            wg_ids=ParallelList(list(rids), [0] * 3), stops={rids[1]: {LOOP}}, row_rids=row_rids,
+            inline=InlineColumn((SIG,), wide[:, 0]), token_width=3, token_counts=[counts[r] for r in row_rids],
+        ), **changes})
+
+    for changes, reason in (
+        (dict(token_counts=[3, 2]), "takes 1 to 3 for each of 3 rows"), (dict(token_counts=[3, 0, 1]), "takes 1 to 3"),
+        (dict(token_counts=[4, 1, 1]), "takes 1 to 3"), (dict(inline=None), "without an inline column"),
+        (dict(runtime_stops=True, tokens=wide[:, 0]), "with runtime_stops"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            rt.begin_postprocess(request(**changes))
+
+    trace = _drive(rt, request(), {}, model_stops={})
+    assert [t[0] for t in trace] == [PostprocessNeed.SEND, PostprocessNeed.DONE] and trace[-1][2] == [rids[1]]
+    [frame] = _collect(box)
+    sent = {}
+    for rid, value in zip(frame.body.request_ids, frame.body.values, strict=True):
+        sent.setdefault(rid, []).append(value)
+    assert sent == {"r0": [1, 2, 3], "r1": [4, EOS], "r2": [6]}
+    assert [it[LOOP] for it in rt.get_dynamic_loop_iters([rids[0], rids[2]], PART).values] == [1, 1]
+    # a row with no block has nothing the store path could send whole
+    with pytest.raises(RuntimeError, match="several values a row can't take the worker's store path"):
+        rt.begin_postprocess(request(stops={}, row_rids=[*row_rids[:2], 77]))
+
+
+@BOTH
+def test_a_wide_steps_rows_leave_whole_without_counts(tmp_path, cls):
+    box = ZmqCommunicator("api_server", str(tmp_path))
+    rt = _runtime(cls, str(tmp_path))
+    rids = _start(rt, 2, limits=False)
+    assert rt.pop_rids(NODE, WALK, rids) is not None
+    wide = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    _drive(rt, PostprocessRequest(
+        partition=PART, node_name=NODE, graph_walk=WALK, output_signals=[SIG],
+        wg_ids=ParallelList(list(rids), [0, 0]), stops={}, row_rids=rids[::-1],
+        inline=InlineColumn((SIG,), wide[:, 0]), token_width=3,
+    ), {}, model_stops={})
+    [frame] = _collect(box)
+    assert frame.body.request_ids == ["r0"] * 3 + ["r1"] * 3 and frame.body.values == [4, 5, 6, 1, 2, 3]
+
+
+# columns that don't hold the 3 values a row they are read for, each with what the check says of it
+MALFORMED = {
+    "one_value_a_row": (lambda: torch.tensor([1, 2]), 3, "1 apart|at least that far apart"),
+    "no_values": (lambda: torch.ones(2, 3, dtype=torch.int64)[:, 0], 0, "of 0 values a row"),
+    "rows_that_overlap": (lambda: torch.arange(8)[::2][:2], 3, "2 apart|at least that far apart"),
+    # the last row's third value would lie one past the storage's end
+    "past_the_storage": (lambda: torch.arange(6).view(2, 3)[:, 1], 3, "run past the (column's )?5"),
+}
+
+
+@pytest.mark.parametrize("name", list(MALFORMED))
+@pytest.mark.parametrize("by", ["wrapper", "extension", "reference"])
+def test_a_column_that_doesnt_hold_its_values_is_refused_before_a_read(tmp_path, monkeypatch, name, by):
+    """Rust reads each row's values off a raw pointer, so an unchecked layout sends a client other rows' tokens, or
+    whatever lies past the buffer. The extension checks the layout itself, whatever its caller did."""
+    column, width, reason = MALFORMED[name]
+    if by == "extension":
+        monkeypatch.setattr(rust_runtime, "wide_column", lambda column, width: None)
+    rt = _runtime(_Reference if by == "reference" else rust_runtime.RustGraphRuntime, str(tmp_path))
+    rids = _start(rt, 2, limits=False)
+    assert rt.pop_rids(NODE, WALK, rids) is not None
+    with pytest.raises(ValueError, match=reason):
+        rt.begin_postprocess(PostprocessRequest(
+            partition=PART, node_name=NODE, graph_walk=WALK, output_signals=[SIG],
+            wg_ids=ParallelList(list(rids), [0, 0]), stops={}, row_rids=rids,
+            inline=InlineColumn((SIG,), column()), token_width=width,
+        ))
+
+
+def test_the_reference_refuses_what_it_would_read_one_value_of(tmp_path):
+    """A repeated step's stop check, which only the native postprocess has, and tails that don't match the rows."""
+    rt = _runtime(_Reference, str(tmp_path))
+    rids = _start(rt, 2)
+    assert rt.pop_rids(NODE, WALK, rids) is not None
+    wide = torch.tensor([[1, 2, 3], [4, EOS, 5]])
+    with pytest.raises(NotImplementedError, match="one value a row"):
+        rt.begin_postprocess(PostprocessRequest(
+            partition=PART, node_name=NODE, graph_walk=WALK, output_signals=[SIG],
+            wg_ids=ParallelList(list(rids), [0, 0]), runtime_stops=True, tokens=wide[:, 0], row_rids=rids,
+            inline=InlineColumn((SIG,), wide[:, 0]), token_width=3,
+        ))
+    with pytest.raises(ValueError, match="one inline tail per rid"):
+        rt.complete_and_route_batch(RouteInput(
+            partition=PART, graph_walk=WALK, node_name=NODE, output_signals=[SIG],
+            wg_ids=ParallelList(list(rids), [0, 0]), tensors=[], num_tensors=[0, 0],
+            inline_signals=(SIG,), inline_values=[1, 4], inline_tails=[[2, 3]],
+        ))
 
 
 @pytest.mark.parametrize("known", [True, False], ids=["withheld_on_begin", "withheld_on_stops"])

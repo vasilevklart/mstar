@@ -25,6 +25,7 @@ from mstar.engine.resources import (  # noqa: E402
     StepRunner,
     SubmoduleStep,
 )
+from mstar.engine.verify_cut import VERIFY_TOKENS  # noqa: E402
 from mstar.graph.base import GraphEdge, GraphNode, Loop  # noqa: E402
 from mstar.graph.runtime.base import PhasedPostprocess  # noqa: E402
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION  # noqa: E402
@@ -429,6 +430,13 @@ def test_a_by_value_stream_goes_by_value_only_where_its_signal_rides_inline():
     ):
         streams = _inline_streams(submodules, model(by_value), groups)
         assert streams.keys == keys and streams.tensor_streams == {(NODE, WALK): {"token"}}
+
+    # a verify step's rows hold runs, and a value stream takes one token of each; as tensors they stream whole
+    verifies = {NODE: SimpleNamespace(inline_signals=lambda walk: {"token": VERIFY_TOKENS})}
+    with pytest.raises(ValueError, match=f"'{NODE}' streams 'token' by value in walk '{WALK}'.*verify step's runs"):
+        _inline_streams(verifies, model(True))
+    for by_value, groups in ((False, None), (True, lockstep)):
+        assert _inline_streams(verifies, model(by_value), groups).tensor_streams == {(NODE, WALK): {"token"}}
 
 
 def _spoken(outputs, loop_outputs=(), by_value=True):

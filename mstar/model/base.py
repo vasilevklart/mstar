@@ -951,6 +951,11 @@ class Model(ABC):
         """``{node: {combined_walk: {constituent walks}}}``: walks the scheduler may batch together."""
         return {}
 
+    def get_capture_labels(self) -> dict[str, set[str]]:
+        """``{node: {label}}``: the names a node captures graphs under that are no walk's, which steps of its walks
+        replay (`AcceleratorGraphConfig.replay_graph_walks`). `prefill_token_buckets` takes each like a walk."""
+        return {}
+
     def rebuild_policies(self) -> dict[str, RebuildPolicy]:
         """``{node: policy}``: how a request dropped from each node's KV is rebuilt. A node without one never
         drops a request."""

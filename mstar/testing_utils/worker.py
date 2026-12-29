@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import torch
 
+from mstar.distributed.communication import CommGroup, JointGroups
 from mstar.profile.worker import WorkerProfileInfo
 from mstar.worker.admission import Admission
 from mstar.worker.chunk_loops import ChunkLoops
@@ -214,3 +215,19 @@ def deliver(worker: Worker, *messages) -> None:
     worker.ingest._dispatch(list(messages))
     worker.pipeline._report_failures()
     worker.pipeline._teardown(worker.pipeline.in_flight_rids)
+
+
+def make_tp_ranks(*engines) -> list[Worker]:
+    """A ``Worker`` per engine: the ranks of one TP instance, in one process. What a rank reports to the others goes
+    through a store they share (``CommGroup.every_rank_reports``), so each rank's step needs a thread of its own."""
+    store, workers = torch.distributed.HashStore(), []
+    for rank, engine in enumerate(engines):
+        group = CommGroup(my_global_rank=rank, my_group_rank=rank, group_members=list(range(len(engines))))
+        group.store = store
+        joint = JointGroups(tp_group=group, sp_group=CommGroup.trivial(), instance=group)
+        workers.append(make_worker(
+            worker_id=f"w{rank}", graph_runtime=SimpleNamespace(supports_inline_emit=False),
+            engine_manager=SimpleNamespace(get_engine=lambda node, engine=engine: engine),
+            parallel_groups=SimpleNamespace(get_joint_group_for_node=lambda node, joint=joint: joint),
+        ))
+    return workers

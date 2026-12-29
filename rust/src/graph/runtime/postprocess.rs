@@ -21,7 +21,8 @@ pub(super) const NEED_SEND: u8 = 3;
 /// A step's token column, read in place: `rows` integers of `itemsize`
 /// bytes, `stride` elements apart, row i belonging to the caller's
 /// `row_rids[i]`. A step that repeated holds `width` values per row, side by
-/// side, one per iteration. The caller holds the tensor for the step.
+/// side, one per iteration, and a verify step a run of up to `width`. The
+/// caller holds the tensor for the step.
 pub(super) struct TokenColumn {
     ptr: usize,
     rows: usize,
@@ -41,10 +42,27 @@ impl TokenColumn {
         (ptr != 0).then_some(TokenColumn { ptr, rows, stride, itemsize, width: 1 })
     }
 
-    /// The same column with `width` values per row (`stride` at least that).
-    pub(super) fn wide(mut self, width: usize) -> Self {
-        self.width = width.max(1);
-        self
+    /// The same column with `width` values per row, side by side, whose buffer holds `len` values
+    /// from the pointer on (read only for `width` > 1: a column of one a row covers what it holds).
+    /// Refuses a layout that `read_at`, which checks nothing, would read outside its row or the
+    /// buffer.
+    pub(super) fn wide(mut self, width: usize, len: usize) -> PyResult<Self> {
+        if width == 0 || (width > 1 && self.stride < width) {
+            return Err(PyValueError::new_err(format!(
+                "begin_postprocess: a column of {width} values a row, its rows {} apart", self.stride,
+            )));
+        }
+        if width > 1 && self.rows > 0 {
+            let end = (self.rows - 1).checked_mul(self.stride).and_then(|at| at.checked_add(width));
+            if !matches!(end, Some(end) if end <= len) {
+                return Err(PyValueError::new_err(format!(
+                    "begin_postprocess: {} rows of {width} values, {} apart, run past the column's {len}",
+                    self.rows, self.stride,
+                )));
+            }
+        }
+        self.width = width;
+        Ok(self)
     }
 
     /// Row `row`'s value; the callers check `row < self.rows`.
@@ -55,8 +73,8 @@ impl TokenColumn {
     /// Row `row`'s value of iteration `at < self.width`.
     fn read_at(&self, row: usize, iter: usize) -> i64 {
         debug_assert!(row < self.rows && iter < self.width);
-        // SAFETY: row < rows and iter < width, which the callers check against
-        // the column the caller holds for the step.
+        // SAFETY: row < rows and iter < width, which the callers check, and `wide` has checked
+        // that such a value lies in the buffer the caller holds for the step.
         unsafe {
             let at = (self.ptr as *const u8).add((row * self.stride + iter) * self.itemsize);
             if self.itemsize == 8 {
@@ -80,8 +98,8 @@ impl TokenColumn {
         rids.iter().map(|r| row_of.get(r).map(|&i| self.read(i))).collect()
     }
 
-    /// Each row's values after its first, up to the iteration it stopped at
-    /// (`kept`: rid -> iterations that count; a row not there keeps them all).
+    /// Each row's values after its first, up to the last that counts
+    /// (`kept`: rid -> values that count; a row not there keeps them all).
     fn tails_for(&self, rids: &[u32], row_rids: &[u32], kept: &FxHashMap<u32, u32>) -> Option<Vec<Vec<i64>>> {
         let row_of: FxHashMap<u32, usize> =
             row_rids.iter().enumerate().map(|(i, &r)| (r, i)).collect();
@@ -107,7 +125,7 @@ pub(super) struct Stored {
     pub num_tensors: Vec<usize>,
     pub inline_signals: Vec<String>,
     pub inline_values: Vec<Option<i64>>,
-    /// A repeated step's values after each row's first, in `rids` order
+    /// A repeated or verify step's values after each row's first, in `rids` order
     pub inline_tails: Vec<Vec<i64>>,
     pub logprobs: Vec<Option<f64>>,
 }
@@ -150,8 +168,9 @@ pub(super) struct Postprocess {
     pub python_send: bool,
     /// `RouteInput.loop_strides`, in `rids` order; None is 1 each
     pub loop_strides: Option<Vec<u32>>,
-    /// rid -> the iterations of a repeated step that count, for a row that
-    /// stopped inside it: what the device ran past that is dropped
+    /// rid -> the values of its row that count: a repeated step's iterations,
+    /// for a row that stopped inside it (what the device ran past that is
+    /// dropped), or a verify step's run (`set_counts`)
     kept: FxHashMap<u32, u32>,
     pub withheld: Withheld,
     phase: Phase,
@@ -178,6 +197,29 @@ impl Postprocess {
         }
     }
 
+    /// A verify step's runs: row i of the inline column holds `counts[i]`
+    /// values, which the worker cut at the row's stop. So the stops are the
+    /// worker's too.
+    pub(super) fn set_counts(&mut self, counts: Vec<u32>) -> PyResult<()> {
+        let Some((_, column)) = &self.inline else {
+            return Err(PyValueError::new_err("begin_postprocess: token_counts without an inline column"));
+        };
+        if self.runtime_stops {
+            return Err(PyValueError::new_err(
+                "begin_postprocess: token_counts with runtime_stops; a cut run's stops are known",
+            ));
+        }
+        let width = column.width as u32;
+        if counts.len() != self.row_rids.len() || counts.iter().any(|&c| c < 1 || c > width) {
+            return Err(PyValueError::new_err(format!(
+                "begin_postprocess: token_counts takes 1 to {width} for each of {} rows, not {counts:?}",
+                self.row_rids.len(),
+            )));
+        }
+        self.kept = self.row_rids.iter().copied().zip(counts).collect();
+        Ok(())
+    }
+
     /// `_keep_rows`: the rows the step routes, less `dropped`.
     fn keep_rows(&mut self, dropped: &FxHashSet<u32>) {
         if dropped.is_empty() {
@@ -198,12 +240,13 @@ impl Postprocess {
         self.partition_done.retain(|rid| !dropped.contains(rid));
     }
 
-    /// Only the runtime's stop check and inline route read every iteration of
-    /// a step that repeated; the worker's paths would see only the first.
+    /// Only the runtime's stop check and inline route read every value of a
+    /// row that holds several; the worker's paths would see only the first.
     fn refuse_repeated(&self, path: &str) -> PyResult<()> {
-        if self.tokens.as_ref().is_some_and(|t| t.width > 1) {
+        let columns = [self.tokens.as_ref(), self.inline.as_ref().map(|(_, column)| column)];
+        if columns.into_iter().flatten().any(|column| column.width > 1) {
             return Err(PyRuntimeError::new_err(format!(
-                "{}/{}: a step of several iterations can't take the worker's {path} path",
+                "{}/{}: a step of several values a row can't take the worker's {path} path",
                 self.node_name, self.graph_walk,
             )));
         }
@@ -667,5 +710,26 @@ mod tests {
         assert_eq!(pp.partition_done, vec![1]);
         // a dropped row's loop stride leaves with it
         assert_eq!(pp.loop_strides, Some(vec![4, 6]));
+    }
+
+    #[test]
+    fn a_wide_column_reads_inside_its_rows_and_its_buffer_alone() {
+        let buffer: [i64; 8] = [1, 2, 3, -1, 4, 5, 6, -1];
+        let column = |rows, stride| {
+            TokenColumn::new(buffer.as_ptr() as usize, rows, stride, "int64").unwrap()
+        };
+        // the last row needs no more than its own values
+        let wide = column(2, 4).wide(3, 7).unwrap();
+        assert_eq!((wide.read_at(0, 2), wide.read_at(1, 0), wide.read_at(1, 2)), (3, 4, 6));
+        assert!(column(2, 1).wide(1, 0).is_ok() && column(0, 4).wide(3, 0).is_ok());
+        for (rows, stride, width, len) in [
+            (2, 4, 0, 8),              // no values
+            (2, 1, 3, 8),              // rows that overlap
+            (2, 4, 3, 6),              // past the buffer's end
+            (2, 4, 3, 0),              // a length nobody gave
+            (3, usize::MAX / 2, 3, 8), // an offset past usize
+        ] {
+            assert!(column(rows, stride).wide(width, len).is_err(), "{rows} {stride} {width} {len}");
+        }
     }
 }

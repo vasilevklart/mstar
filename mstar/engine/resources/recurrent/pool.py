@@ -435,7 +435,9 @@ class RecurrentStatePool(Resource):
             self._kept -= self._reserved.pop(rid, 0)
             self._drop_lease(rid)
             for key in [k for k in self._restores if k[0] == rid]:
-                self._unref(self._restores.pop(key).slot)
+                # a lease again, as a rollback makes it
+                self._leases[rid] = self._restores.pop(key)
+                self._drop_lease(rid)
             # reserved by an admit whose step never committed (its forward raised)
             for key in [k for k in self._snap_writes if k[0] == rid]:
                 self._snap_free.append(self._snap_writes.pop(key).slot)
@@ -1033,6 +1035,11 @@ class RecurrentStatePool(Resource):
             if lease is not None and lease.label == label:
                 self._drop_lease(rid)
 
+    def end_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> None:
+        if self._world_size > 1:
+            with self._lock:
+                self._drop_lease(rid)
+
     def page_trail(self) -> tuple[int, int] | None:
         with self._lock:
             return self._trail
@@ -1069,7 +1076,7 @@ class RecurrentStatePool(Resource):
             if prefix.tokens == 0 and lease.slot is not None:
                 # a declined hit runs from token 0: give the snapshot back, and
                 # keep the hit, which admit still snapshots the boundary of
-                self._unref(lease.slot)
+                self._drop_lease(rid)
                 self._leases[rid] = lease._replace(slot=None, tokens=0)
                 return
             if prefix.tokens != lease.tokens:
@@ -1079,9 +1086,22 @@ class RecurrentStatePool(Resource):
                 )
 
     def _drop_lease(self, rid: str) -> None:
-        lease = self._leases.pop(rid, None)
-        if lease is not None and lease.slot is not None:
-            self._unref(lease.slot)
+        """The lease goes last, so at one rank a raise leaves it for the request's removal. Above one rank it stops this
+        rank, on whatever thread: until then the snapshot would be held here, and the other ranks could evict it."""
+        lease = self._leases.get(rid)
+        if lease is None:
+            return
+        if lease.slot is not None:
+            try:
+                self._unref(lease.slot)
+            except Exception as error:
+                if self._world_size == 1:
+                    raise
+                raise SystemExit(
+                    f"recurrent state pool {self._name!r}: giving back the snapshot {rid} leased raised, which can "
+                    "leave this rank holding other snapshots than the rest"
+                ) from error
+        del self._leases[rid]
 
     def _unref(self, snap: int) -> None:
         self._snap_refs[snap] -= 1

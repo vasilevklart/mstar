@@ -138,7 +138,10 @@ def _rank(
             get_sharding_config=lambda rid: SimpleNamespace(groups=[group]),
             remove_request=lambda rid: None,
         ),
-        engine_manager=SimpleNamespace(warmup_all=lambda: None, remove_request=_tear_down),
+        engine_manager=SimpleNamespace(
+            warmup_all=lambda: None, remove_request=_tear_down,
+            get_engine=lambda node: SimpleNamespace(admit_awaits_counts=lambda node: False),
+        ),
         communicator=SimpleNamespace(send=_send, wait_for_work=lambda timeout: None),
         request_state=request_state, tensor_manager=tensor_manager,
         streams=StreamBufferManager(request_state, tensor_manager, []),
@@ -245,7 +248,9 @@ def test_rank_0_holds_a_removal_until_a_step_carries_its_journal(monkeypatch):
     w, log = _rank(monkeypatch, tp_rank=0, inbox=[[RemoveRequest(request_id="idle")]])
     w.lockstep._led, w.lockstep._followers = frozenset({NODE}), {NODE: ["rank1"]}
     owed = set()
-    w.engine_manager.get_engine = lambda node: SimpleNamespace(owes_moves=lambda: bool(owed))
+    w.engine_manager.get_engine = lambda node: SimpleNamespace(
+        owes_moves=lambda: bool(owed), admit_awaits_counts=lambda node: False,
+    )
     broadcast, process = w.lockstep.broadcast, w.ingest.process_messages
 
     def _logged(node_batch, **kwargs):
@@ -397,6 +402,7 @@ def test_a_follower_that_drops_a_step_tears_down_before_it_takes_the_next(monkey
     w, log = _rank(monkeypatch, tp_rank=1, inbox=[[], [removal]])
     w.engine_manager.get_engine = lambda node: SimpleNamespace(
         prefix_cache_open=lambda node: cache_open, drop_cached_prefix=lambda head: None,
+        admit_awaits_counts=lambda node: False,
     )
     # N+1 is voided, so after it the serial path's next step is N+2
     w.scheduler.steps += [None, [HANDLES["kept"]]]

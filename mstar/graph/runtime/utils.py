@@ -4,10 +4,15 @@ from pathlib import Path
 # A checkout's rust/, beside its mstar/ package. An installed wheel has none.
 CHECKOUT_RUST = Path(__file__).resolve().parents[3] / "rust"
 
+# The newest arguments the runtime passes ``GraphRuntime.begin_postprocess`` on every step
+_POSTPROCESS_ARGS = ("token_counts", "token_len", "inline_len")
+
 
 def require_rust_extension(rust_dir: Path = CHECKOUT_RUST) -> None:
     """Raise, saying how to get it, if the ``mstar_rust`` extension is missing
-    or, in a checkout, was built from other sources than ``rust_dir``.
+    or older than this ``mstar``: in a checkout, built from other sources than
+    ``rust_dir``; in an install, which has no sources to compare, without the
+    newest arguments the runtime passes it.
 
     A build from older sources at the same version imports fine and then fails
     mid-request. Each worker checks its own host's build.
@@ -22,6 +27,14 @@ def require_rust_extension(rust_dir: Path = CHECKOUT_RUST) -> None:
             "(see docs/mintlify/installation.mdx#rust)."
         ) from e
     if not is_mstar_rust_crate(rust_dir):
+        takes = getattr(mstar_rust.GraphRuntime.begin_postprocess, "__text_signature__", None) or ""
+        if missing := [name for name in _POSTPROCESS_ARGS if name not in takes]:
+            raise ImportError(
+                f"The mstar_rust build at {mstar_rust.__file__} is older than this mstar: its "
+                f"GraphRuntime.begin_postprocess doesn't take {', '.join(missing)}. If a leftover build is "
+                "shadowing the mstar-ai wheel's copy, `pip uninstall mstar-rust`; otherwise upgrade mstar-ai, or "
+                "rebuild from this version's sources with `maturin develop --release -m rust/Cargo.toml`."
+            )
         return
     # Content, not mtimes: a branch switch or stash pop that rewrites a file
     # unchanged leaves the build valid.

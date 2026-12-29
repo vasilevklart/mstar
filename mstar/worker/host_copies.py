@@ -15,6 +15,7 @@ from typing import NamedTuple
 import torch
 
 from mstar.communication.tensors import NameToTensorList
+from mstar.engine.verify_cut import VERIFY_EMITTED, VERIFY_TOKENS
 from mstar.model.submodule_base import BatchedModelOutput, HostRows
 from mstar.utils.device import DeviceCapability
 
@@ -29,6 +30,19 @@ def _host_column(host_rows: HostRows | None, name: str) -> torch.Tensor | None:
     if not torch.is_tensor(buf) or buf.dim() == 0 or buf.numel() == 0:
         return None
     return buf.reshape(buf.shape[0], -1)[:, 0]
+
+
+def verify_runs(host_rows: HostRows | None, name: str | None) -> tuple[int, list[int] | None]:
+    """The values each row of host buffer ``name`` holds, and how many of them count per row: a verify step's block,
+    whose runs the engine's token cut has ended, and one value a row anywhere else."""
+    if name != VERIFY_TOKENS:
+        return 1, None
+    block = host_rows.buffers[VERIFY_TOKENS]
+    # the cut has checked that a row is k + 1 wide (`VerifyCut.cut`)
+    if block.dim() != 2 or not block.shape[1] or block.stride(1) != 1 or block.stride(0) < block.shape[1]:
+        raise ValueError(f"{VERIFY_TOKENS!r} of shape {tuple(block.shape)} and strides {block.stride()}: a verify "
+                         "step's block is [rows, k + 1], each row's values side by side in memory")
+    return block.shape[1], host_rows.buffers[VERIFY_EMITTED].tolist()
 
 
 class _LazyPerRid(Mapping):
@@ -395,8 +409,10 @@ class HostCopies:
             or not self.device_capability.is_available
         ):
             if outputs.check_stop_buffers is not None and row_rids is not None:
-                # host tensors already (a CPU device): only the re-keying
-                host = outputs.check_stop_buffers
+                # host tensors already (a CPU device): only the re-keying, in the dense layout a pinned copy has, since
+                # the runtime reads a verify step's rows in place
+                host = {name: buf.contiguous() if torch.is_tensor(buf) else buf
+                        for name, buf in outputs.check_stop_buffers.items()}
                 return (
                     rows_to_per_rid(host, row_rids, _HostSpans.of(outputs)),
                     _host_rows(outputs, row_rids, host),

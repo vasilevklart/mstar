@@ -22,6 +22,7 @@ from mstar.distributed.communication import CommGroup  # noqa: E402
 from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner  # noqa: E402
 from mstar.engine.resources import resident as resident_mod  # noqa: E402
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec  # noqa: E402
+from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAManager  # noqa: E402
 from mstar.engine.resources.base import CGSlotKey, MoveKind, Residency, Resource  # noqa: E402
 from mstar.engine.resources.context_parallel import TPPlacement  # noqa: E402
 from mstar.engine.resources.kv import manager as manager_mod  # noqa: E402
@@ -1273,17 +1274,18 @@ def _preplan_batch(planner, rids, bs):
     ctx.resident = planner
     return SimpleNamespace(
         node_name="n", inputs=[SimpleNamespace() for _ in rids], request_ids=list(rids), per_request_info={},
-        step_context=ctx, preplan_event=None, preplanned_rids=None, step=None, uniform_inputs=None,
+        step_context=ctx, preplan_event=None, preplanned_rids=None, step=None, uniform_inputs=None, tp_seq=-1,
     )
 
 
-@pytest.mark.parametrize("raiser", ["resident", "runner"])
+@pytest.mark.parametrize("raiser", ["resident", "runner", "a later resource's admit"])
 def test_a_raise_in_the_preplan_gives_its_reservation_back(monkeypatch, raiser):
     """`pre_admit` reserved a crossing page and something raises before the stage
     is done. The plan thread's wrapper unwinds the pre-plan as it does one thrown
     away: the page goes back, so rank 0 holds no page a TP follower that never
     planned the step lacks, the in-flight mark goes, and exec's admit takes the page
-    again. The same for a raise from the planner and from the runner's own pre-plan."""
+    again. The same for a raise from the planner, from the runner's own pre-plan, and
+    from a resource `pre_admit` reaches after the KV."""
     res = _resources()
     planner = ResidentPlanner("n", {WALK}, {k: res[k] for k in ("kv", "pool", "rope")}, CPU, max_bs=4)
     _ingest(res, 1)
@@ -1298,8 +1300,9 @@ def test_a_raise_in_the_preplan_gives_its_reservation_back(monkeypatch, raiser):
     monkeypatch.setattr(torch, "Event", _RecordedEvent)
     engine = _preplan_engine(res, planner)
     batch = _preplan_batch(planner, [1], 1)
-    target = planner if raiser == "resident" else engine._runner
-    name = "plan" if raiser == "resident" else "pre_plan"
+    target, name = {
+        "resident": (planner, "plan"), "runner": (engine._runner, "pre_plan"),
+    }.get(raiser, (res["rope"], "admit"))
     real = getattr(target, name)
 
     def boom(*args, **kwargs):
@@ -1311,7 +1314,7 @@ def test_a_raise_in_the_preplan_gives_its_reservation_back(monkeypatch, raiser):
     monkeypatch.setattr(target, name, real)
 
     assert batch.preplan_event is None and batch.preplanned_rids is None and batch.step is None
-    assert engine._pre_plan_done["n"].recorded
+    assert name == "admit" or engine._pre_plan_done["n"].recorded
     assert engine._runner._pre_admitted is None and not engine._runner.staged
     assert not stream.step_in_flight
     assert len(stream.page_indices) == 1
@@ -2105,17 +2108,19 @@ def test_a_context_parallel_pool_refuses():
     assert planner is None and "context-parallel" in why
 
 
-def test_the_mla_layout_refuses():
-    """GLM-5.2's latent pages have no K/V axis to write through."""
+def test_a_dense_mla_read_refuses():
+    """A latent pool's writes read its tables as keys' and values' do. FlashInfer plans a dense read on the host."""
     kv = KVManager(
         cfg=PagedKVConfig(
             num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=512, max_num_pages=64, page_size=PAGE,
-            layout=KVLayout.MLA, kv_lora_rank=4, qk_rope_head_dim=4,
+            layout=KVLayout.MLA, kv_lora_rank=4, qk_rope_head_dim=4, num_qo_heads=2,
         ),
         name="kv", joint_comm_group=None, transfer_engine_info=None, device=CPU, dtype=torch.float32,
     )
-    planner, why = _build({"kv": kv})
-    assert planner is None and "MLA" in why
+    assert _build({"kv": kv})[0] is not None
+    dense = FlashInferMLAManager("kv", device=CPU, dtype=torch.float32, kv_config=kv.config, sm_scale=1.0)
+    planner, why = _build({"kv": kv, "attn": dense})
+    assert planner is None and "MLA read of every entry" in why
 
 
 def _sliding_window_pool() -> KVManager:
@@ -2156,7 +2161,6 @@ def test_a_pool_without_a_sink_refuses():
     ("mstar.engine.resources.attn.cross", "CrossAttentionManager"),
     ("mstar.engine.resources.kv.bounded.manager", "BoundedKVManager"),
     ("mstar.engine.resources.attn.dense", "DenseAttentionManager"),
-    ("mstar.engine.resources.attn.flashinfer_mla", "FlashInferMLAManager"),
     ("mstar.engine.resources.linear_attn.mamba2", "Mamba2Manager"),
     ("mstar.engine.resources.kv.ring.manager", "RingKVManager"),
 ])

@@ -8,8 +8,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import sysconfig
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -68,6 +70,20 @@ def test_a_directory_that_is_not_the_mstar_rust_crate_is_not_checked(tmp_path):
     (tmp_path / "rust").mkdir()
     (tmp_path / "rust" / "Cargo.toml").write_text('[package]\nname = "other"\n')
     require_rust_extension(tmp_path / "rust")
+
+
+def test_an_install_refuses_a_build_older_than_it(tmp_path, monkeypatch):
+    """An install has no sources to hash, and a leftover ``maturin develop`` build at the wheel's version shadows it.
+    Unrefused, its first postprocess of any model raises a TypeError."""
+    now = mstar_rust.GraphRuntime.begin_postprocess.__text_signature__
+    before = now[:now.index(", token_counts")] + ")"
+    monkeypatch.setitem(sys.modules, "mstar_rust", SimpleNamespace(
+        __file__="/old/mstar_rust.so", GraphRuntime=SimpleNamespace(
+            begin_postprocess=SimpleNamespace(__text_signature__=before))))
+    with pytest.raises(ImportError, match=(
+            "/old/mstar_rust.so is older than this mstar.*token_counts, token_len, inline_len.*"
+            "`pip uninstall mstar-rust`.*`maturin develop --release -m rust/Cargo.toml`")):
+        require_rust_extension(tmp_path / "rust")
 
 
 SERVER = RUST / "server" / "target" / "release" / "mstar-server"

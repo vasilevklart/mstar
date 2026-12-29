@@ -19,6 +19,7 @@ from mstar.engine.precision import (
 from mstar.engine.resources import ResourceReqConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.state.analysis import declaration_digests, digest_mismatch, quant_mismatch
+from mstar.engine.verify_cut import VERIFY_TOKENS
 from mstar.graph.base import GraphNode
 from mstar.graph.runtime.base import GraphRuntime, inline_column
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
@@ -57,20 +58,21 @@ def _prefill_token_buckets(model_config: dict) -> Mapping:
 def _split_token_ladders(
     ladders: Mapping[str, Mapping], model: Model,
 ) -> tuple[dict[str, dict], dict[str, dict]]:
-    """Each node's ladders by walk (a walk the node is in, or a combined walk
-    of it), which its packed captures take (`apply_token_ladders`), and by
-    any other name, which can only be a piecewise region's label
-    (`Engine._build_piecewise_runners` checks that, once the node declares
-    its regions). Refuses, from the config and the model's graph alone, a
-    ladder that is not one, a region's that is not a list, and a walk of the
-    model that does not run the node."""
+    """Each node's ladders by walk (a walk the node is in, a combined walk of
+    it, or a label it captures under, `Model.get_capture_labels`), which its
+    packed captures take (`apply_token_ladders`), and by any other name, which
+    can only be a piecewise region's label (`Engine._build_piecewise_runners`
+    checks that, once the node declares its regions). Refuses, from the config
+    and the model's graph alone, a ladder that is not one, a region's that is
+    not a list, and a walk of the model that does not run the node."""
     graphs = model.get_graph_walk_graphs()
-    combined = model.get_combined_graph_walks()
-    every_walk = set(graphs) | {name for walks in combined.values() for name in walks}
+    combined, labels = model.get_combined_graph_walks(), model.get_capture_labels()
+    every_walk = set(graphs).union(*combined.values(), *labels.values())
     by_walk: dict[str, dict] = {}
     by_region: dict[str, dict] = {}
     for node, named in ladders.items():
-        walks = {walk for walk, graph in graphs.items() if node in graph.get_nodes()} | set(combined.get(node, {}))
+        walks = {walk for walk, graph in graphs.items() if node in graph.get_nodes()}
+        walks |= {*combined.get(node, ()), *labels.get(node, ())}
         for name, ladder in named.items():
             check_token_ladder(f"{node}/{name}", ladder)
             if name in walks:
@@ -207,7 +209,8 @@ def _inline_streams(
     only when its signal rides the step's inline column (``inline_column``);
     every other stream, and a lockstep node's (whose replicated stream's
     consumer counts items from every rank, which a value cannot say), keeps
-    its tensors.
+    its tensors. A verify step's runs are refused: such a stream takes one value
+    a row.
 
     A signal of the column is carried when every edge of it rides too: a
     client emit or a by-value stream, neither persisted, or an empty
@@ -237,6 +240,12 @@ def _inline_streams(
                 if edge.name in by_value and not lockstep:
                     keys.add((name, edge.name))
                     if edge.name in riding:
+                        if inline[edge.name] == VERIFY_TOKENS:
+                            raise ValueError(
+                                f"{type(model).__name__}: {name!r} streams {edge.name!r} by value in walk {walk!r}, "
+                                "whose rows are a verify step's runs; a by-value stream takes one value a row, so its "
+                                "consumer would get the first token of each. Drop by_value from its Connection"
+                            )
                         continue
                 tensor_streams.setdefault((name, walk), set()).add(edge.name)
             if riding:

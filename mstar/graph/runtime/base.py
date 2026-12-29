@@ -492,6 +492,10 @@ class RouteInput(NamedTuple):
     # `supports_inline_emit` ignores both.
     inline_signals: tuple[str, ...] | list[str] = ()
     inline_values: tuple[int | None, ...] | list[int | None] = ()
+    # Each row's further values, in the same order, where a step's column holds
+    # several a row (``PostprocessRequest.token_width``): its client emits carry
+    # them after the first, in the same frame. Empty, one value a row.
+    inline_tails: tuple[list[int], ...] | list[list[int]] = ()
     # The log-prob of the token row i sampled (None without one): it rides
     # with the row's client emits of this step, inline or in a tensor emit's
     # metadata. Empty when no row has one.
@@ -648,9 +652,31 @@ class PostprocessRequest(NamedTuple):
     python_send: bool = False
     # wg_ids.keys[i]'s ``RouteInput.loop_strides``; None, 1 each
     loop_strides: list[int] | None = None
-    # values per row of ``tokens`` and ``inline``: one per iteration of a
-    # repeated step, side by side
+    # values per row of ``tokens`` and ``inline``, side by side (``wide_column``):
+    # one per iteration of a repeated step, or a verify step's run
     token_width: int = 1
+    # how many of them count on each row of ``row_rids``, for a run the worker
+    # has cut and whose stops it knows; None, all
+    token_counts: list[int] | None = None
+
+
+def wide_column(column: "torch.Tensor", width: int) -> "torch.Tensor":
+    """``[rows, width]``: a step's 1-D host column with the ``width`` values each of its rows holds side by side in
+    memory, a view. ``column`` itself covers only each row's first, so a layout whose others would be the next row's,
+    or past the end of its storage, is refused."""
+    if column.dim() != 1 or width < 1 or (width > 1 and column.stride(0) < width):
+        raise ValueError(f"a column of {width} values a row is a 1-D view of rows at least that far apart, not shape "
+                         f"{tuple(column.shape)} with strides {column.stride()}")
+    rows, stride = column.shape[0], column.stride(0)
+    held = values_held(column)
+    if rows and (rows - 1) * stride + width > held:
+        raise ValueError(f"{rows} rows of {width} values, {stride} apart, run past the {held} in the column's storage")
+    return column.as_strided((rows, width), (stride, 1))
+
+
+def values_held(column: "torch.Tensor") -> int:
+    """How many values ``column``'s storage holds from its first one on."""
+    return column.untyped_storage().nbytes() // column.element_size() - column.storage_offset()
 
 
 class RouteTensors(NamedTuple):
@@ -735,6 +761,7 @@ class PhasedPostprocess:
     _postprocess: _Postprocess | None = None
 
     def begin_postprocess(self, request: PostprocessRequest) -> PostprocessStep:
+        self._check_runs(request)
         self._postprocess = _Postprocess(
             request, partition_done=list(request.partition_done), withheld=request.withheld,
         )
@@ -793,11 +820,17 @@ class PhasedPostprocess:
             if not pp.wg_ids.keys:
                 self._postprocess = None  # every row was dropped
                 return pp.step(PostprocessNeed.DONE)
-            inline_values = None if req.inline is None else self._inline_values(pp)
-            if inline_values is None and pp.stored is None:
+            rows = None if req.inline is None else self._inline_values(pp)
+            if rows is None and pp.stored is None:
+                if req.token_width > 1:
+                    raise RuntimeError(f"{req.node_name}/{req.graph_walk}: a step of several values a row can't take "
+                                       "the worker's store path")
                 return pp.step(PostprocessNeed.STORE)
             n = len(pp.wg_ids.keys) * len(req.output_signals)
-            stored = pp.stored or RouteTensors([], [0] * n, req.inline.signals, inline_values)
+            stored, tails = pp.stored, []
+            if stored is None:
+                stored = RouteTensors([], [0] * n, req.inline.signals, [row[0] for row in rows])
+                tails = [row[1:] for row in rows]
             loop_strides = req.loop_strides
             if loop_strides is not None and len(pp.wg_ids.keys) != len(loop_strides):
                 stride_of = dict(zip(req.wg_ids.keys, loop_strides, strict=True))
@@ -807,7 +840,7 @@ class PhasedPostprocess:
                 output_signals=req.output_signals, wg_ids=pp.wg_ids,
                 tensors=stored.tensors, num_tensors=stored.num_tensors,
                 inline_signals=stored.inline_signals, inline_values=stored.inline_values,
-                logprobs=stored.logprobs,
+                inline_tails=tails, logprobs=stored.logprobs,
                 walks=req.walks if pp.rid_walk_idx is not None else None,
                 rid_walk_idx=pp.rid_walk_idx, loop_strides=loop_strides, withheld=pp.withheld,
             ))
@@ -862,17 +895,36 @@ class PhasedPostprocess:
         return stopped
 
     @staticmethod
-    def _inline_values(pp: _Postprocess) -> list[int] | None:
-        """The inline column in route order; None when a row has no value."""
+    def _check_runs(req: PostprocessRequest) -> None:
+        """Refuse the rows of several values this can't read, as the native postprocess does, and a repeated step's
+        stop check, which only that one has: ``check_stops`` reads one value a row."""
+        counts, width = req.token_counts, req.token_width
+        if counts is None:
+            if width > 1 and req.runtime_stops:
+                raise NotImplementedError("the reference postprocess checks the stops of one value a row")
+            return
+        if req.inline is None:
+            raise ValueError("begin_postprocess: token_counts without an inline column")
+        if req.runtime_stops:
+            raise ValueError("begin_postprocess: token_counts with runtime_stops; a cut run's stops are known")
+        if len(counts) != len(req.row_rids) or not all(1 <= c <= width for c in counts):
+            raise ValueError(f"begin_postprocess: token_counts takes 1 to {width} for each of {len(req.row_rids)} "
+                             f"rows, not {counts}")
+
+    @staticmethod
+    def _inline_values(pp: _Postprocess) -> list[list[int]] | None:
+        """Each routed row's values off the inline column, up to the last that counts (``token_counts``), in route
+        order; None when a row has none."""
         req = pp.request
-        values = req.inline.column.tolist()
+        values = wide_column(req.inline.column, req.token_width).tolist()
+        counts = req.token_counts or [req.token_width] * len(req.row_rids)
         row_of = {rid: i for i, rid in enumerate(req.row_rids)}
         out = []
         for rid in pp.wg_ids.keys:
             i = row_of.get(rid)
             if i is None or i >= len(values):
                 return None
-            out.append(values[i])
+            out.append(values[i][:counts[i]])
         return out
 
 

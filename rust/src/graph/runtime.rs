@@ -1258,8 +1258,8 @@ pub struct RouteArg {
     /// route input.
     inline_signals: Vec<String>,
     inline_values: Vec<Option<i64>>,
-    /// A repeated step's values after each row's first, in `rids` order, or
-    /// empty for a step that ran once.
+    /// A repeated or verify step's values after each row's first, in `rids`
+    /// order, or empty (or absent) for one value a row.
     inline_tails: Vec<Vec<i64>>,
     /// `withheld_rids[i]`: the rows whose stop check withheld
     /// `withheld_signals[i]`. An inline signal's edges that ride inline route
@@ -1304,7 +1304,7 @@ impl<'py> FromPyObject<'py> for RouteArg {
             num_tensors: r.num_tensors,
             inline_signals: optional_item(ob, "inline_signals")?.unwrap_or_default(),
             inline_values: optional_item(ob, "inline_values")?.unwrap_or_default(),
-            inline_tails: Vec::new(),
+            inline_tails: optional_item(ob, "inline_tails")?.unwrap_or_default(),
             withheld_signals: optional_item(ob, "withheld_signals")?.unwrap_or_default(),
             withheld_rids: optional_item(ob, "withheld_rids")?.unwrap_or_default(),
             logprobs: optional_item(ob, "logprobs")?.unwrap_or_default(),
@@ -2685,6 +2685,11 @@ impl GraphRuntime {
                 "complete_and_route_batch: one loop stride per rid",
             ));
         }
+        if !input.inline_tails.is_empty() && input.inline_tails.len() != input.rids.len() {
+            return Err(PyValueError::new_err(
+                "complete_and_route_batch: one inline tail per rid",
+            ));
+        }
         // Per walk: its worker graph, the node there, the graph, the walk, and
         // the local worker graphs live in it (the done-sweep below intersects
         // each request's registered graphs with these).
@@ -3524,7 +3529,10 @@ impl GraphRuntime {
     /// and inline columns are host views the caller keeps alive until the
     /// step is done: `rows` integers of `dtype`, `stride` elements apart, row
     /// i belonging to `row_rids[i]`; a null pointer is no column, as are no
-    /// `inline_signals`. `withheld_rids[i]` are the rows whose stop check
+    /// `inline_signals`. Each row holds `token_width` values side by side, of
+    /// which `token_counts[i]` count (None: all). Past one a row, `token_len`
+    /// and `inline_len` are how many values each column's buffer holds from
+    /// its pointer on. `withheld_rids[i]` are the rows whose stop check
     /// withheld `withheld_signals[i]` (`RouteArg`).
     #[pyo3(signature = (
         partition, node_name, graph_walk, output_signals, rids, walks, rid_walk_idx,
@@ -3532,7 +3540,8 @@ impl GraphRuntime {
         token_ptr, token_rows, token_stride, token_dtype, row_rids,
         inline_signals, inline_ptr, inline_rows, inline_stride, inline_dtype,
         partition_done, python_send, loop_strides = None, token_width = 1,
-        withheld_signals = Vec::new(), withheld_rids = Vec::new(),
+        withheld_signals = Vec::new(), withheld_rids = Vec::new(), token_counts = None,
+        token_len = 0, inline_len = 0,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn begin_postprocess(
@@ -3546,15 +3555,17 @@ impl GraphRuntime {
         inline_stride: usize, inline_dtype: &str,
         partition_done: Vec<u32>, python_send: bool, loop_strides: Option<Vec<u32>>,
         token_width: usize,
-        withheld_signals: Vec<String>, withheld_rids: Vec<Vec<u32>>,
+        withheld_signals: Vec<String>, withheld_rids: Vec<Vec<u32>>, token_counts: Option<Vec<u32>>,
+        token_len: usize, inline_len: usize,
     ) -> PyResult<postprocess::PostprocessOut> {
         let tokens = postprocess::TokenColumn::new(token_ptr, token_rows, token_stride, token_dtype)
-            .map(|col| col.wide(token_width));
+            .map(|col| col.wide(token_width, token_len)).transpose()?;
         let inline = if inline_signals.is_empty() {
             None
         } else {
             postprocess::TokenColumn::new(inline_ptr, inline_rows, inline_stride, inline_dtype)
-                .map(|col| (inline_signals, col.wide(token_width)))
+                .map(|col| col.wide(token_width, inline_len)).transpose()?
+                .map(|col| (inline_signals, col))
         };
         let mut pp = postprocess::Postprocess::new(
             partition, node_name, graph_walk, output_signals, rids, walks, rid_walk_idx,
@@ -3562,6 +3573,9 @@ impl GraphRuntime {
             tokens, row_rids, inline, partition_done, python_send, loop_strides,
         );
         pp.withheld = postprocess::Withheld { signals: withheld_signals, rids: withheld_rids };
+        if let Some(counts) = token_counts {
+            pp.set_counts(counts)?;
+        }
         self.postprocess = None;
         self.pp_run(py, pp)
     }
@@ -3845,7 +3859,7 @@ impl GraphRuntime {
                                 self.interner.name(modality).to_string(),
                                 value,
                             ));
-                            // one row of the frame per iteration, in order: a step that repeated
+                            // one row of the frame per value, in order: a step that repeated, or a verify step's run
                             let tails = if emit_inline_tails.is_empty() {
                                 Vec::new()
                             } else {

@@ -55,6 +55,8 @@ from mstar.graph.runtime.base import (
     SpeculationOutput,
     SpeculationPrepInput,
     SpeculationPrepOutput,
+    values_held,
+    wide_column,
 )
 from mstar.model.base import WorkerGraph
 from mstar.model.submodule_base import StopPolicy
@@ -221,6 +223,15 @@ def _column(t: torch.Tensor | None) -> tuple[int, int, int, str]:
     if t is None:
         return 0, 0, 0, ""
     return t.data_ptr(), t.shape[0], t.stride(0), _dtype_name(t.dtype)
+
+
+def _wide_len(t: torch.Tensor | None, width: int) -> int:
+    """``values_held`` of a column that holds ``width`` values a row, whose layout is checked first; 0 for one value
+    a row, all of which the column covers."""
+    if t is None or width == 1:
+        return 0
+    wide_column(t, width)
+    return values_held(t)
 
 
 def _withheld_columns(withheld: Mapping[str, list[int]] | None) -> dict[str, list]:
@@ -685,6 +696,7 @@ class RustGraphRuntime(GraphRuntime):
             "num_tensors": list(input.num_tensors),
             "inline_signals": list(input.inline_signals),
             "inline_values": list(input.inline_values),
+            "inline_tails": list(input.inline_tails),
             "logprobs": list(input.logprobs),
             "walks": input.walks,
             "rid_walk_idx": input.rid_walk_idx,
@@ -777,9 +789,10 @@ class RustGraphRuntime(GraphRuntime):
         self._postprocess_request = request
         self._postprocess_nogil_ns = 0
         stops = request.stops or {}
-        inline = request.inline
+        inline, width = request.inline, request.token_width
+        column = None if inline is None else inline.column
         ptr, rows, stride, dtype = _column(request.tokens)
-        iptr, irows, istride, idtype = _column(None if inline is None else inline.column)
+        iptr, irows, istride, idtype = _column(column)
         out = self._rust.begin_postprocess(
             partition=request.partition, node_name=request.node_name,
             graph_walk=request.graph_walk, output_signals=list(request.output_signals),
@@ -791,7 +804,8 @@ class RustGraphRuntime(GraphRuntime):
             inline_signals=[] if inline is None else list(inline.signals),
             inline_ptr=iptr, inline_rows=irows, inline_stride=istride, inline_dtype=idtype,
             partition_done=list(request.partition_done), python_send=request.python_send,
-            loop_strides=request.loop_strides, token_width=request.token_width,
+            loop_strides=request.loop_strides, token_width=width, token_counts=request.token_counts,
+            token_len=_wide_len(request.tokens, width), inline_len=_wide_len(column, width),
             **_withheld_columns(request.withheld),
         )
         return self._postprocess_step(out)

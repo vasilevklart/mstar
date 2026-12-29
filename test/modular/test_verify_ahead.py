@@ -9,15 +9,19 @@ from __future__ import annotations
 
 import re
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 sys.path.insert(0, ".")
 sys.path.insert(0, "test/modular")
 
 from test_state_verify import _handle, _StubKV  # noqa: E402
 
+from mstar.distributed.communication import CommGroup  # noqa: E402
 from mstar.engine.engine import Engine  # noqa: E402
 from mstar.engine.resources.step import BucketKey  # noqa: E402
 from mstar.engine.state.adapters import RewindRun  # noqa: E402
@@ -26,23 +30,25 @@ NODE, WALK = "LLM", "decode"
 
 
 def _engine(reads=True, resident=True, hosted=(), capped=True, ahead=True, dropped=(), inputs=("text_inputs",),
-            peer=True, peer_wired=True, optional=False, serial=False):
+            peer=True, peer_wired=True, optional=False, waits=False, peer_waits=True, serial=False, group=None):
     """The engine state `_plan_verify_ahead` reads, for one verify node whose verify walk is ``WALK``, whose captures
     of ``dropped`` (walk, batch size) pairs failed, whose steps take ``inputs`` off the node's last step, whose
     lockstep instance has a ``peer`` rank that can (or can't) plan ahead and whose looped-back rows get (or miss,
-    ``peer_wired``) their routed reads, whose verify ahead is ``optional`` (``draft.mode: auto``), and which runs
-    tensor parallel without TP async scheduling where ``serial``. Its runtime's ``held`` lists the nodes it was told to
-    hold synchronous."""
+    ``peer_wired``) their routed reads, whose verify ahead is ``optional`` (``draft.mode: auto``) and ``waits`` for its
+    counts where it must (as its peer can, or can't, ``peer_waits``), and which runs tensor parallel without TP async
+    scheduling where ``serial``. ``group``: a real one in the stubbed peer's place. Its runtime's ``held`` lists the
+    nodes it was told to hold synchronous."""
     kv = _StubKV()
     run = RewindRun(_handle(kv=kv), kv)
     planner = SimpleNamespace(walks=frozenset({WALK}), host_planned=lambda walk: list(hosted)) if resident else None
     mgmt = SimpleNamespace(
         submodule=SimpleNamespace(reads_loopback=lambda walk: reads and walk == WALK,
                                   device_loopback=SimpleNamespace(signal="text_inputs"),
-                                  verify_ahead_optional=optional),
+                                  verify_ahead_optional=optional, verify_ahead_waits=waits),
         # the flags ANDed with the peer's, as `JointGroups.agree` reduces them over the instance
-        joint_comm_group=SimpleNamespace(agree=lambda values: [min(values[0], int(peer and peer_wired)),
-                                                               min(values[1], int(peer_wired))]),
+        joint_comm_group=group or SimpleNamespace(agree=lambda values: [min(values[0], int(peer and peer_wired)),
+                                                                        min(values[1], int(peer_wired)),
+                                                                        min(values[2], int(peer_waits))]),
         resident=planner,
         accelerator_graph_runner=SimpleNamespace(
             max_batch_size_for=lambda walk: 8 if capped else None,
@@ -54,7 +60,7 @@ def _engine(reads=True, resident=True, hosted=(), capped=True, ahead=True, dropp
                               hold_synchronous=held.append, held=held,
                               schedules_tp_serially=lambda node: serial and node == NODE)
     return SimpleNamespace(
-        _verify_cuts={NODE: SimpleNamespace(walk=WALK, runs=(run,), ahead=ahead)},
+        _verify_cuts={NODE: SimpleNamespace(walk=WALK, runs=(run,), ahead=ahead, waits=False)},
         _submodules={NODE: mgmt}, _graph_runtime=runtime,
     ), run
 
@@ -119,6 +125,61 @@ def test_an_optional_verify_ahead_plans_each_step_once_cut_where_it_would_be_ref
     assert run.lag == 1
     assert not engine._verify_cuts[NODE].ahead and engine._graph_runtime.held == [NODE]
     assert re.search(f"verify steps on walk 'decode' planned once the last one is cut.*{reason}", caplog.text)
+
+
+# what only the host's lengths stand in the way of, and what a wait for them doesn't mend
+LENGTHS = [case for case in REFUSALS if not {"reads", "serial"} & case[0].keys()]
+
+
+@pytest.mark.parametrize("change, reason", LENGTHS)
+def test_a_verify_ahead_that_waits_stays_asynchronous_at_lag_one(change, reason, caplog):
+    """GLM-5.4's rewound latents: planned on the host, each step's admit applies the last one's counts, which it waits
+    for, so the corrections stay due at the next admit and the node isn't held synchronous."""
+    engine, run = _engine(optional=True, waits=True, **change)
+    with caplog.at_level("INFO", logger="mstar.engine.engine"):
+        Engine._plan_verify_ahead(engine)
+    assert run.lag == 1
+    assert engine._verify_cuts[NODE].ahead and engine._graph_runtime.held == []
+    # so the worker holds its main thread until such a step launches
+    assert Engine.admit_awaits_counts(engine, NODE) and not Engine.admit_awaits_counts(engine, "other")
+    assert re.search(f"prepared while the last one runs, each admit waiting for the last one's counts.*{reason}",
+                     caplog.text)
+
+
+@pytest.mark.parametrize("change", [dict(reads=False), dict(serial=True), dict(resident=False, peer_waits=False)],
+                         ids=["routed-anchor", "tp-serial", "a-peer-can't"])
+def test_a_verify_ahead_that_waits_is_synchronous_where_waiting_doesn_t_help(change):
+    engine, run = _engine(optional=True, waits=True, **change)
+    Engine._plan_verify_ahead(engine)
+    assert run.lag == 1
+    assert not engine._verify_cuts[NODE].ahead and engine._graph_runtime.held == [NODE]
+
+
+def test_a_verify_ahead_that_waits_plans_ahead_where_it_can():
+    engine, run = _engine(optional=True, waits=True)
+    Engine._plan_verify_ahead(engine)
+    assert run.lag == 2 and not Engine.admit_awaits_counts(engine, NODE)
+
+
+def _rank(rank: int, store: str, changes: tuple[dict, dict], out: str) -> None:
+    dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=2)
+    group = CommGroup(my_global_rank=rank, my_group_rank=rank, group_members=[0, 1])
+    group.cpu_group = dist.group.WORLD
+    engine, run = _engine(optional=True, waits=True, resident=False, group=group, **changes[rank])
+    Engine._plan_verify_ahead(engine)
+    Path(out, str(rank)).write_text(f"{engine._verify_cuts[NODE].ahead} {len(engine._graph_runtime.held)} {run.lag}")
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("changes, want", [
+    (({}, {}), "True 0 1"), (({}, dict(reads=False)), "False 1 1"),
+    ((dict(serial=True), dict(serial=True)), "False 1 1"),
+], ids=["both-wait", "one-rank-can't", "tp-serial"])
+def test_two_tp_ranks_schedule_a_verify_ahead_that_waits_alike(tmp_path, changes, want):
+    """Over a real group: a leader that prepared steps early beside a follower held synchronous would leave it waiting
+    for heads it never takes."""
+    mp.spawn(_rank, args=(str(tmp_path / "store"), changes, str(tmp_path)), nprocs=2, join=True)
+    assert [(tmp_path / str(rank)).read_text() for rank in range(2)] == [want, want]
 
 
 @pytest.mark.parametrize("change, reason", [UNWIRED, (dict(peer_wired=False), "another rank of its lockstep instance")],

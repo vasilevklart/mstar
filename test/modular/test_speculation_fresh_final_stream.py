@@ -35,6 +35,7 @@ from mstar.graph.runtime.base import (  # noqa: E402
 from mstar.streaming.chunk_policy import FixedChunkPolicy  # noqa: E402
 from mstar.testing_utils.worker import make_services  # noqa: E402
 from mstar.worker.batch_builder import StepPick, fill_token_budget_in_start_order  # noqa: E402
+from mstar.worker.lockstep import Lockstep  # noqa: E402
 from mstar.worker.micro_scheduler import (  # noqa: E402
     ChainPick,
     MicroScheduler,
@@ -101,6 +102,8 @@ def _speculator(scheduler, runtime, lockstep=None):
         graph_runtime=runtime, streams=streams, tensor_manager=tensor_manager, request_state=request_state,
     )
     layout = WorkerLayout()
+    if lockstep is None:
+        lockstep = Lockstep(services=services, layout=layout, admission=None)
     return Speculator(
         services=services, layout=layout, scheduler=scheduler,
         lifecycle=RequestLifecycle(layout=layout, graph_runtime=runtime), lockstep=lockstep, admission=None,
@@ -157,9 +160,9 @@ def _follower_speculation(final: bool):
     )
     lockstep = SimpleNamespace(
         follow_head=lambda: head,
-        settle_delta=lambda caught_up: True,
+        settle_beside=lambda pending: True,
         unread_rows=lambda h, rids: set(),
-        tp_rids=lambda h: list(h.request_ids),
+        commit_to=lambda h: list(h.request_ids),
         pop_ready_rids=lambda *a, **k: PopReadyResult(
             {FRESH: 0}, _fresh_edges(final), ("prev_text",),
         ),

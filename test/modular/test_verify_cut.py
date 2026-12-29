@@ -31,6 +31,7 @@ from mstar.model.submodule_base import (  # noqa: E402
 from mstar.observability import catalog  # noqa: E402
 from mstar.observability.recorders import EdgeTransfers  # noqa: E402
 from mstar.testing_utils.engine import make_engine  # noqa: E402
+from mstar.worker.host_copies import verify_runs  # noqa: E402
 from mstar.worker.rebuild import Rebuilds  # noqa: E402
 from mstar.worker.worker_metrics import WorkerMetrics  # noqa: E402
 
@@ -93,6 +94,37 @@ def test_a_stop_id_in_the_run_ends_it_and_the_reply_and_one_past_the_run_does_no
     assert _runs(outputs) == {0: [1, EOS], 1: [5, 6]}
     assert host.buffers[VERIFY_STOPPED].tolist() == [True, False]
     assert host.buffers[VERIFY_EMITTED].tolist() == [2, 2], "a rebuild would write ids the reply never had"
+
+
+def test_a_step_that_keeps_its_rows_on_the_device_is_cut_on_its_host_block():
+    """A rows-only step has no output per row: the run lengths beside the block are all the client's send reads."""
+    cut = _cut()
+    routed, host = _step([[1, EOS, 3, 4], [5, 6, 7, 8], [5, 6, 7, 8]], accepted=[3, 1, 3])
+    infos = {0: _info(), 1: _info(), 2: _info(max_tokens=3)}
+    cut.cut_step(BatchedModelOutput(rows_only=True), host, infos)
+    assert verify_runs(host, VERIFY_TOKENS) == (4, [2, 2, 2])
+    assert host.buffers[VERIFY_STOPPED].tolist() == [True, False, True]
+    # what the same step's outputs are cut to when it routes them
+    _cut().cut_step(routed, host, infos)
+    assert [len(run) for run in _runs(routed).values()] == host.buffers[VERIFY_EMITTED].tolist()
+    # any other buffer holds one value a row
+    assert verify_runs(host, "new_token") == verify_runs(None, None) == (1, None)
+    # the send reads a row's values side by side in memory, one row after another
+    block = host.buffers[VERIFY_TOKENS]
+    for held in (torch.stack([block] * 2, dim=-1)[..., 0], block.reshape(-1), block[:, :0], block[:1].expand(3, 4)):
+        host.buffers[VERIFY_TOKENS] = held
+        with pytest.raises(ValueError, match="each row's values side by side in memory"):
+            verify_runs(host, VERIFY_TOKENS)
+
+
+@pytest.mark.parametrize("blocks", [[1, 2, 3, 4, 5, 6, 7, 8], [[1, 2], [3, 4], [5, 6], [7, 8]], [[1, 2, 3, 4]]],
+                         ids=["flat", "k of 1", "a row short"])
+def test_a_block_that_isnt_k_plus_1_wide_is_refused(blocks):
+    """Two rows' worth of tokens in another shape reads as other runs, the cut's and the send's."""
+    outputs, host = _step([[1, 2, 3, 4], [5, 6, 7, 8]], accepted=[3, 1])
+    host.buffers[VERIFY_TOKENS] = torch.tensor(blocks)
+    with pytest.raises(RuntimeError, match=r"a verify step of 2 rows hands over \[2, 4\] verify_tokens, not"):
+        _cut().cut_step(outputs, host, {0: _info(), 1: _info()})
 
 
 def test_ignore_eos_runs_past_a_stop_id():
@@ -188,7 +220,7 @@ def test_the_engine_refuses_a_cut_its_rows_would_not_reach():
     mixed = SimpleNamespace(get_combined_graph_walks=lambda: {"LLM": {"mixed": {"prefill", "decode"}}})
     with pytest.raises(RuntimeError, match="combined walks \\['mixed'\\]"):
         Engine._verify_cut(mixed, "LLM", STOP, _handles(K))
-    # a rows-only step would route one token a row and hand the cut no output to cut
+    # a rows-only step hands the cut no output to cut, and would send one token a row off any buffer but the block
     def node(kept=frozenset(), inline=None):
         return SimpleNamespace(device_loopback_signals=lambda walk: kept if walk == "decode" else frozenset(),
                                inline_signals=lambda walk: (inline or {}) if walk == "decode" else {})
@@ -197,8 +229,10 @@ def test_the_engine_refuses_a_cut_its_rows_would_not_reach():
         Engine._verify_cut(None, "LLM", STOP, _handles(K), node(kept=frozenset({"text_inputs"})))
     with pytest.raises(RuntimeError, match=r"keeps \['text_inputs'\] on the device"):
         Engine._verify_cut(None, "LLM", STOP, _handles(K), node(inline={"text_inputs": "new_token"}))
-    # a row that reads its input off the device and routes its run is cut
+    # a row that reads its input off the device and routes its run is cut, and so is one that sends the run inline
     assert Engine._verify_cut(None, "LLM", STOP, _handles(K), node()).k == K
+    inline = node(kept=frozenset({"text_inputs"}), inline={"text_inputs": VERIFY_TOKENS})
+    assert Engine._verify_cut(None, "LLM", STOP, _handles(K), inline).k == K
     handles = _handles(K)
     # the cut counts on the sampler, where a node that cuts its own rows counts them too
     assert Engine._verify_cut(None, "LLM", STOP, handles).spec is handles["sampler"].spec

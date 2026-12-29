@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from array import array
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -22,7 +23,8 @@ from test_worker_rebuild import _kept
 
 import mstar.communication.wire_types  # noqa: F401  (registers the tags)
 from mstar.communication import wire
-from mstar.engine.engine import Engine
+from mstar.engine.chunking import ChunkRange
+from mstar.engine.engine import Engine, ExecutingBatch
 from mstar.engine.resources import Rebuild, StepRunner, apply_yaml_overrides
 from mstar.engine.resources.base import KeyedWalks
 from mstar.engine.resources.kv import manager as manager_mod
@@ -32,8 +34,9 @@ from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.model.submodule_base import ARNodeInputs, ARNodeSubmodule
 from mstar.testing_utils.engine import make_engine, make_mgmt
-from mstar.testing_utils.worker import make_scheduler, make_worker
+from mstar.testing_utils.worker import make_scheduler, make_tp_ranks, make_worker
 from mstar.utils.ipc_format import MoveKind, ScheduleTPNode
+from mstar.worker import lockstep as lockstep_mod
 from mstar.worker.worker import Worker
 
 WALKS = {"main": KeyedWalks((WALK, IMAGE_WALK), ("decode",))}
@@ -398,6 +401,295 @@ def test_a_served_walks_lease_stays_when_the_next_walk_wont_run():
     )
 
 
+class _Prompts(ARNodeSubmodule):
+    """Runs prompts without a model. The one of ``bad`` can't be prepared, which raises in ``at``: `prepare_inputs`,
+    before its lease is cut to the prefix the node's resources agree on, or `split_inputs`, after."""
+
+    def __init__(self, prompts: dict[str, list[int]], at: str):
+        super().__init__()
+        self.prompts, self.at = prompts, at
+
+    def _raises(self, at, fwd_info):
+        if self.at == at and fwd_info.request_id == "bad":
+            raise ValueError("boom")
+
+    def prepare_inputs(self, graph_walk, fwd_info, inputs, **kwargs):
+        self._raises("prepare_inputs", fwd_info)
+        tokens = self.prompts[fwd_info.request_id]
+        return ARNodeInputs(input_ids=torch.tensor(tokens), input_seq_len=len(tokens))
+
+    def split_inputs(self, graph_walk, fwd_info, inputs, start, end):
+        self._raises("split_inputs", fwd_info)
+        return super().split_inputs(graph_walk, fwd_info, inputs, start, end)
+
+    def can_batch(self, batch, model_inputs):
+        return True
+
+    def declare_step(self, graph_walk, request_ids, inputs, **kwargs):
+        return SubmoduleStep(steps={"kv": KVStep()}, segments=[
+            Segment(rid, "main", inp.input_seq_len) for rid, inp in zip(request_ids, inputs, strict=True)
+        ])
+
+    def preprocess(self, graph_walk, engine_inputs, inputs):
+        return {}
+
+    def forward(self, **kwargs):
+        raise AssertionError("every step here is batched")
+
+    def forward_batched(self, graph_walk, engine_inputs):
+        return {rid: {} for rid in engine_inputs.request_ids}
+
+
+def _raise_once_releasing(kv: KVManager, given: int = 0, nth: int = 1) -> None:
+    """The ``nth`` release from now raises once it has given back its first ``given`` pages. The ones after it work."""
+    release, calls = kv._release, iter(range(1, nth + 1))
+
+    def boom(rid, stream, pages, *args, **kwargs):
+        if next(calls) < nth:
+            return release(rid, stream, pages, *args, **kwargs)
+        del kv._release
+        release(rid, stream, pages[:given], *args, **kwargs)
+        raise ValueError("boom")
+
+    kv._release = boom
+
+
+def _fail_a_prompt(
+    raise_at: tuple[str, str], chunked: bool = False, breaks: tuple[str, ...] = (),
+    cut_gives: tuple[int | None, ...] = (None, None),
+):
+    """Each rank runs a step of two prompts, ``bad``, which fails at the rank's ``raise_at``, and ``good``. The cache
+    holds five pages of ``bad``, and then three of another prompt. ``good`` takes two more than are free, but only the
+    first two pages of ``bad`` are of use, since another resource holds no more. ``breaks``: per rank, the resource that
+    raises as it ends the lease. ``cut_gives``: per rank, how many of the three pages past those two the cut gives back
+    before it raises, or None where it doesn't. Returns the ranks' KV caches and the errors their steps ended with."""
+    ranks = leader, follower = _manager(0, max_num_pages=12), _manager(1, max_num_pages=12)
+    old, new = _tokens(5 * PAGE_SIZE + 1, seed=60), _tokens(3 * PAGE_SIZE + 1, seed=61)
+    prompts = {"bad": old + _tokens(9, seed=62), "good": _tokens(5 * PAGE_SIZE, seed=63)}
+    for rid, tokens in (("old", old), ("new", new)):
+        _cache(ranks, rid, tokens)
+        for kv in ranks:
+            kv.remove_request(rid)
+    for kv in ranks:
+        for rid, tokens in prompts.items():
+            _ingest(kv, rid, tokens)
+    assert _follow(follower, _send(leader, "bad"))
+    assert [kv._streams["bad"]["main"].lease.end for kv in ranks] == [5 * PAGE_SIZE] * 2
+
+    engines, batches, end, total = [], [], 3 * PAGE_SIZE, len(prompts["bad"])
+    for kv, at in zip(ranks, raise_at, strict=True):
+        engine = _engine(kv)
+        resources = {"kv": kv, "other": _Holding(2 * PAGE_SIZE)}
+        engine._resources, engine._runner = resources, StepRunner(resources, node_resources={NODE: list(resources)})
+        submodule = _Prompts(prompts, at)
+        engine._submodules[NODE] = make_mgmt(submodule, resources=resources)
+        engines.append(engine)
+        batches.append(ExecutingBatch(
+            NODE, {rid: SimpleNamespace(request_id=rid) for rid in prompts},
+            StepContext(request_ids=tuple(prompts), graph_walk=WALK, slot=0, capture=False), tp_seq=3,
+            chunk_ranges={"bad": ChunkRange(2 * PAGE_SIZE, end, total, end)} if chunked else {},
+        ))
+
+    def boom(*args):
+        raise ValueError("boom")
+
+    for engine, batch, key in zip(engines, batches, breaks, strict=bool(breaks)):
+        engine._resources[key].end_cached_prefix = boom
+        batch.preplanned_rids = tuple(prompts)  # so the step also has a pre-plan to drop
+    for kv, given in zip(ranks, cut_gives, strict=True):
+        if given is not None:
+            _raise_once_releasing(kv, given)
+
+    step = SimpleNamespace(node_name=NODE, graph_walk=WALK, output_signals=(), request_walks={})
+    planned = Future()
+    planned.set_result(True)
+    with ThreadPoolExecutor(2) as threads:
+        runs = [threads.submit(rank.executor._body, step, batch, planned if breaks else None)
+                for rank, batch in zip(make_tp_ranks(*engines), batches, strict=True)]
+        return ranks, batches, [run.exception() for run in runs]
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["whole", "its first chunk"])
+@pytest.mark.parametrize("raise_at", [
+    ("prepare_inputs", "split_inputs"), ("split_inputs", "prepare_inputs"), ("split_inputs", "split_inputs"),
+], ids=["rank 0 before", "rank 0 after", "both after"])
+def test_ranks_evict_alike_after_they_fail_a_prompt_on_either_side_of_the_cut_to_its_cached_prefix(raise_at, chunked):
+    """The ranks report the same failure, so they go on, and the step's other prompt evicts what no lease holds."""
+    ranks, batches, errors = _fail_a_prompt(raise_at, chunked)
+
+    assert errors == [None, None], "a prompt no rank can prepare stopped one"
+    for batch in batches:
+        assert (batch.failed_requests.keys(), batch.request_ids) == ({"bad"}, ["good"])
+        assert batch.admit_error is None
+    good = [_pages(kv, "good").tolist() for kv in ranks]
+    assert good[0] == good[1], f"the ranks evicted different pages: the other prompt got {good}"
+    assert ranks[0]._arena.owners_of(range(12)) == ranks[1]._arena.owners_of(range(12))
+
+    again = _tokens(6 * PAGE_SIZE, seed=64)
+    for kv in ranks:
+        for rid in ("bad", "good"):
+            kv.remove_request(rid)
+        _ingest(kv, "again", again)
+        _run(kv, "again", again)
+        kv.assert_pages_conserved()
+    assert _pages(ranks[0], "again") == _pages(ranks[1], "again")
+
+
+def test_ranks_that_raise_as_they_end_a_failed_prompts_lease_stop():
+    """Rank 0 raises before its KV cache ends the lease, the follower after it."""
+    ranks, _, errors = _fail_a_prompt(("prepare_inputs", "prepare_inputs"), breaks=("kv", "other"))
+
+    assert [kv._streams["bad"]["main"].lease is None for kv in ranks] == [False, True]
+    for error in errors:
+        assert isinstance(error, SystemExit), f"a rank went on: {error!r}"
+        assert "as it gave back a failed row's cached prefix, which can leave some of its resources" in str(error)
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["whole", "its first chunk"])
+@pytest.mark.parametrize("cut_gives", [(0, None), (None, 2), (0, 2)], ids=[
+    "rank 0 before it gives a page back", "the follower partway", "both, at different pages",
+])
+def test_a_rank_that_raises_as_it_cuts_a_failed_prompts_lease_stops(monkeypatch, cut_gives, chunked):
+    """The ranks fail the same prompt at the same stage, so each would report the same and go on. But the pages a rank
+    didn't give back are in no lease, so ending the lease wouldn't either, and the step's other prompt would evict
+    others."""
+    monkeypatch.setattr(lockstep_mod, "_FAILURE_DEADLINE_S", 2.0)
+    ranks, _, errors = _fail_a_prompt(("split_inputs", "split_inputs"), chunked, cut_gives=cut_gives)
+
+    for error, given in zip(errors, cut_gives, strict=True):
+        assert isinstance(error, SystemExit), (
+            f"a rank went on: {error!r}. The other prompt got {[_pages(kv, 'good').tolist() for kv in ranks]}, and the "
+            f"pages' owners are {[kv._arena.owners_of(range(12)) for kv in ranks]}"
+        )
+        why = "as it prepared its inputs here, and not on every rank" if given is None else "other pages than the rest"
+        assert why in str(error)
+
+
+@pytest.mark.parametrize("nth", [1, 2, 3], ids=["it is cut", "the stream takes its pages", "its walk starts go"])
+def test_a_rank_that_raises_as_an_unprobed_walk_drops_its_lease_stops(nth):
+    """By the second the stream names no lease, so ending it would find nothing to give back."""
+    ranks = leader, follower = _manager(0, 64, window=24), _manager(1, 64, window=24)
+    parts = [_tokens(3 * PAGE_SIZE, seed=70), 3 * PAGE_SIZE, _tokens(52, seed=71)]
+    for kv in ranks:
+        _ingest(kv, "seed", *parts)
+        _run(kv, "seed", *parts)
+        _ingest(kv, "b", *parts)
+    assert _follow(follower, _send(leader, "b"))
+    assert _step(follower, "b", 3 * PAGE_SIZE) is None, "the cache didn't serve the text whole"
+    _raise_once_releasing(follower, nth=nth)
+
+    with pytest.raises(SystemExit, match="other pages than the rest"):
+        follower.apply_cached_prefix("b", NODE, IMAGE_WALK, ARNodeInputs(input_seq_len=3 * PAGE_SIZE), None)
+
+
+def test_at_one_rank_a_raise_as_a_lease_is_cut_fails_only_its_request():
+    kv = _manager(0, world_size=1)
+    prompt = _tokens(5 * PAGE_SIZE + 1, seed=72)
+    _cache([kv], "seed", prompt)
+    _ingest(kv, "b", prompt)
+    inputs = ARNodeInputs(input_seq_len=len(prompt))
+    prefix = kv.resolve_cached_prefix("b", NODE, WALK, inputs)
+    _raise_once_releasing(kv)
+
+    with pytest.raises(ValueError, match="boom"):
+        kv.apply_cached_prefix("b", NODE, WALK, inputs, prefix._replace(tokens=2 * PAGE_SIZE, position=2 * PAGE_SIZE))
+
+
+@pytest.mark.parametrize("window", [None, 24])
+@pytest.mark.parametrize("text", [3 * PAGE_SIZE, 3 * PAGE_SIZE + 5], ids=["to a page's end", "into a page"])
+@pytest.mark.parametrize("applied", ["part of it", "none of it"])
+def test_a_failed_walks_lease_ends_alike_however_far_a_rank_got_with_it(applied, text, window):
+    """The cache serves a prompt's text whole, and its next walk fails: on rank 0 before the lease is cut, on the
+    follower once it is cut to part of that walk, or dropped but for the text."""
+    ranks = leader, follower = _manager(0, 64, window=window), _manager(1, 64, window=window)
+    parts = [_tokens(text, seed=65), 3 * PAGE_SIZE, _tokens(52, seed=66)]
+    for kv in ranks:
+        _ingest(kv, "seed", *parts)
+        _run(kv, "seed", *parts)
+        _ingest(kv, "bad", *parts)
+    assert _follow(follower, _send(leader, "bad"))
+    image = ARNodeInputs(input_seq_len=3 * PAGE_SIZE)
+    for kv in ranks:
+        assert _step(kv, "bad", text) is None, "the cache didn't serve the text whole"
+    leases = [kv._streams["bad"]["main"].lease for kv in ranks]
+    assert leases[0] == leases[1]
+
+    runner, prefix = StepRunner({"kv": follower, "other": _Holding(2 * PAGE_SIZE)}), None
+    try:
+        if applied == "part of it":
+            prefix = runner.resolve_cached_prefix("bad", NODE, IMAGE_WALK, image)
+        runner.apply_cached_prefix("bad", NODE, IMAGE_WALK, image, prefix)
+    except RuntimeError:
+        assert text % PAGE_SIZE, "the served text ends a page, so the lease can be cut to it"
+    else:
+        assert follower._streams["bad"]["main"].lease != leases[0], "nothing changed, so the test shows nothing"
+
+    for kv in ranks:
+        kv.end_cached_prefix("bad", NODE, IMAGE_WALK)
+        kv.assert_pages_conserved()
+    (zero, one) = (kv._streams["bad"]["main"] for kv in ranks)
+    assert zero.lease is one.lease is None and (zero.pages(), zero.stored_len) == (one.pages(), one.stored_len)
+    assert leader._arena.owners_of(range(64)) == follower._arena.owners_of(range(64))
+    assert leader._shared == follower._shared
+    for kv in ranks:
+        kv.remove_request("bad")
+        kv.remove_request("seed")
+        kv.assert_pages_conserved()
+        assert kv._shared == 0
+
+
+def test_a_failed_prompts_lease_ends_where_the_served_walks_do_though_no_cut_keeps_them():
+    """The text ends inside a page, so the image after it is served whole, to a page's end the lease holds no window at.
+    The question then fails on every rank, which costs only its request."""
+    ranks = leader, follower = _manager(0, 64, window=2 * PAGE_SIZE), _manager(1, 64, window=2 * PAGE_SIZE)
+    parts = [_tokens(PAGE_SIZE + 4, seed=67), PAGE_SIZE - 4, _tokens(50, seed=68)]
+    for kv in ranks:
+        _ingest(kv, "seed", *parts)
+        _run(kv, "seed", *parts)
+        _ingest(kv, "bad", *parts)
+        chain, (g, group) = kv._streams["bad"]["main"].chain, kv._windows[0]
+        kv._root_chain(chain)
+        last = 2 * PAGE_SIZE // group.page_size - 1
+        kv._index._remove(kv._index.page_for(kv._window_key(chain.rooted[kv._ends_on(g, last)], g, last)))
+    assert _follow(follower, _send(leader, "bad"))
+    *served, (asks, _) = _walks(parts)
+    for kv in ranks:
+        assert [_step(kv, "bad", length, walk) for walk, length in served] == [None, None], "they weren't served whole"
+        assert kv._streams["bad"]["main"].lease is not None
+
+        kv.end_cached_prefix("bad", NODE, asks)
+
+        assert kv._streams["bad"]["main"].lease is None
+        kv.assert_pages_conserved()
+    assert leader._arena.owners_of(range(64)) == follower._arena.owners_of(range(64))
+
+
+@pytest.mark.parametrize("gives_back", ["end_cached_prefix", "release_cached_prefix"])
+def test_a_raise_as_a_failed_prompts_lease_is_released_isnt_taken_for_a_lease_no_cut_keeps(gives_back):
+    """The other ranks have given the pages back, so this one has to stop. It still names them as the lease's."""
+    ranks = leader, follower = _manager(0), _manager(1)
+    prompt = _tokens(3 * PAGE_SIZE + 1, seed=69)
+    _cache(ranks, "seed", prompt)
+    for kv in ranks:
+        _ingest(kv, "bad", prompt)
+    assert _follow(follower, _send(leader, "bad"))
+    stream = follower._streams["bad"]["main"]
+    lease = stream.lease
+
+    _raise_once_releasing(follower)
+    try:
+        getattr(follower, gives_back)("bad", NODE, WALK)
+    except SystemExit as stop:
+        assert str(stop.__cause__) == "boom"
+    else:
+        owners = dict(zip(lease.pages(), follower._arena.owners_of(lease.pages()), strict=True))
+        pytest.fail(f"the raise was lost, with the lease {stream.lease} and its pages' owners {owners}")
+    assert stream.lease is lease
+
+    follower.remove_request("bad")
+    follower.assert_pages_conserved()
+
+
 def test_under_tp_a_stream_keys_its_prompt_only():
     assert _manager(0, world_size=1)._keyed_walks["main"] == {WALK, IMAGE_WALK, "decode"}
     assert _manager(1)._keyed_walks["main"] == {WALK, IMAGE_WALK}, "every keyed walk stays keyed above one rank"
@@ -508,6 +800,39 @@ def test_the_async_path_stops_a_follower_that_lost_a_page_once_n_commits():
     with pytest.raises(SystemExit, match=r"here \(1\)"):
         worker.speculator.follow(step_n)
     assert commit.waited, "a page N could still index was called lost"
+
+
+def test_a_step_beside_n_takes_rank_0s_hit_on_pages_n_has_yet_to_commit_here():
+    """N is a's prompt. Rank 0 committed it, then built b's step beside it and leased b the pages a had just cached.
+    The follower gets that step before its own N has committed, so it waits for the commit and takes the same pages."""
+    ranks = leader, follower = _manager(0), _manager(1)
+    shared = _tokens(5 * PAGE_SIZE + 3, seed=40)
+    prompt = shared[:5 * PAGE_SIZE] + _tokens(20, seed=41)
+    for kv in ranks:
+        _ingest(kv, "a", shared)
+        _ingest(kv, "b", prompt)
+    n, mine = (_step(kv, "a", len(shared)) for kv in ranks)
+    leader.commit(n, _ctx("a"))
+    head = _send(leader, "b")
+    head.beside_seq = 4
+    lockstep = _follower_worker(follower).lockstep
+    lockstep.enqueue_follow(head)
+    committed = []
+
+    def commit():
+        follower.commit(mine, _ctx("a"))
+        committed.append(True)
+
+    commit_done = SimpleNamespace(is_set=lambda: bool(committed), wait=commit)
+    assert head.prefix_hits and lockstep.settle_beside(SimpleNamespace(
+        tp_seq=4, node_batch=SimpleNamespace(commit_done=commit_done, request_ids=["a"]),
+    ))
+
+    assert committed == [True]
+    for kv in ranks:
+        _run(kv, "b", prompt)
+    assert _pages(leader, "b") == _pages(follower, "b")
+    assert _pages(follower, "b")[:5] == _pages(follower, "a")[:5], "b missed the prefix a cached"
 
 
 @pytest.mark.parametrize("cache_open", [True, False])

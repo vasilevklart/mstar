@@ -1245,7 +1245,7 @@ class _StubHoledMLA:
     def __init__(self):
         self.q_pe = []
 
-    def run(self, q, label=None, kv_cache_layer=None, q_pe=None):
+    def run(self, q, label=None, kv_cache_layer=None, q_pe=None, return_lse=False):
         self.q_pe.append(q_pe)
         return q
 
@@ -1348,6 +1348,13 @@ def test_a_holed_verify_step_fits_its_span_and_settles_once():
     _refused("a verify step ends with no settle", lambda: h.check_step(step))
     settle(h, torch.tensor([1, 1]))
     _refused("a second settle in one verify step", lambda: settle(h, torch.tensor([1, 1])))
+
+
+def test_a_holed_read_returns_no_lse():
+    h = _holed_handle()
+    h.begin_step(_step(h))
+    _refused(r"read arguments \['return_lse'\], which a holed array's read takes none of",
+             lambda: h.read(0, torch.randn(2 * SPAN, HEADS, RANK), return_lse=True))
 
 
 def test_no_state_op_addresses_a_holed_array():

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from types import SimpleNamespace
 
 import msgpack
@@ -388,6 +389,41 @@ def _looping_worker(monkeypatch, schedule, speculate, refuse, metrics_on=True):
 
     w.pipeline._handle_error = fail_loudly
     return w, metrics, sent, postprocessed, iteration
+
+
+@pytest.mark.parametrize("awaits_counts", [True, False])
+def test_the_loop_is_held_to_the_launch_of_a_step_whose_admit_waits_for_the_last_ones_counts(
+    monkeypatch, awaits_counts,
+):
+    """A speculated step that launches long after the launch wait expires: where its admit waits for the running
+    verify step's counts, the loop stays off the GIL until it does, and names the step in a warning meanwhile. Any
+    other step's wait expires."""
+    import mstar.worker.step_pipeline as pipeline_mod
+
+    w, *_ = _looping_worker(monkeypatch, schedule=[("a", 2), None, None], speculate={2: ("b", 3)}, refuse=())
+    warned = []
+    monkeypatch.setattr(pipeline_mod, "_ADMIT_FENCE_WARN_S", 0.05)
+    monkeypatch.setattr(pipeline_mod.logger, "warning", lambda message, *args: warned.append(message % args))
+    monkeypatch.setattr(w.engine_manager.get_engine(NODE), "admit_awaits_counts", lambda node: awaits_counts)
+    gpu, launch, launched = w.executor._body, w.pipeline._launch_speculation, []
+
+    def slow_to_launch(batch, node_batch, plan_future):
+        if batch.graph_walk == "b":
+            time.sleep(0.2)
+        return gpu(batch, node_batch, plan_future)
+
+    def launch_speculation(outputs, laps):
+        step = w.pipeline._speculation.node_batch
+        launch(outputs, laps)
+        launched.append(step.launch_started_event.is_set())
+
+    w.executor._body, w.pipeline._launch_speculation = slow_to_launch, launch_speculation
+    with pytest.raises(_StopLoopError):
+        w.run()
+    assert launched == [awaits_counts]
+    held = [line for line in warned if "postprocess of the step before it waits for it" in line]
+    assert bool(held) is awaits_counts
+    assert all(f"still waiting for node={NODE} walk=b to admit" in line for line in held)
 
 
 def test_the_run_loop_records_each_step_that_ran_once_on_both_submit_paths(monkeypatch):

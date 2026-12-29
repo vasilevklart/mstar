@@ -103,6 +103,7 @@ _PROMPTS = {
     "text": {
         "r0": dict(texts=(40,)),
         "r1": dict(texts=(53,)),
+        "r2": dict(texts=(31,)),
     },
 }
 # the input of r1 whose follower read fails
@@ -166,6 +167,10 @@ class Scenario:
     # rank 1's main loop stalls this long, once, in the first message poll
     # after its first SCHEDULE_TP, so rank 0 routes that step first
     follower_stall_s: float = 0.0
+    rids: tuple[str, ...] = ("r0", "r1")
+    # r0 runs alone in the first step and the rest in one built beside it: TP async scheduling is on, and every rank's
+    # reads of the rest land once rank 0 sent the first
+    beside: bool = False
     shm_root: str = ""
     store: str = ""
 
@@ -193,6 +198,8 @@ class _Communicator:
     def send(self, dest, msg=None):
         from mstar.communication.wire import encode
         self.outbox.put(("send", self.worker_id, dest, encode(msg)))
+        if msg.message_type == WorkerMessageType.SCHEDULE_TP:
+            self.on_message([msg])
 
     def _pull(self, timeout):
         try:
@@ -410,8 +417,8 @@ class _Graph(PhasedPostprocess):
     ready once each of its walk's inputs landed, and what the rank routes and
     sends is reported to the parent."""
 
-    def __init__(self, rank, kind, report):
-        self.rank, self.kind, self.report = rank, kind, report
+    def __init__(self, rank, kind, report, async_sched=False):
+        self.rank, self.kind, self.report, self.async_sched = rank, kind, report, async_sched
         self.walk = _walk(kind)
         self.required = tuple(_inputs(kind, "r0"))
         self.landed: dict[str, dict[str, list[int]]] = {}
@@ -509,7 +516,10 @@ class _Graph(PhasedPostprocess):
             (self.in_flight.add if in_flight else self.in_flight.discard)(rid)
 
     def is_async_schedulable(self, node_name, walk):
-        return False
+        return self.async_sched
+
+    def speculate_node(self, *args):
+        return []  # one step a request, so no step goes on from another
 
     def get_output_signals(self, node_name, walk):
         return list(SIGNALS)
@@ -589,8 +599,8 @@ class _Graph(PhasedPostprocess):
         self.ready.discard(rid)
         self.report(("removed", self.rank, rid))
 
-    def commit_speculation(self, *args, **kwargs):
-        pass
+    def commit_speculation(self, spec_id, success, dropped_rids, node=None, wg_ids=(), scheduled_rids=()):
+        self.in_flight.update(scheduled_rids)
 
 
 def _pointer(tensor, uuid):
@@ -611,7 +621,7 @@ class _Reads:
         from mstar.graph.base import GraphEdge
         self.tm, self.late, self.fired = tm, [], False
         uuid = 1000 * (rank + 1)
-        for rid in ("r0", "r1"):
+        for rid in scenario.rids:
             for signal, tensors in _inputs(kind, rid).items():
                 infos, buffers = [], []
                 for t in tensors:
@@ -624,7 +634,7 @@ class _Reads:
                 edge = GraphEdge(next_node=NODE, name=signal, tensor_info=infos)
                 future = Future()
                 tm.pending.append(FutureAndPointers(future=future, graph_edges=[edge], request_id=rid))
-                if rank == 1 and rid == "r1":
+                if rid != "r0" if scenario.beside else rank == 1 and rid == "r1":
                     fails = scenario.fail and signal == _FAILING[kind]
                     self.late.append((future, buffers, fails))
                 else:
@@ -653,6 +663,7 @@ def _tp_group(rank):
 
     group = CommGroup(my_global_rank=rank, my_group_rank=rank, group_members=[0, 1])
     group.device_group = group.cpu_group = dist.new_group([0, 1], timeout=datetime.timedelta(seconds=COLLECTIVE_S))
+    group.store = dist.distributed_c10d._get_default_store()
     group.initialized = True
     return group
 
@@ -684,7 +695,7 @@ def _worker(rank, scenario, comm, graph, engine, tm, group):
             drain=lambda: None, register_future=lambda f: None, register_futures=lambda f: None,
         ),
         parallel_nodes={NODE}, parallel_leader_nodes={NODE} if rank == 0 else set(),
-        is_tp_follower=rank != 0, launch_wait_s=1.0, max_consecutive_spec=1,
+        is_tp_follower=rank != 0, launch_wait_s=1.0, max_consecutive_spec=1, async_sched=(scenario.beside, None),
     )
     w.lockstep._followers = {NODE: list(WORKERS[1:])} if rank == 0 else {}
     for setup in _DESIGN_SETUP:
@@ -743,14 +754,14 @@ def _rank_main(rank, scenario, inbox, outbox):
         outbox.put(("ready", rank))
         kind = scenario.kind
         report = outbox.put
-        graph = _Graph(rank, kind, report)
+        graph = _Graph(rank, kind, report, scenario.beside)
         kv = _kv_manager(rank, scenario.prefix_cache)
         engine = _engine(rank, group, kv, scenario.prefix_cache, graph)
         tm = SharedMemoryCommunicationManager(
             WORKERS[rank], "localhost", "cpu", None, shm_dir=os.path.join(scenario.shm_root, str(rank)),
         )
         graph.tensor_manager = tm
-        for rid in ("r0", "r1"):
+        for rid in scenario.rids:
             graph.admit(rid, CurrentForwardPassInfo(
                 request_id=rid, graph_walk=_walk(kind), fwd_index=0, random_seed=0, max_tokens=1,
                 step_metadata=_step_metadata(kind, rid),
@@ -762,7 +773,7 @@ def _rank_main(rank, scenario, inbox, outbox):
 
         def on_message(messages):
             from mstar.utils.ipc_format import WorkerMessageType
-            if rank != 1 or reads.fired:
+            if reads.fired or not reads.late:
                 return
             if any(m.message_type == WorkerMessageType.SCHEDULE_TP for m in messages) \
                     or time.monotonic() - started > TRIGGER_S:
@@ -773,7 +784,7 @@ def _rank_main(rank, scenario, inbox, outbox):
         )
         tm.communicator = comm
         w = _worker(rank, scenario, comm, graph, engine, tm, group)
-        for rid in ("r0", "r1"):
+        for rid in scenario.rids:
             w.lifecycle.add(rid, rid)
         try:
             w.run()
@@ -818,6 +829,8 @@ class Run:
     other_sends: list = field(default_factory=list)
     # (rank, error) of every all-reduce that raised
     collective_failures: list = field(default_factory=list)
+    # what else a rank reported
+    notes: list = field(default_factory=list)
     final: dict = field(default_factory=dict)
     elapsed: float = 0.0
 
@@ -876,7 +889,7 @@ def _run(tmp_path, scenario: Scenario) -> Run:
     while True:
         now = time.monotonic()
         if stopping_since is None:
-            settled = all(run.completed(r) or run.torn_down(r) for r in ("r0", "r1"))
+            settled = all(run.completed(r) or run.torn_down(r) for r in scenario.rids)
             if settled or now > deadline:
                 run.hung = not settled
                 stopping_since = now
@@ -886,7 +899,7 @@ def _run(tmp_path, scenario: Scenario) -> Run:
             break
         if stopping_since is None and not all(p.is_alive() for p in procs):
             # a rank died: what it left is all there is
-            run.hung = not all(run.completed(r) or run.torn_down(r) for r in ("r0", "r1"))
+            run.hung = not all(run.completed(r) or run.torn_down(r) for r in scenario.rids)
             stopping_since = now
             for box in inboxes:
                 box.put("stop")
@@ -939,6 +952,8 @@ def _run(tmp_path, scenario: Scenario) -> Run:
             run.crashed[item[1]] = item[2]
         elif tag == "collective_failed":
             run.collective_failures.append(item[1:])
+        else:
+            run.notes.append(item)
     run.elapsed = time.monotonic() - start
     # A loaded host can take seconds over an exit that is going fine.
     killed = set()

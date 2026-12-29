@@ -33,6 +33,7 @@ def _default_compile_caches() -> None:
 _default_compile_caches()
 
 import torch  # noqa: E402
+import torch.compiler.config  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,12 @@ def apply_dynamo_config() -> None:
     torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, recompile_limit())
     torch._dynamo.config.allow_unspec_int_on_nn_module = True
     torch._dynamo.config.specialize_int = False
+    # An all-reduce's trace guards on this setting and on whether it is set. Inductor's first compile past its cache
+    # patches it and puts it back as a value, so every frame from before would compile again, which a capture refuses.
+    # Set from the start, it reads the same throughout.
+    config = torch.compiler.config
+    if hasattr(config, "compile_on_one_rank"):  # torch 2.13
+        config.compile_on_one_rank = config.compile_on_one_rank
 
 
 def with_recompile_limit(fn, limit: int | None):

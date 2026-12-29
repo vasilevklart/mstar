@@ -72,6 +72,8 @@ class ChunkingManagement:
         self._overrides: dict[str | tuple[str, str], int | None] = {}
         # (node, real walk) -> the combined walk the scheduler batches it under
         self._combined_walk_of: dict[tuple[str, str], str] = {}
+        # (node, label) the node captures under that no step is scheduled as
+        self._capture_labels: frozenset[tuple[str, str]] = frozenset()
         # nodes whose walks' budgets also cap their rows inside a combined step
         # (the serving config's can_override_mixed_max_tokens)
         self._override_mixed: frozenset[str] = frozenset()
@@ -125,6 +127,9 @@ class ChunkingManagement:
             for node in group.get("node_names", ()) if node in chunked
         )
         self.set_policies(policies)
+        self._capture_labels = frozenset(
+            (node, label) for node, labels in model.get_capture_labels().items() for label in labels
+        )
         self.set_budgets(
             model_config.get("max_batch_tokens") or {}, set(model.get_graph_walk_graphs()),
             combined_walk_of=model.combined_walk_of(),
@@ -163,7 +168,11 @@ class ChunkingManagement:
         being the step's own.
 
         None too where the step may hold a prompt of a walk whose chunking
-        the serving config turned off: it runs whole, however long."""
+        the serving config turned off: it runs whole, however long. 0 for a
+        capture's own label (`Model.get_capture_labels`), which no step is
+        scheduled as."""
+        if (node_name, graph_walk) in self._capture_labels:
+            return 0
         members = [
             walk for (node, walk), combined in self._combined_walk_of.items()
             if node == node_name and combined == graph_walk
