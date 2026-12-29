@@ -192,6 +192,7 @@ def test_a_pool_smaller_than_what_the_kernels_load_never_runs_them(monkeypatch, 
     end. DSA's picks and a window both ask. Over bf16 the pool goes to FlashInfer's kernel, and over fp8, which that one
     doesn't read, the server refuses to start."""
     asked = []
+    monkeypatch.setattr(Workspace, "for_device", lambda *args, **kwargs: Workspace(torch.empty(0), "fake"))
     monkeypatch.setattr(trtllm_mla, "refusal", lambda *args: None)
     monkeypatch.setattr(trtllm_mla, "_load_error", lambda *args: asked.append(args))
     monkeypatch.setattr(trtllm_mla, "TrtllmEagerPlans", lambda *args, **kwargs: "TRT-LLM's")
