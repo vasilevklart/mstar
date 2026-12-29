@@ -1,0 +1,36 @@
+model: "glm_loop"
+# GLM-5.4 on 4x B300 (TP4), 288 GB each: ~193 GB/rank of weights. glm_loop_tp8.yaml on half the
+# GPUs, whose comments cover the keys the two share. Not yet run on the checkpoint's weights.
+#
+# The NVFP4 checkpoint is the better fit for 4x B300: ~114 GB/rank of weights (~119 GB with MTP), so the
+# kv pool can be glm_loop_tp8.yaml's. Set in a copy (not yet run on that checkpoint's weights either):
+#   model_kwargs.checkpoint_path: RadixArk/GLM-5.4-NVFP4   # or a local directory
+#   resources.kv.max_num_pages: 8192                       # 1M tokens, ~100 GB/rank
+# The MXFP8 one, zai-org/GLM-5.4, takes ~199 GB/rank and the pools below. Both need Blackwell GPUs.
+max_seq_len: 262144
+dist_timeout_s: 7200
+tp_allreduce: "flashinfer"
+tp_allreduce_max_kb: 32768
+max_concurrent_requests: 64
+model_kwargs:
+  max_seq_len: 262144
+resources:
+  index_keys:
+    shard_prefill: true
+  kv:
+    # one 256k window and ~33k tokens of others at 95 KB a token: ~28 GB/rank
+    max_num_pages: 2304
+    page_size: 128
+  kv_loop_swa:
+    # as in glm_loop_tp8.yaml: ~9.2 GB/rank
+    max_num_pages: 2241
+    page_size: 128
+warmup_requests:
+  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 600, model_kwargs: {max_output_tokens: 4}}
+  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 1250, model_kwargs: {max_output_tokens: 4}}
+  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 2000, model_kwargs: {max_output_tokens: 4}}
+node_groups:
+  - node_names: [LLM]
+    ranks: [0, 1, 2, 3]
+    tp_size: 4
+    graph_walks: [prefill, decode]

@@ -106,6 +106,7 @@ def test_the_chat_template_facts_are_the_glm_adapters():
     assert facts(get_adapter("glm5_next"), limited) == {"always_thinks": True, "template_kwargs": keys,
                                                         "reasoning_efforts": ["low", "high", "max"],
                                                         "max_items": 2048}
+    assert facts(get_adapter("glm_loop"), limited) == facts(get_adapter("glm5_next"), limited)
     assert facts(get_adapter("ripple_65b")) is None
     assert facts(None) is None
 

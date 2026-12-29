@@ -1,0 +1,236 @@
+---
+title: "GLM-5.4"
+description: "Serve the looped 754B checkpoint on eight or four 288 GB GPUs, with text, image and video input."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/glm-5-4" />
+
+GLM-5.4 is a mixture-of-experts language model with a loop. It stores 78 layers and runs 106, because the middle 28 run twice with the same weights. Like [GLM-5.2](/models/glm), it uses multi-head latent attention (MLA), which caches one compressed KV head per token, with DSA, a sparse attention whose indexer picks at most 2048 earlier tokens for each query. On the second pass each loop layer attends the first pass's picks together with the newest 128 tokens of its own pass, so a request holds KV pages in two pools. The checkpoint's multi-token prediction (MTP) layer can [draft tokens](#mtp), and an optional vision encoder reads images and video.
+
+<ModelGraphFigure
+  caption="The vision encoder runs only in a deployment that turns on images and video."
+  nodes={[
+    { name: "vision_encoder", role: "enc", keeps: ["one step's keys and values"], walks: [{ name: "prefill_vision" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "loop window pages", "sampler", "MTP draft seed (with mtp_num_draft_tokens)"],
+      walks: [{ name: "prefill" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "vision_encoder", to: "LLM", label: "embeddings" }]}
+/>
+
+## Deploy {#serve}
+
+The default checkpoint is the FP8 one, 757 GB on disk. Its weights take about 98 GB on each of eight GPUs and about 193 GB on each of four. Both configs are sized for GPUs with 288 GB of memory. For local weights set `model_kwargs.checkpoint_path`, which also picks the [MXFP8 or NVFP4 checkpoint](#quantized-checkpoints).
+
+<a id="run-glm-loop"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="glm" request="reply" checkpoints={[
+  {"key": "glm_loop", "label": "GLM-5.4-FP8", "anchor": "run-glm-loop", "weights": "https://huggingface.co/zai-org/GLM-5.4-FP8",
+   "configs": [
+     {"file": "glm_loop_tp8.yaml", "gpus": 8, "name": "Default", "layout": "TP8", "use": "Contexts up to 256k tokens, with KV pages for 1M tokens in all."},
+     {"file": "glm_loop_tp4.yaml", "gpus": 4, "name": "Four GPUs", "layout": "TP4", "use": "The same context on four GPUs, with KV pages for about 290k tokens in all."}]}
+]} />
+
+<a id="quantized-checkpoints"></a>
+
+<Accordion title="Serve the MXFP8 or NVFP4 checkpoint">
+Both need NVIDIA Blackwell data center GPUs (B200, B300 or GB200), whose tensor cores multiply these formats directly. The checkpoint's own config says how its weights are stored, so `checkpoint_path`, a local directory or a Hugging Face id, is the only key that selects one.
+
+| Checkpoint | Quantized | On disk | Each of 8 GPUs | Each of 4 GPUs |
+|---|---|---|---|---|
+| [`zai-org/GLM-5.4-FP8`](https://huggingface.co/zai-org/GLM-5.4-FP8), the default | experts and linears | 757 GB | 98 GB | 193 GB |
+| [`zai-org/GLM-5.4`](https://huggingface.co/zai-org/GLM-5.4), MXFP8 | experts and linears | 780 GB | 101 GB | 199 GB |
+| [`RadixArk/GLM-5.4-NVFP4`](https://huggingface.co/RadixArk/GLM-5.4-NVFP4) | experts | 466 GB | 58 GB | 114 GB |
+
+On these GPUs the FP8 and MXFP8 checkpoints run their linears from BF16 copies, which multiply faster, and only the experts stay quantized. The sizes above include the copies. The MXFP8 checkpoint fits both configs as they are. On four GPUs, the NVFP4 one leaves room for the eight-GPU config's KV pages. Copy `glm_loop_tp4.yaml` as [Use your own config](/serving#custom-configs) shows, and set these keys.
+
+```yaml
+# glm_loop: NVFP4 on four GPUs
+model_kwargs:
+  checkpoint_path: RadixArk/GLM-5.4-NVFP4
+resources:
+  kv:
+    # 1M tokens in all, ~100 GB on each GPU
+    max_num_pages: 8192
+```
+
+The experts' activations are quantized to the same format as their weights, by each token's own range. MTP drafting works with both. The NVFP4 checkpoint keeps its MTP layer in BF16, which adds 3 GB to each of eight GPUs and 5 GB to each of four.
+</Accordion>
+
+<a id="mtp"></a>
+
+<Accordion title="Turn on MTP drafting">
+Each decode step drafts tokens with the checkpoint's MTP layer and verifies them in the same step, at the request's own sampling settings. Copy a config as [Use your own config](/serving#custom-configs) shows, and add this key to its `model_kwargs`.
+
+```yaml
+# glm_loop: MTP drafting
+model_kwargs:
+  mtp_num_draft_tokens: 1
+```
+
+The layer was trained to draft one token. A higher count runs it again on its own output, so later drafts are kept less often. The configs' pools hold up to 3. It works with images and video too. A request with a `repetition_penalty` other than 1 gets a 400, and a prompt and its output together get two steps' tokens less of the window.
+</Accordion>
+
+<a id="prompt-steps"></a>
+
+<Accordion title="Change how much of a prompt one step runs">
+A step runs at most 2,048 tokens of text prompts, or 4,096 with MTP, because every reply waits for it. Larger steps get through long prompts sooner and leave longer gaps between a reply's tokens. Raise the budget and the captured lengths together, since a step longer than every captured length runs eager. Copy a config as [Use your own config](/serving#custom-configs) shows, and add these keys.
+
+```yaml
+# glm_loop: prompt steps of 8,192 tokens, with MTP
+max_batch_tokens:
+  LLM: {prefill: 8192}
+prefill_token_buckets:
+  LLM:
+    prefill: [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+    chunk: [128, 256, 512, 1024, 2048, 4096, 8192]
+```
+
+Under [`prefill_token_buckets`](/reference/config#prefill-token-buckets), `prefill` is the steps that hold whole prompts and `chunk` the ones that hold part of a longer prompt. Without MTP, a longer prompt's first part runs in a `prefill` step too, and prompts share their steps with the replies. The shared steps are `mixed`, so name `mixed` in place of `prefill` under `max_batch_tokens`, and add a `mixed` ladder.
+</Accordion>
+
+<a id="vision-override"></a>
+
+<Accordion title="Turn on images and video">
+The configs serve text. To take images and video as well, copy a config as [Use your own config](/serving#custom-configs) shows, set these keys in the copy, and pass the copy with `--config`. Put each key into the copy's own block, since the server refuses a config that names a key twice. On four GPUs, list ranks 0 to 3 and set `tp_size: 4`.
+
+```yaml
+# glm_loop: images and video
+model_kwargs:
+  vision: true
+node_groups:
+  # the vision encoder, 1.3 GB of weights beside rank 0's share of the LLM
+  - node_names: [vision_encoder]
+    ranks: [0]
+    graph_walks: [prefill_vision]
+  - node_names: [LLM]
+    ranks: [0, 1, 2, 3, 4, 5, 6, 7]
+    tp_size: 8
+    graph_walks: [prefill, prefill_vision, decode]
+```
+
+A first-chunk step of up to 4,096 text and media tokens replays a captured graph (with MTP, only when the chunk finishes its prompt); longer steps and later chunks run eager. These captures add to the start time. To take fewer, list the token counts you need under [`prefill_token_buckets`](/reference/config#prefill-token-buckets) for `LLM` and `prefill_vision`.
+</Accordion>
+
+<a id="pools"></a>
+
+<Accordion title="Size the two KV pools">
+- `resources.kv` holds each layer's latents from its first pass, and the DSA index keys on the same pages. A token takes 95 KB on every GPU, or 97 KB with MTP, since MLA's latents are not split across tensor-parallel ranks. A request reserves its prompt and its `max_tokens` when it is admitted, and one with no `max_tokens` reserves the rest of the window. A request with no room waits.
+- `resources.kv_loop_swa` holds the loop layers' latents from their second pass, 32 KB a token. A request that decodes keeps two pages here, whatever its length, or three with MTP. Admission also books the prompt, because a prefill step holds every row it writes until the step ends. So the pool needs the pages of one full window, three pages for each request of `max_concurrent_requests`, and one more that the pool keeps for itself.
+
+To serve a longer context, raise `max_seq_len` and `model_kwargs.max_seq_len` together, up to the model's 1,048,576 tokens, and both pools with them.
+</Accordion>
+
+## Send a request {#request}
+
+### Generate text {#reply}
+
+Read the text answer from the response.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Write a short explanation of a solar eclipse.',
+    output_modalities=('text',),
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Write a short explanation of a solar eclipse.' \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+### Chat {#chat}
+
+`glm_loop` serves the same chat path as the other GLMs: `POST /v1/chat/completions` with tools and reasoning, and the [coding agent routes](/models/glm#coding-agents). [GLM chat](/models/glm#chat) lists what a chat takes. GLM-5.4's chat template is GLM-5.3-Flash's, so what that section says about GLM-5.3 holds here:
+
+- The model always reasons, and `enable_thinking: false` gets a 400.
+- `reasoning_effort` is `low`, `high` or `max`, and `max` is the default.
+
+Chat takes text only. Send images and video to `/generate`.
+
+### Ask about an image {#vision}
+
+This needs the [images and video override](#vision-override). Save an image as `scene.png`.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Describe this image in one sentence.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image in one sentence.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+A video goes the same way, as `video=` in the SDK and with `video` in `input_modalities`. To send video, install FFmpeg's shared libraries so TorchCodec can decode it.
+
+## Settings and defaults {#options}
+
+Deployment knobs under `model_kwargs`:
+
+| Knob | Default | Effect |
+|---|---|---|
+| `max_seq_len` | 8192, or 262144 in the shipped configs | The tokens a request may hold, prompt and output together. |
+| `mtp_num_draft_tokens` | 0 | Draft tokens per decode step from the checkpoint's MTP layer ([MTP drafting](#mtp)). |
+| `vision` | `false` | Build the vision encoder and accept images and video. The deployment must place a `vision_encoder` node. |
+| `max_image_tokens`, `max_video_tokens` | the checkpoint's image and video processors' own limits | The most tokens one image, and one whole video, is resized to. At least 16. |
+| `kernels` | `auto` | `auto` runs the tuned kernels, among them the fused MoE that lets decode capture. `reference` runs the slower reference kernels without graph capture, for checking numerics. |
+| `checkpoint_path` | `zai-org/GLM-5.4-FP8` | A checkpoint, as a local directory or a Hugging Face id: FP8, [MXFP8, NVFP4](#quantized-checkpoints) or BF16. |
+
+A long text prompt prefills in chunks, each in the same step as the replies being generated, so those keep moving while it is read. Such a step holds up to 2048 tokens, one for each reply and the rest for prompts. To change that, set `max_batch_tokens: {LLM: {mixed: N}}` in the serving config: a smaller step makes replies smoother and a long prompt slower. Past 2048 a step runs without its captured graph.
+
+With MTP, a prompt's chunks run in steps of their own, between the steps that draft and verify. They hold up to 4096 tokens, which `max_batch_tokens: {LLM: {prefill: N}}` changes. Prompts with images or video also run in steps of their own, in chunks of 8192 tokens.
+
+`resources.index_keys` takes the same knobs as on [GLM-5.2](/models/glm#options).
+
+Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. Sampling defaults to the checkpoint's temperature 1.0 and top_p 0.95.
+
+## Limits {#limits}
+
+- Prompts are not keyed for prefix reuse. A cached prefix would skip tokens whose second-pass latents the loop's pool has already let go of.
+- The BF16 checkpoint loads, but its weights take about 189 GB on each of eight GPUs. Use the FP8 one to serve.
+- The MXFP8 and NVFP4 checkpoints refuse to start on a GPU other than Blackwell's, unless `kernels: reference` runs their experts one at a time.
+- A `min_p` above 0 is refused, since the checkpoint sets none, and so is a request that sets `return_logprobs`.

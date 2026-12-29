@@ -1,4 +1,4 @@
-//! GLM-5.2 / GLM-5.3 replies split into OpenAI deltas: `reasoning_content`,
+//! GLM-5.2 / GLM-5.3 / GLM-5.4 replies split into OpenAI deltas: `reasoning_content`,
 //! `content` and `tool_calls`. A port of `glm_chat.GlmReplyParser`.
 //!
 //! The template ends the prompt inside `<think>` when the model reasons, so the
@@ -1236,7 +1236,7 @@ mod tests {
     /// The whole replies `scripts/gen_glm_reply_reference.py` records: what
     /// `glm_chat.GlmReplyParser` made of structured replies under each setting
     /// and of randomized ones, one per outcome, and each assistant turn of a
-    /// tool loop as GLM-5.2's and GLM-5.3's own chat templates write it
+    /// tool loop as GLM-5.2's, GLM-5.3's and GLM-5.4's own chat templates write it
     /// (`testdata/*_chat_template.jinja`), which must read back as the turn's
     /// message. Every chunking here must come to the same reasoning, answer,
     /// calls and finish; arguments compare as JSON, as a float's digits may be

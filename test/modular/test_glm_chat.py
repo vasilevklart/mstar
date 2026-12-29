@@ -437,7 +437,7 @@ class _Limited:
         return frozenset()
 
 
-@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+@pytest.mark.parametrize("model", ["glm52", "glm5_next", "glm_loop"])
 def test_a_glm_model_without_a_prompt_limit_is_refused_at_startup(model, tmp_path):
     """The caps are the prompt limit, so a GLM model naming none never serves a chat: `APIServer` refuses it
     (`check_model`), as mstar-server refuses chat template facts without one."""
@@ -538,7 +538,7 @@ def test_a_flat_switch_wins_over_a_nested_one_as_on_every_chat(tmp_path):
     assert (message["reasoning_content"], message["content"]) == ("Two plus two.", "It is 4.")
 
 
-@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+@pytest.mark.parametrize("model", ["glm52", "glm5_next", "glm_loop"])
 def test_an_agent_turn_with_a_tool_result_reaches_the_template(model, tmp_path):
     req = _chat(tools=[WEATHER], messages=[
         {"role": "user", "content": "weather in Paris?"},
@@ -558,8 +558,9 @@ def test_a_falsy_enable_thinking_turns_thinking_off(value, tmp_path):
     assert _message(p, "Hello there!") == {"role": "assistant", "content": "Hello there!"}
 
 
-def test_glm53_always_reasons(tmp_path):
-    adapter = adapters.get_adapter("glm5_next")
+@pytest.mark.parametrize("model", ["glm5_next", "glm_loop"])
+def test_glm53_and_glm54_always_reason(model, tmp_path):
+    adapter = adapters.get_adapter(model)
     assert _message(adapter.make_output_parser(_chat()), "hmm</think>Hi")["reasoning_content"] == "hmm"
     adapter.chat_to_request(_chat(enable_thinking=True), tmp_path, LIMITS)
     # a null switch is unset, as mstar-server reads it too
@@ -626,7 +627,7 @@ def test_stop_strings_are_capped(tmp_path):
             adapter.chat_to_request(_chat(stop=stop), tmp_path, LIMITS)
 
 
-@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+@pytest.mark.parametrize("model", ["glm52", "glm5_next", "glm_loop"])
 def test_a_refused_image_leaves_no_upload(model, tmp_path):
     """The chat route cleans up only what it submits; a text model refuses an image after
     it was decoded to disk."""
@@ -653,6 +654,7 @@ ARGS = "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
     ("glm5_next", "required", [WEATHER], "</think><tool_call>get_weather", None, ARGS),
     ("glm5_next", {"type": "function", "function": {"name": "get_weather"}}, [WEATHER, TIME],
      "</think><tool_call>get_weather", None, ARGS),
+    ("glm_loop", "required", [WEATHER], "</think><tool_call>get_weather", None, ARGS),
 ])
 def test_a_forced_tool_choice_opens_the_call_in_the_prompt(model, choice, tools, prefix, thinking, reply, tmp_path):
     adapter = adapters.get_adapter(model)
@@ -680,7 +682,7 @@ def test_a_forced_function_is_the_only_one_its_call_can_name(model):
     assert msg["content"].startswith("<tool_call>get_weather_hourly")
 
 
-@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+@pytest.mark.parametrize("model", ["glm52", "glm5_next", "glm_loop"])
 def test_a_named_function_is_the_replys_one_call(model):
     """The parser takes the named function alone, so a second call, to another offered tool, would come back as
     markup in ``content`` beside ``finish_reason: tool_calls``: the reply ends at the end of the named call."""
@@ -741,7 +743,15 @@ def _glm53():
     return m
 
 
-@pytest.mark.parametrize("make", [_glm52, _glm53])
+def _glm54():
+    from mstar.model.glm_loop.glm_loop_model import GlmLoopModel
+
+    m = GlmLoopModel("x", tokenizer_mode="byte")
+    m._tokenizer_mode, m._tokenizer = "hf", _RecordingTokenizer()
+    return m
+
+
+@pytest.mark.parametrize("make", [_glm52, _glm53, _glm54])
 def test_process_prompt_renders_the_chat(make, tmp_path):
     pytest.importorskip("torch")
     m = make()
@@ -841,7 +851,8 @@ def _reference_generator() -> dict:
     return runpy.run_path(str(REFERENCE_GENERATOR))
 
 
-@pytest.mark.parametrize("model, thinking", [("glm52", True), ("glm52", False), ("glm5_next", True)])
+@pytest.mark.parametrize("model, thinking", [
+    ("glm52", True), ("glm52", False), ("glm5_next", True), ("glm_loop", True)])
 def test_a_tool_loop_through_the_checkpoints_own_template_reads_back_as_its_messages(model, thinking):
     """Each assistant turn of a tool loop as the checkpoint's own chat template writes it (vendored beside the
     reply reference), after the prompt the chat route renders before it: the route's parser for that request
@@ -856,6 +867,20 @@ def test_a_tool_loop_through_the_checkpoints_own_template_reads_back_as_its_mess
         assert (got.get("reasoning_content") or "", got["content"] or "") == (want["reasoning"], want["content"])
         assert [[c["function"]["name"], json.loads(c["function"]["arguments"])] for c in got.get("tool_calls") or []] \
             == [[name, json.loads(arguments)] for name, arguments in want["calls"]]
+
+
+@pytest.mark.parametrize("asked, level", [
+    ({}, "Max"), ({"reasoning_effort": "low"}, "Low"), ({"reasoning_effort": "high"}, "High"),
+    ({"chat_template_kwargs": {"reasoning_effort": "max"}}, "Max"),
+])
+def test_glm54_reasons_at_the_effort_a_chat_asks_for_and_at_max_by_default(asked, level):
+    """GLM-5.4's own template names the level in its first system turn and opens the reply's reasoning; the
+    levels are the ones the adapter declares, least first."""
+    gen = _reference_generator()
+    assert adapters.get_adapter("glm_loop").reasoning_efforts == ("low", "high", "max")
+    body = {"model": "glm_loop", "messages": [{"role": "user", "content": "hi"}], **asked}
+    prompt = gen["rendered"](gen["renderer"]("glm_loop"), "glm_loop", body, generation=True)
+    assert prompt == f"[gMASK]<sop><|system|>Reasoning Effort: {level}<|user|>hi<|assistant|><think>"
 
 
 RENDERED_BACK = [
@@ -984,7 +1009,7 @@ class _NoTemplateTokenizer(_RecordingTokenizer):
         return types.SimpleNamespace(input_ids=torch.tensor([[7, 8]]))
 
 
-@pytest.mark.parametrize("make", [_glm52, _glm53])
+@pytest.mark.parametrize("make", [_glm52, _glm53, _glm54])
 @pytest.mark.parametrize("body", [{}, {"tools": [WEATHER]}, {"tools": [WEATHER], "tool_choice": "required"}])
 def test_a_checkpoint_without_a_chat_template_refuses_a_chat(make, body, tmp_path):
     """Flattened, the chat would lose its roles and tools, and the reply parser
@@ -999,7 +1024,7 @@ def test_a_checkpoint_without_a_chat_template_refuses_a_chat(make, body, tmp_pat
     assert m.process_prompt("hello", ["text"], ["text"]).new_input_tensors["text_inputs"][0].tolist() == [7, 8]
 
 
-@pytest.mark.parametrize("make", [_glm52, _glm53])
+@pytest.mark.parametrize("make", [_glm52, _glm53, _glm54])
 def test_process_prompt_ends_with_the_reply_prefix(make, tmp_path):
     pytest.importorskip("torch")
     m = make()
@@ -1012,7 +1037,7 @@ def test_process_prompt_ends_with_the_reply_prefix(make, tmp_path):
     assert out.new_input_tensors["text_inputs"][0].tolist() == list(b"hi<t")
 
 
-@pytest.mark.parametrize("make", [_glm52, _glm53])
+@pytest.mark.parametrize("make", [_glm52, _glm53, _glm54])
 def test_count_tokens_counts_the_prompt_process_prompt_renders_past_the_limit_too(make, tmp_path):
     """``count_prompt_tokens`` (Anthropic's ``count_tokens``) is the length of the ids ``process_prompt`` serves,
     with the template and in the byte mode, and goes on counting past the prompt limit, where a client counts to
@@ -1060,7 +1085,7 @@ def test_a_long_call_is_read_once_and_parses_as_whole():
     assert _message(_parser(tools=write), text)["tool_calls"][0]["function"] == call["function"]
 
 
-@pytest.mark.parametrize("make", [_glm52, _glm53])
+@pytest.mark.parametrize("make", [_glm52, _glm53, _glm54])
 def test_the_chat_stays_in_the_data_worker(make, tmp_path):
     from mstar.communication import wire
     from mstar.utils.ipc_format import ConductorMessage, ConductorMessageType, NewRequestConductor

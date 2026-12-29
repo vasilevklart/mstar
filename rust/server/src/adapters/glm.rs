@@ -1,4 +1,4 @@
-//! GLM-5.2 / GLM-5.3 chat: the port of `GlmChatAdapter` and the request side of
+//! GLM-5.2 / GLM-5.3 / GLM-5.4 chat: the port of `GlmChatAdapter` and the request side of
 //! `glm_chat.py`. The messages with their roles, and `tools`, go to the
 //! checkpoint's chat template, which the model's `process_prompt` renders
 //! behind the bridge; the reply comes back through [`glm_reply::ReplyParser`].
@@ -27,7 +27,7 @@ const FACTS_ENV: &str = "MSTAR_CHAT_TEMPLATE";
 /// `MSTAR_CHAT_TEMPLATE` (`chat_template_facts`). Every field is required.
 #[derive(Debug, Deserialize)]
 pub struct TemplateFacts {
-    /// GLM-5.3's template has no thinking switch: it always reasons.
+    /// GLM-5.3's and GLM-5.4's template has no thinking switch: it always reasons.
     pub always_thinks: bool,
     /// The `chat_template_kwargs` keys the template reads (`GLM_TEMPLATE_KWARGS`).
     pub template_kwargs: Vec<String>,
@@ -79,7 +79,7 @@ pub fn chat_caps() -> ([usize; 3], String) {
 pub(super) const REQUIRED_OVER_SEVERAL: &str = "tool_choice 'required' takes one tool, since the model would name \
     the function and could name one not offered; name it in tool_choice, or use 'auto'";
 
-/// GLM-5.2 and GLM-5.3: chat with roles, tools and reasoning.
+/// GLM-5.2, GLM-5.3 and GLM-5.4: chat with roles, tools and reasoning.
 pub struct GlmChat;
 
 /// `GlmChatAdapter._options`: what a request's tool and template fields ask for.
@@ -208,7 +208,7 @@ impl OpenAIAdapter for GlmChat {
             mk.insert("tools".to_string(), tools);
         }
         if let Some(name) = forced {
-            // GLM-5.3's prompt ends inside <think>: an empty reasoning, as the template
+            // GLM-5.3's and GLM-5.4's prompts end inside <think>: an empty reasoning, as the template
             // renders a turn without one
             let think = if facts.always_thinks {
                 glm_reply::THINK_END

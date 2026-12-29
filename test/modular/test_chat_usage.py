@@ -392,9 +392,9 @@ def test_a_reported_request_ends_with_its_usage(read, token_counts, cap, stopped
     }
 
 
-@pytest.mark.parametrize("name", ["glm52", "glm5_next"])
+@pytest.mark.parametrize("name", ["glm52", "glm5_next", "glm_loop"])
 def test_a_glm_reply_that_ends_on_eos_in_its_last_slot_is_stop(name):
-    """Both GLMs declare their stop ids (``text_output``), so the data worker
+    """The GLMs declare their stop ids (``text_output``), so the data worker
     sees the EOS that fills ``max_tokens``."""
     model = get_model_class(name)(model_path_hf="", tokenizer_mode="byte")
     worker = _data_worker(model)

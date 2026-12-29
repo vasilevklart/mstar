@@ -17,13 +17,16 @@ import torch
 import yaml
 from test_glm_configs import GREEDY, LONG, PICKER
 from test_glm_configs import _config as glm_config
+from test_glm_loop_configs import PICKER as LOOP_PICKER
+from test_glm_loop_configs import _config as loop_config
+from test_glm_loop_configs import _merged
 from test_kv_prefix_lease import _StubTransfer
 
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.step import Segment, StepContext
-from mstar.engine.state import Array
+from mstar.engine.state import Array, Layout, Span, Window
 from mstar.engine.state.adapters import BINDINGS, Holes, Verify, kv_layouts, storage_of
 from mstar.model.base import serving_resources
 from mstar.model.registry import get_model_class
@@ -35,7 +38,8 @@ RID = "r"
 
 def _drafting() -> list:
     """Every deployment we ship whose model drafts tokens, so verifies them: a config that sets
-    ``mtp_num_draft_tokens``, and each GLM config under glm.mdx's MTP override, alone and with its long-context one."""
+    ``mtp_num_draft_tokens``, each GLM config under glm.mdx's MTP override, alone and with its long-context one, and
+    each GLM-5.4 config at the least and the most drafts glm-5-4.mdx names."""
     configs = [
         pytest.param(deployment, id=path.stem) for path in sorted(CONFIGS.glob("*.yaml"))
         if (deployment := yaml.safe_load(path.read_text())).get("model") in ("glm52", "glm5_next")
@@ -45,7 +49,12 @@ def _drafting() -> list:
         pytest.param(glm_config(name, chosen), id="-".join((Path(name).stem, *chosen)))
         for name in PICKER for chosen in ((GREEDY,), (GREEDY, LONG))
     ]
-    return configs + overrides
+    loops = [
+        pytest.param(_merged(loop_config(name), {"model_kwargs": {"mtp_num_draft_tokens": k}}),
+                     id=f"{Path(name).stem}-mtp{k}")
+        for name in LOOP_PICKER for k in (1, 3)
+    ]
+    return configs + overrides + loops
 
 
 @pytest.fixture(autouse=True)
@@ -137,11 +146,12 @@ def test_the_startup_check_refuses_a_pool_a_full_length_request_cannot_reserve(d
     """The startup check sizes a verifying pool's request as admission does, with the rows its verify blocks write
     past the kept entries: the smallest pool it passes admits a request whose loop runs to the pool's last position,
     the most `KVReqConfig.validate` lets a layout hold, and a page fewer, which would refuse that request with a 400,
-    fails the deployment's validation instead. A holed pool keeps its blocks inside its rows, so its check is the
-    same with and without them."""
+    fails the deployment's validation instead. A pool behind a window lets a reply's pages go, so there it is a prompt
+    of every position, which its one step holds whole until it commits. A holed pool keeps its blocks inside its rows,
+    so its check is the same with and without them."""
     model = get_model_class(deployment["model"])("", tokenizer_mode="byte", **deployment["model_kwargs"])
     declared = model.declare_state()
-    verifying = {each.name for each in declared if isinstance(each, Array) and each.verify_span > 1}
+    verifying = {each.name: each for each in declared if isinstance(each, Array) and each.verify_span > 1}
     state_layout = model.process_prompt("hello", ["text"], ["text"]).metadata["state_layout"]
 
     def sized(key: str, pages: int | None) -> tuple[dict, object]:
@@ -160,6 +170,10 @@ def test_the_startup_check_refuses_a_pool_a_full_length_request_cannot_reserve(d
         ((label, layout),) = by_label.items()
         ((loop, slots),) = layout.growth
         _, spec = sized(key, None)
+        if any(isinstance(read.mask, Window) for read in verifying[key].reads.values()):
+            n = spec.config.max_seq_len
+            prompt = {label: Layout(spans=(Span("ids", "prefill", n, n, "text_inputs"),))}
+            layout = kv_layouts(declared, {key: prompt}, {})[key][label]
         caps = {loop: (spec.config.max_seq_len - sum(span.length for span in layout.spans)) // slots}
         request = KVReqConfig(needed_labels=[label])
         request.apply_conductor_config(kv_layout={label: layout.row()}, loop_caps=caps)

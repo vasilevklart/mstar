@@ -1,0 +1,46 @@
+model: "glm_loop"
+# GLM-5.4 on 8x B300 (TP8), 288 GB each: the 757 GB fp8 checkpoint takes ~98 GB/rank.
+# glm_loop_tp4.yaml is the same deployment on 4 GPUs (TP4 not yet run on released weights).
+# Resolve the checkpoint through the HF cache (HF_HOME) or pass model_kwargs.checkpoint_path.
+# docs/mintlify/models/glm-5-4.mdx has the overrides that turn on MTP drafting and images and video.
+#
+# The model's own window is 1M tokens. Raise both max_seq_len keys, and the two pools with them.
+max_seq_len: 262144
+# A 757 GB load outruns PyTorch's default process-group timeout.
+dist_timeout_s: 7200
+tp_allreduce: "flashinfer"
+tp_allreduce_max_kb: 32768
+# The largest captured decode batch: past it the scheduler splits decode into two steps.
+max_concurrent_requests: 64
+model_kwargs:
+  max_seq_len: 262144
+resources:
+  index_keys:
+    # TP ranks split a long prompt's selection (the indexer's cost grows as the prompt squared)
+    shard_prefill: true
+  kv:
+    # 78 latent planes (576 wide) and 21 index planes (128 wide), bf16: 95 KB a token, on every rank
+    # (97 KB with MTP, whose layer adds one of each). 8192 x 128 = 1M tokens, four full windows,
+    # ~100 GB/rank. A request reserves its prompt and max_tokens here when it is admitted, and one
+    # with no room waits at admission.
+    max_num_pages: 8192
+    page_size: 128
+  kv_loop_swa:
+    # The loop's second pass over its 28 layers, of which a request keeps the newest 128 tokens: 2
+    # pages while it decodes, or 3 with MTP, whose drafts it holds until they are verified. Admission
+    # also books its prompt here, since a prefill step holds the rows it writes until it commits.
+    # 2048 pages for one full window, 3 for each of 64 requests, and the sink, at 4.1 MB a page:
+    # ~9.2 GB/rank.
+    max_num_pages: 2241
+    page_size: 128
+# Every chunk of a text prompt replays a captured bucket, on its own or beside decode. One that no bucket
+# fits runs eager and compiles its kernels on first use (6k to 20k tokens here).
+warmup_requests:
+  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 600, model_kwargs: {max_output_tokens: 4}}
+  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 1250, model_kwargs: {max_output_tokens: 4}}
+  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 2000, model_kwargs: {max_output_tokens: 4}}
+node_groups:
+  - node_names: [LLM]
+    ranks: [0, 1, 2, 3, 4, 5, 6, 7]
+    tp_size: 8
+    graph_walks: [prefill, decode]

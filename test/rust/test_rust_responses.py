@@ -156,6 +156,8 @@ REQUEST_CASES = {
         _chat(reasoning_effort="max")),
     "effort-minimal-glm53": (_codex("glm5_next", reasoning={"effort": "minimal"}),
         _chat("glm5_next", reasoning_effort="low")),
+    "effort-high-glm54": (_codex("glm_loop", reasoning={"effort": "high"}),
+        _chat("glm_loop", reasoning_effort="high")),
     "effort-high-glm53": (_codex("glm5_next", reasoning={"effort": "high"}),
         _chat("glm5_next", reasoning_effort="high")),
     "prefix-cache-off": (_codex(prefix_cache=False),
@@ -322,7 +324,7 @@ def servers():
     """One mstar-server per GLM, for the whole module."""
     with contextlib.ExitStack() as stack:
         out = {}
-        for model in ("glm52", "glm5_next"):
+        for model in ("glm52", "glm5_next", "glm_loop"):
             stub = _GlmStub()
             port, _upload = stack.enter_context(_glm_stack(model, stub))
             out[model] = (port, stub)
@@ -330,7 +332,8 @@ def servers():
 
 
 def _model(body):
-    return body.get("model") if isinstance(body, dict) and body.get("model") in ("glm52", "glm5_next") else "glm52"
+    glms = ("glm52", "glm5_next", "glm_loop")
+    return body.get("model") if isinstance(body, dict) and body.get("model") in glms else "glm52"
 
 
 @pytest.mark.parametrize("case", sorted(REQUEST_CASES))

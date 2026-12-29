@@ -1,4 +1,4 @@
-"""GLM-5.2 / GLM-5.3 chat on mstar-server (``GlmChat``, rust/server/src/adapters/glm.rs).
+"""GLM-5.2 / GLM-5.3 / GLM-5.4 chat on mstar-server (``GlmChat``, rust/server/src/adapters/glm.rs).
 
 Each chat goes to mstar-server over HTTP and the real bridge. A chat reaches the
 backend as ``GlmChatAdapter`` builds it: the messages and tools in their order,
@@ -114,7 +114,13 @@ GLM_CASES = {
     "envelope-and-off-values": _chat("glm52", stream_options={"include_usage": True}, user="u1", store=False,
                                      logprobs=False, response_format={"type": "text"}, tools=[], functions=[],
                                      prefix_cache=False),
+    "glm54-effort-low": _chat("glm_loop", reasoning_effort="low", tools=[WEATHER]),
+    "glm54-agent-turn": {"model": "glm_loop", "messages": AGENT_TURN, "tools": [WEATHER, TIME],
+                         "chat_template_kwargs": {"reasoning_effort": "max", "clear_thinking": True}},
+    "glm54-forced-named": _chat("glm_loop", tools=[WEATHER, TIME],
+                                tool_choice={"type": "function", "function": {"name": "get_weather"}}),
     # refusals, in the adapter's order
+    "glm54-thinking-off": _chat("glm_loop", enable_thinking=False),
     "glm53-thinking-off": _chat("glm5_next", chat_template_kwargs={"enable_thinking": False}),
     "glm53-thinking-off-flat": _chat("glm5_next", enable_thinking=False),
     "flat-switch-not-a-bool": _chat("glm52", enable_thinking=0),
@@ -224,7 +230,7 @@ def glm_servers():
 
     with contextlib.ExitStack() as stack:
         servers = {}
-        for model in ("glm52", "glm5_next"):
+        for model in ("glm52", "glm5_next", "glm_loop"):
             stub = _GlmStub()
             port, upload = stack.enter_context(_glm_stack(model, stub))
             servers[model] = (port, upload, stub)
@@ -318,7 +324,7 @@ def test_a_flat_template_switch_wins_over_a_nested_one(case, key, flat, glm_serv
     (8, {"messages": [{"role": "user", "content": "hi"}], "tools": [WEATHER] * 9},
      "a chat takes at most 8 tools, as each takes a token of the model's 8-token prompt; got 9"),
 ])
-@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+@pytest.mark.parametrize("model", ["glm52", "glm5_next", "glm_loop"])
 def test_the_caps_are_the_loaded_models_prompt_limit(model, limit, over, message):
     """The launcher passes the loaded model's prompt limit (`chat_template_facts`):
     one past it is refused with a 400 naming it, and the same chat one shorter is submitted."""
@@ -532,6 +538,7 @@ UNOFFERED ="ok</think><tool_call>rm_rf<arg_key>path</arg_key><arg_value>/</arg_v
 REPLY_CASES = {
     "reasoning": ("glm52", {}, "Two plus two.</think>\n\nIt is 4.", "stop", False),
     "glm53-reasoning": ("glm5_next", {}, "hmm, <b>bold</b>?</think>Hi there", "stop", False),
+    "glm54-reasoning-and-call": ("glm_loop", {"tools": [WEATHER]}, "hmm</think>Checking.\n" + CALL, "stop", False),
     "thinking-off": ("glm52", {"enable_thinking": False}, "Hello </think> there", "stop", False),
     "tool-call": ("glm52", {"tools": [WEATHER]}, "I need the weather.</think>\n" + CALL, "stop", False),
     "two-calls": ("glm5_next", {"tools": [WEATHER, TIME]}, "Plan</think>\n" + CALL + "\n" + TIME_CALL, "stop", False),
@@ -595,6 +602,7 @@ _FORCED_WEATHER_CALL = {"name": "get_weather", "arguments": '{"city": "Paris"}'}
 REPLY_EXPECTED = {
     "reasoning": ("Two plus two.", "It is 4.", [], "stop"),
     "glm53-reasoning": ("hmm, <b>bold</b>?", "Hi there", [], "stop"),
+    "glm54-reasoning-and-call": ("hmm", "Checking.", [_WEATHER_CALL], "tool_calls"),
     "thinking-off": ("", "Hello </think> there", [], "stop"),
     "tool-call": ("I need the weather.", "", [_WEATHER_CALL], "tool_calls"),
     "two-calls": ("Plan", "", [_WEATHER_CALL, {"name": "get_time", "arguments": "{}"}], "tool_calls"),

@@ -24,6 +24,7 @@ MODEL_REGISTRY: dict[str, tuple[str, str]] = {
     "fish_s2_pro": ("mstar.model.fish_s2_pro.fish_s2_pro_model", "FishS2ProModel"),
     "glm52": ("mstar.model.glm52.glm52_model", "Glm52Model"),
     "glm5_next": ("mstar.model.glm5_next.glm5_next_model", "Glm5NextModel"),
+    "glm_loop": ("mstar.model.glm_loop.glm_loop_model", "GlmLoopModel"),
     "higgs_audio": ("mstar.model.higgs_audio.higgs_audio_model", "HiggsAudioModel"),
     "inkling2_mini": ("mstar.model.inkling2.inkling2_model", "Inkling2Model"),
     "minicpm_o": ("mstar.model.minicpm_o.minicpm_o_model", "MiniCPMOModel"),
@@ -135,6 +136,9 @@ HF_MODELS: dict[str, dict] = {
     # GLM-5.3-Flash: 34 KDA linear-attention + 11 MLA layers with mHC residuals,
     # fp8 checkpoint, text only (the ViT is skipped). TP8 on 8xH100.
     "glm5_next": {"model_path_hf": "zai-org/GLM-5.3-Flash"},
+    # GLM-5.4: 78 MLA + DSA layers, the middle 28 run twice, 754B with the MTP layer and the ViT.
+    # The FP8 repo's e4m3 [128, 128] block scales are what the loader reads; the BF16 one loads too.
+    "glm_loop": {"model_path_hf": "zai-org/GLM-5.4-FP8"},
     # Higgs-Audio v3 STT: Whisper-style audio tower + Qwen3-1.7B LLM.
     # (The v2 checkpoints are TTS/generation models, not ASR.)
     "higgs_audio": {"model_path_hf": "bosonai/higgs-audio-v3-stt"},

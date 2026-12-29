@@ -87,6 +87,15 @@ export const modelCards = [
     outputs: ["text"],
   },
   {
+    name: "GLM-5.4",
+    vendor: "Z.ai",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/62dc173789b4cf157d36ebee/i_pxzM2ZDo3Ub-BEgIkE9.png",
+    href: "/models/glm-5-4",
+    blurb: "A 754B model that runs its middle layers twice, on eight or four 288 GB GPUs. An override adds images and video.",
+    inputs: ["text", "image", "video"],
+    outputs: ["text"],
+  },
+  {
     name: "Qwen3-Omni",
     vendor: "Qwen",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg",

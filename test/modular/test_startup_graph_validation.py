@@ -1162,7 +1162,10 @@ def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeyp
 # Shipped configs whose KV pools hold fewer than max_concurrent_requests requests at full length, on purpose, each
 # with why. Startup passes them since each request reserves its footprint at admission and the rest wait there.
 # (The GLM long-context override's are in test_glm_configs.py.)
-OVERSUBSCRIBED: dict[str, str] = {}
+OVERSUBSCRIBED: dict[str, str] = {
+    "glm_loop_tp8.yaml": "64 windows of 256k tokens would take 1.6 TB a rank; it holds four, for many shorter chats",
+    "glm_loop_tp4.yaml": "as glm_loop_tp8.yaml, with the one window that fits beside twice the weights a rank",
+}
 
 
 def test_oversubscribed_names_shipped_configs():

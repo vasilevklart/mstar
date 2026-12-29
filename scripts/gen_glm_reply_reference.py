@@ -8,8 +8,8 @@ Three kinds of reply:
 
 - ``STRUCTURED`` replies, under each setting;
 - randomized replies, one per outcome;
-- each assistant turn of a tool loop (``LOOP``) as GLM-5.2's and GLM-5.3's own
-  chat templates write it (``TEMPLATES``, vendored beside the reference), cut
+- each assistant turn of a tool loop (``LOOP``) as GLM-5.2's, GLM-5.3's and
+  GLM-5.4's own chat templates write it (``TEMPLATES``, vendored beside the reference), cut
   after the prompt the chat route renders before that turn.
 
 The first two record what ``glm_chat.GlmReplyParser`` made of the reply. The
@@ -38,12 +38,15 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTDATA = ROOT / "rust/server/src/adapters/testdata"
 REFERENCE = TESTDATA / "glm_reply_reference.json"
 
-# model: (checkpoint, revision, its chat_template.jinja as vendored); both MIT
+# model: (checkpoint, revision, its chat_template.jinja as vendored). Both files are MIT: GLM-5.4's
+# template is GLM-5.3's byte for byte
 TEMPLATES = {
     "glm52": ("zai-org/GLM-5.2-FP8", "f33c6dc501ee5a2c7e35155653b1b1abbc320951",
               TESTDATA / "glm52_chat_template.jinja"),
     "glm5_next": ("zai-org/GLM-5.3-Flash", "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
                   TESTDATA / "glm53_chat_template.jinja"),
+    "glm_loop": ("zai-org/GLM-5.4-FP8", "8821d1de13c36c09d7eb89c3b5c95dc6d24599cd",
+                 TESTDATA / "glm53_chat_template.jinja"),
 }
 
 LOOP_TOOLS = [
@@ -272,7 +275,7 @@ def cases() -> list[dict]:
         if outcome(case) not in seen:
             seen.add(outcome(case))
             out.append(case)
-    for model, thinking in (("glm52", True), ("glm52", False), ("glm5_next", True)):
+    for model, thinking in (("glm52", True), ("glm52", False), ("glm5_next", True), ("glm_loop", True)):
         checkpoint, revision, _ = TEMPLATES[model]
         for n, (_body, reply, message) in enumerate(loop_turns(model, thinking)):
             want = expected(message)

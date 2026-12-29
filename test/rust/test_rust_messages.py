@@ -238,6 +238,8 @@ REQUEST_CASES = {
         _chat(reasoning_effort="high")),
     "effort-medium-glm53": (_body("glm5_next", output_config={"effort": "medium"}),
         _chat("glm5_next", reasoning_effort="high")),
+    "effort-low-glm54": (_body("glm_loop", output_config={"effort": "low"}),
+        _chat("glm_loop", reasoning_effort="low")),
     "effort-max-glm53": (_body("glm5_next", output_config={"effort": "max"}),
         _chat("glm5_next", reasoning_effort="max")),
     "tool-choice-any": (_body(tools=[TOOL], tool_choice={"type": "any"}),
@@ -454,7 +456,7 @@ def servers():
     """One mstar-server per GLM, for the whole module."""
     with contextlib.ExitStack() as stack:
         out = {}
-        for model in ("glm52", "glm5_next"):
+        for model in ("glm52", "glm5_next", "glm_loop"):
             stub = _GlmStub()
             stub.model = _CountingModel()
             port, _upload = stack.enter_context(_glm_stack(model, stub))
@@ -463,7 +465,8 @@ def servers():
 
 
 def _model(body):
-    return body.get("model") if isinstance(body, dict) and body.get("model") in ("glm52", "glm5_next") else "glm52"
+    glms = ("glm52", "glm5_next", "glm_loop")
+    return body.get("model") if isinstance(body, dict) and body.get("model") in glms else "glm52"
 
 
 @pytest.mark.parametrize("case", sorted(REQUEST_CASES))
@@ -602,14 +605,18 @@ def test_count_tokens_counts_the_prompt(case, servers, tmp_path):
     assert (status, answer) == (400, {"type": "error", "error": {"type": "invalid_request_error", "message": want}})
 
 
-@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+@pytest.mark.parametrize("model", ["glm52", "glm5_next", "glm_loop"])
 def test_count_tokens_counts_a_prompt_past_the_serving_limit(model):
     """The real GLM, in its reduced byte mode: a prompt generation would refuse
     is counted by ``count_tokens``."""
     from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
     from mstar.model.glm52.glm52_model import Glm52Model
+    from mstar.model.glm_loop.glm_loop_model import GlmLoopModel
 
-    if model == "glm52":
+    if model == "glm_loop":
+        real = GlmLoopModel("", tokenizer_mode="byte", max_seq_len=4096)
+        limit = real.prompt_limit()
+    elif model == "glm52":
         real = Glm52Model("", tokenizer_mode="byte", config_variant="full")
         limit = real.config.max_prompt_tokens
     else:

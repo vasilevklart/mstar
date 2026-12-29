@@ -63,6 +63,7 @@
               "models/inkling2",
               "models/tlp",
               "models/glm",
+              "models/glm-5-4",
               "models/qwen3-omni",
               "models/minicpm-o",
               "models/bagel"

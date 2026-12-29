@@ -36,6 +36,8 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `get_combined_graph_walks() → dict[str, dict[str, set[str]]]`. Return the constituent walk names grouped by node and combined walk. Each group can share a batch.
 
+- `get_capture_labels() → dict[str, set[str]]`. Return, by node, the names it captures graphs under that are no walk's. Steps of the node's walks replay those graphs, and the config's [`prefill_token_buckets`](/reference/config#prefill-token-buckets) takes each name like a walk.
+
 - `combined_walk_of() → dict[tuple[str, str], str]`. Return the validated mapping from each node and real walk (one that is not a combined walk) to its combined walk.
 
 - `get_chunking_policies() → dict[str, tuple[ChunkingPolicy, ...]]`. Return policies by node. Each policy names the walks, inputs and outputs to split or carry.
@@ -202,7 +204,7 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 - `spanned_outputs(graph_walk: str) → frozenset[str]`. Name the outputs whose rows need trimming. In `forward_batched`, return a `[batch, 2]` device tensor of int64 start and exclusive end indices for each named output in `BatchedModelOutput.output_spans`. Engine postprocessing sees the full rows. After the completion event, the worker slices each row along its last dimension. A stop buffer under the same name (`check_stop_buffers`) is cut the same way, so `check_stop` reads the cut rows off the step's one host copy, and a host transport sends that copy. If the worker could speculate into the consumer before that cut, set `enable_async_scheduling=False` on the producer or consumer.
 
-- `inline_signals(graph_walk: str) → dict[str, str]`. Map scalar output signals to their row-addressed stop buffers so the worker can send the host value inline.
+- `inline_signals(graph_walk: str) → dict[str, str]`. Map scalar output signals to their row-addressed stop buffers so the worker can send the host value inline. On a walk that verifies drafts, map them to `VERIFY_TOKENS`, and each row sends the client the tokens it keeps. Startup refuses a `by_value` stream of such a signal.
 
 - `unpack_packed_outputs(static_output: dict, request_ids: list[str], real_seq_lens: list[int], inputs: list[NodeInputs], per_request_info: dict[str, CurrentForwardPassInfo]) → dict[str, NameToTensorList]`. Return the per-request slices of captured, packed outputs.
 

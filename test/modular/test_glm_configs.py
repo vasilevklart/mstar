@@ -1,4 +1,4 @@
-"""The GLM serving configs against docs/mintlify/models/glm.mdx: its deploy picker names every
+"""The GLM-5.2 and GLM-5.3 serving configs against docs/mintlify/models/glm.mdx: its deploy picker names every
 one, and each config, with the overrides the page gives for it applied, starts and holds its
 requests."""
 import json
@@ -76,7 +76,7 @@ def _model(cfg: dict):
 
 
 def test_the_picker_lists_every_glm_config():
-    assert set(PICKER) == {p.name for p in (ROOT / "configs").glob("glm*.yaml")}
+    assert set(PICKER) == {p.name for p in (ROOT / "configs").glob("glm5*.yaml")}
     assert set(OVERRIDES) == {"glm5_next", "glm52"}
     for model in OVERRIDES.values():
         assert set(model) == {GREEDY, LONG}

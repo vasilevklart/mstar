@@ -149,7 +149,7 @@ def messages_from_parts(
     return messages
 
 
-# What GLM-5.2's and GLM-5.3's chat templates read of ``chat_template_kwargs``; other keys
+# What GLM-5.2's, GLM-5.3's and GLM-5.4's chat templates read of ``chat_template_kwargs``; other keys
 # are dropped, as some would collide with apply_chat_template's own arguments.
 GLM_TEMPLATE_KWARGS = ("enable_thinking", "reasoning_effort", "clear_thinking")
 
@@ -157,7 +157,7 @@ GLM_TEMPLATE_KWARGS = ("enable_thinking", "reasoning_effort", "clear_thinking")
 def render_glm_chat(
     tokenizer, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict,
 ) -> torch.Tensor:
-    """`render_chat_template` for GLM-5.2 and GLM-5.3: their switches (`GLM_TEMPLATE_KWARGS`), and each past
+    """`render_chat_template` for GLM-5.2, GLM-5.3 and GLM-5.4: their switches (`GLM_TEMPLATE_KWARGS`), and each past
     call's ``arguments`` as the object their template iterates (`glm_messages`)."""
     if request_kwargs.get("messages"):
         request_kwargs = {**request_kwargs, "messages": glm_messages(request_kwargs["messages"])}
@@ -218,7 +218,7 @@ def render_chat_template(
 
 
 class GlmPrompt:
-    """The prompt GLM-5.2 and GLM-5.3 render, for ``process_prompt`` (`glm_prompt_ids`) and for the agent
+    """The prompt GLM-5.2, GLM-5.3 and GLM-5.4 render, for ``process_prompt`` (`glm_prompt_ids`) and for the agent
     routes' ``count_tokens`` (`count_prompt_tokens`), on a model with ``tokenizer``, ``_tokenizer_mode`` and
     ``config.vocab_size``."""
 

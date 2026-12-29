@@ -1862,7 +1862,7 @@ _REQUIRED_OVER_SEVERAL = ("tool_choice 'required' takes one tool, since the mode
 
 
 class GlmChatAdapter(TextChatAdapter):
-    """GLM-5.2 / GLM-5.3: the messages with their roles, and ``tools``, go to
+    """GLM-5.2 / GLM-5.3 / GLM-5.4: the messages with their roles, and ``tools``, go to
     the checkpoint's chat template; the reply comes back with
     ``reasoning_content`` and ``tool_calls`` split out (see ``glm_chat``).
     Anthropic's ``/v1/messages`` and OpenAI's ``/v1/responses`` are translated
@@ -1877,8 +1877,8 @@ class GlmChatAdapter(TextChatAdapter):
     is a 400. ``parallel_tool_calls: false`` ends the request at the end of
     its first call, as does a named function: it is the one call asked for.
 
-    ``enable_thinking`` (GLM-5.2 only: GLM-5.3 always reasons, and turning it
-    off is a 400), ``reasoning_effort`` and ``clear_thinking`` reach the
+    ``enable_thinking`` (GLM-5.2 only: GLM-5.3 and GLM-5.4 always reason, and
+    turning it off is a 400), ``reasoning_effort`` and ``clear_thinking`` reach the
     template, flat in ``extra_body`` or under ``chat_template_kwargs``, a flat
     key winning as on every chat (`_flatten_template_kwargs`); any other key
     reaches the model flat, which logs it as ignored, and a request field
@@ -2186,6 +2186,8 @@ ADAPTER_REGISTRY: dict[str, OpenAIAdapter] = {
     "z_image_turbo": DiffusionImageAdapter(),
     "glm52": GlmChatAdapter(always_thinks=False, reasoning_efforts=("high", "max")),
     "glm5_next": GlmChatAdapter(always_thinks=True, reasoning_efforts=("low", "high", "max")),
+    # GLM-5.4's chat template is GLM-5.3's, byte for byte
+    "glm_loop": GlmChatAdapter(always_thinks=True, reasoning_efforts=("low", "high", "max")),
     # reasoning, content and tool calls split as vLLM's and SGLang's inkling parsers split them
     "inkling2_mini": InklingChatAdapter(),
     # chat with images; reasoning_effort and the sampling defaults are the model's

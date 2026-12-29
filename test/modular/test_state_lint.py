@@ -37,9 +37,11 @@ PORTED = (
     "mstar/model/components/fastconformer_stream.py", "mstar/model/components/token2wav",
     "mstar/model/waypoint", "mstar/model/lingbot_world", "mstar/model/minicpm_o", "mstar/model/ripple",
     "mstar/model/muse", "mstar/model/cosyvoice3", "mstar/model/cosmos3", "mstar/model/glm52",
-    "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
+    "mstar/model/glm5_next", "mstar/model/glm_loop", "mstar/model/components/kda.py",
+    "mstar/model/components/distributed/kda.py",
     "mstar/model/components/mla.py", "mstar/model/qwen3", "mstar/model/components/dspark",
     "mstar/model/components/eagle3.py", "mstar/model/components/draft_checkpoint.py", "mstar/model/deepseek_ocr",
+    "mstar/model/components/glm_vision.py",
     "mstar/model/inkling2", "mstar/model/components/nemotron_h.py", "mstar/model/tlp",
 )
 # shared code under mstar/model/ that holds no model
@@ -60,7 +62,7 @@ ALLOWED = {
         "AcceleratorGraphConfig", "BatchedAcceleratorGraphConfig", "DEFAULT_CAPTURE_BATCH_SIZES",
         "DETERMINISTIC_COMPILE_MODE", "PackedAcceleratorGraphConfig", "PiecewiseAcceleratorGraphConfig",
         "PiecewiseBatchedConfig", "PiecewiseCallInputs", "PiecewiseCaptureShape", "PiecewisePackedConfig",
-        "decode_rows_then_prompt", "check_inductor_options", "distribute_tokens", "geometric_batch_sizes",
+        "decode_rows_then_prompt", "check_inductor_options", "geometric_batch_sizes",
     )
 } | {
     ("mstar.engine.accelerator_graph_runner", "compile_kwargs"): _CAPTURE,
@@ -136,6 +138,9 @@ ALLOWED_IN_FUNCTION = {
     ("mstar/model/glm52/components/attention.py", "Glm52MLAAttention._index_pass", "disable"):
         "the key array's add and top-k read, with the branch on `selects` and the indexer's query between them, "
         "which stay out of the compiled frame as DSA steps run eager",
+    ("mstar/model/glm_loop/components/attention.py", "GlmLoopMLAAttention._index_pass", "disable"):
+        "the key array's add and top-k read, as GLM-5.2's, and the hand-over of a loop layer's picks from its first "
+        "pass to its second, which a compiled frame would guard on",
 }
 # what a module defines to be handed the node's built resources, rather than its handles (`bind_state`)
 RESOURCE_BINDS = {"bind_resources", "bind_node_resources"}
@@ -188,6 +193,15 @@ OWN_HOOKS = {
     ("mstar/model/inkling2/submodules.py", "LLMSubmodule", "node_step"): "the conv Value's step, beside the KV cache's",
     ("mstar/model/inkling2/submodules.py", "LLMSubmodule", "bind_state"): (
         "caps the capture ladders by the conv slots, known once the handle binds"
+    ),
+    ("mstar/model/glm_loop/submodules.py", "GlmLoopLLMSubmodule", "node_step"): (
+        "the index keys' step and the loop window's, beside the KV cache's"
+    ),
+    ("mstar/model/glm_loop/submodules.py", "GlmLoopLLMSubmodule", "bind_state"): (
+        "under MTP a verify step settles the loop window's array and reads and writes the draft seed"
+    ),
+    ("mstar/model/glm_loop/submodules.py", "GlmLoopLLMSubmodule", "last_token_hidden"): (
+        "the last layer's FFN runs on the sampled rows alone, so the stack has already picked them"
     ),
 }
 
