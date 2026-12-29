@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from mstar.engine.engine import Engine, ExecutingBatch, SubmoduleManagement
+from mstar.engine.engine import Engine, ExecutingBatch, StepStage, SubmoduleManagement
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.arena import new_page_arena
@@ -395,6 +395,77 @@ def test_a_per_request_forward_that_raises_fails_only_its_row():
     kv.remove_request(2)
     assert kv._arena.num_free == free - 4, "only rows 1 and 3 hold pages"
     assert not any(rid == 2 for rid, _ in kv._admit_reserved_pages)
+
+
+@pytest.mark.parametrize("runners, forward", [
+    ({}, StepStage.FORWARD),
+    ({"loop": SimpleNamespace(lease_before_step=False, set_slot=lambda slot: None)}, StepStage.REPLAY),
+])
+def test_a_step_says_how_far_its_row_got(monkeypatch, runners, forward):
+    """What a rank that raises tells the others of its instance: every row is admitted, then each runs on its own."""
+    kv = _kv("kv", pages=16)
+    eng = _engine({"kv": kv})
+    mgmt, seen = eng._submodules["n"], []
+    mgmt.submodule = _RaisingSub.__new__(_RaisingSub)
+    mgmt.piecewise_runners = runners
+    mgmt.forward = lambda walk, engine_inputs, **kwargs: note("forward") or {"token": torch.zeros(1)}
+    for rid in (1, 2):
+        kv.ingest_request(rid, None)
+    batch = _per_request_batch([1, 2], PAGE)
+    batch.inputs = [SimpleNamespace(input_seq_len=PAGE, tensor_inputs={}, kwargs={})] * 2
+
+    def note(where):
+        seen.append((where, batch.row, batch.stage))
+
+    declare_step, admit, plan, commit = (
+        mgmt.submodule.declare_step, eng._runner.admit, eng._runner.plan, eng._runner.commit,
+    )
+    mgmt.submodule.declare_step = lambda *args, **kwargs: note("declare") or declare_step(*args, **kwargs)
+    monkeypatch.setattr(eng._runner, "admit", lambda *args: note("admit") or admit(*args))
+    monkeypatch.setattr(eng._runner, "plan", lambda *args: note("plan") or plan(*args))
+    monkeypatch.setattr(eng._runner, "commit", lambda *args: note("commit") or commit(*args))
+    monkeypatch.setattr(SubmoduleStep, "check_calls", lambda self: note("check calls"))
+    monkeypatch.setattr(SubmoduleStep, "commit_calls", lambda self: note("commit calls"))
+    preprocess = mgmt.submodule.preprocess
+    mgmt.submodule.preprocess = lambda *args, **kwargs: note("preprocess") or preprocess(*args, **kwargs)
+    collect = eng._collect_outputs
+    monkeypatch.setattr(eng, "_collect_outputs", lambda *args, **kwargs: note("collect") or collect(*args, **kwargs))
+    note("prepare")
+    eng._exec_per_request(batch)
+
+    assert seen == [
+        ("prepare", 0, StepStage.PREPARE),
+        *(entry for row in (0, 1) for entry in (("declare", row, StepStage.DECLARE), ("admit", row, StepStage.ADMIT))),
+        *(entry for row in (0, 1) for entry in (
+            ("plan", row, StepStage.PLAN), ("preprocess", row, StepStage.BEFORE), ("forward", row, forward),
+            ("check calls", row, StepStage.AFTER), ("commit calls", row, StepStage.COMMIT),
+            ("commit", row, StepStage.COMMIT), ("collect", row, StepStage.COMMITTED),
+        )),
+    ]
+
+
+def test_a_step_with_one_forward_says_how_far_it_got(monkeypatch):
+    kv = _kv("kv", pages=16)
+    eng = _engine({"kv": kv})
+    mgmt, seen = eng._submodules["n"], []
+    mgmt.submodule = _RaisingSub.__new__(_RaisingSub)
+    mgmt.forward = lambda *args, **kwargs: seen.append(batch.stage) or {"token": torch.zeros(1)}
+    kv.ingest_request(1, None)
+    batch = _per_request_batch([1], PAGE)
+    batch.inputs = [SimpleNamespace(input_seq_len=PAGE, tensor_inputs={}, kwargs={})]
+    declare_step = mgmt.submodule.declare_step
+    mgmt.submodule.declare_step = lambda *args, **kwargs: seen.append(batch.stage) or declare_step(*args, **kwargs)
+    monkeypatch.setattr(SubmoduleStep, "check_calls", lambda self: seen.append(batch.stage))
+    for name in ("admit", "plan", "commit"):
+        real = getattr(eng._runner, name)
+        monkeypatch.setattr(eng._runner, name, lambda *args, real=real: seen.append(batch.stage) or real(*args))
+
+    eng._exec_single(batch)
+
+    assert [*seen, batch.stage] == [
+        StepStage.DECLARE, StepStage.ADMIT, StepStage.PLAN, StepStage.FORWARD, StepStage.AFTER, StepStage.COMMIT,
+        StepStage.COMMITTED,
+    ]
 
 
 def test_each_per_request_row_keeps_its_walk_of_a_combined_step(monkeypatch):

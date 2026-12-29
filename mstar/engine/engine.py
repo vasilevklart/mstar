@@ -4,11 +4,13 @@ import functools
 import logging
 import math
 import os
+import sys
 import threading
 import time
 from collections.abc import Iterable
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import partial
 from itertools import repeat
 from pathlib import Path
@@ -452,6 +454,33 @@ class ForwardPassInfoWrapper:
         return getattr(self.info, name)
 
 
+class StepStage(StrEnum):
+    """How far a step has got on this rank, or on the per-request path the row it runs. Ranks that raise at different
+    stages of a step have launched different collectives, or hold different pages for its rows
+    (``Lockstep.check_failure``)."""
+    # nothing is admitted yet: a row that fails here leaves the step, and the rest run as if it was never in it
+    PREPARE = "as it prepared its inputs"
+    DECLARE = "as it declared its resources"
+    # its resources reserve for it one after the other, so a raise leaves those ahead of it changed and the rest not:
+    # on the GPU thread, or on the plan thread for a step admitted ahead
+    ADMIT = "as it was admitted"
+    # the same, from there until every resource has planned it: a plan promotes what was staged for the step, or copies
+    # in its forks and restores. And as they give back what they reserved for a step planned ahead
+    PLAN = "as it was planned, or its pre-plan dropped"
+    # the same, as they end the cached prefix of a row that failed in PREPARE
+    RELEASE = "as it gave back a failed row's cached prefix"
+    # planned, the submodule's ``preprocess`` included, where no model runs a collective. From here to its commit a step
+    # writes only what its own rows hold, which goes when they do
+    BEFORE = "before its forward"
+    FORWARD = "in its forward"
+    # the same, with captured graphs, whose collectives nothing counts
+    REPLAY = "in a forward with captured graphs"
+    AFTER = "after its forward"
+    # as ADMIT, and what a commit caches outlives the step's rows
+    COMMIT = "as it was committed"
+    COMMITTED = "after its commit"
+
+
 @dataclass
 class ExecutingBatch:
     node_name: str
@@ -523,6 +552,13 @@ class ExecutingBatch:
     # rid -> error, for per-rid stages that raised. The rid leaves the batch;
     # the rest of it runs.
     failed_requests: dict[int, str] = field(default_factory=dict)
+    # Called with each row that fails on the GPU thread, before the step runs anything else
+    # (``fail_row``): a lockstep step's check that the row failed on every rank (``GpuStepBody``)
+    settle_failure: "Callable[[ExecutingBatch, int, Exception], None] | None" = None
+    # how far the step has got: the row on the per-request path, and its stage. The plan thread's while it pre-plans
+    # the step, then the GPU thread's
+    row: int = 0
+    stage: StepStage = StepStage.PREPARE
     # rid -> outputs the stop check found are not data this step
     # (``StopCheck.withheld``); the worker does not route them
     withheld_outputs: dict[int, tuple[str, ...]] = field(default_factory=dict)
@@ -530,6 +566,8 @@ class ExecutingBatch:
     # preparing it: the leader's rows in its order (see
     # ``Lockstep.drop_rows_whose_read_failed``); None for no check
     read_check_rids: tuple[int, ...] | None = None
+    # rank 0's seq of a lockstep step (``ScheduleTPNode.spec_seq``), which names it on every rank; -1 for any other
+    tp_seq: int = -1
 
     admit_error: AdmitFailedReason | None = None
     # events the step waits on, recorded once its inputs copied to the device have landed
@@ -655,6 +693,13 @@ class ExecutingBatch:
             f"request {rid} failed (node={self.node_name}, walk={walk or self.graph_walk})",
             log=logger,
         )
+
+    def fail_row(self, rid: int, error: Exception, walk: str | None = None):
+        """``register_failure`` for a stage of the GPU thread that goes on to the next row. In a lockstep step
+        that row's collectives come next, so whether every rank failed this one is settled first."""
+        self.register_failure(rid, error, walk)
+        if self.settle_failure is not None:
+            self.settle_failure(self, rid, error)
 
     def drop_rids(self, rids: set[int]):
         """Take rids out of the step, leaving the rest of the batch intact."""
@@ -1831,13 +1876,22 @@ class Engine:
                     # the submodule reads a mixed step's rows by their own walk
                     req_inputs.graph_walk = row_walk
             except Exception as error:
-                batch.register_failure(rid, error, walk=row_walk)
+                batch.fail_row(rid, error, walk=row_walk)
+                if probe_prefix:
+                    # Another rank can have raised on the other side of the cut to the agreed prefix. The rows left are
+                    # admitted next, and evict what no lease holds.
+                    batch.stage = StepStage.RELEASE
+                    self._runner.end_cached_prefix(rid, batch.node_name, row_walk)
+                    batch.stage = StepStage.PREPARE
                 continue
             if req_inputs is None:
                 batch.skipped_rids.add(rid)
             else:
                 node_inputs.append(req_inputs)
 
+        # past the last row: a rank that raises from here on has cut its rows' leases, and one that raised before the
+        # first row hasn't
+        batch.row = len(batch.request_ids)
         batch.register_prepare_batch(node_inputs)
         self._chunking.check_budget(batch, node_inputs)
         batch.drop_rids(batch.skipped_rids | batch.failed_requests.keys())
@@ -2061,7 +2115,7 @@ class Engine:
                 # the first chunk applied or declined the row's lease, and one taken again before
                 # that chunk commits would restore over what it wrote
                 continue
-            leases = self._runner.lease_cached_prefix(rid, batch.node_name, walk)
+            leases = self._runner.lease_cached_prefix(rid, batch.node_name, walk, send=True)
             if leases:
                 hits[self._graph_runtime.get_rid_string(rid)] = leases
         return hits
@@ -2231,11 +2285,14 @@ class Engine:
             return batch.outputs
         except Exception:
             # A raise before the plan was promoted (declare, admit) would leave
-            # the stage for the next step's admit to find. Drop it here. The
-            # lease is released by _exec_single's own finally.
-            if batch.preplanned_rids is not None and self._runner.staged:
+            # the stage for the next step's admit to find, and one partway
+            # through (`PLAN`) the share of each resource after the one that
+            # raised for its plan. Drop it here. The lease is released by
+            # _exec_single's own finally.
+            if batch.stage is StepStage.PLAN or batch.preplanned_rids is not None and self._runner.staged:
+                stage, batch.stage = batch.stage, StepStage.PLAN
                 self._runner.clear_preplan()
-                batch.preplanned_rids = None
+                batch.preplanned_rids, batch.stage = None, stage
             raise
         finally:
             batch.preplan_event = None
@@ -2270,6 +2327,7 @@ class Engine:
         laps.lap("pad")
 
         try:
+            batch.stage = StepStage.DECLARE
             admit, batch.step = self._declare_and_admit(
                 # padded: `inputs` was padded to the bucket above, and the
                 # model declares one segment per row it will run
@@ -2283,6 +2341,7 @@ class Engine:
                     per_rid_outputs={rid: {} for rid in batch.request_ids}
                 )
 
+            batch.stage = StepStage.PLAN
             raw, batch.step = self._drive_step(
                 batch, submodule_mgmt, batch.request_ids, inputs, req_info,
                 batch.step_context, lease, batch.running_batched,
@@ -2385,6 +2444,7 @@ class Engine:
         for i, (rid, inp) in enumerate(
             zip(batch.request_ids, batch.inputs, strict=True)
         ):
+            batch.row, batch.stage = i, StepStage.DECLARE
             ctxs[rid] = StepContext(
                 request_ids=(rid,),
                 graph_walk=batch.step_context.graph_walk,
@@ -2424,7 +2484,8 @@ class Engine:
         # a raise outside the per-rid try fails the batch; the drain and
         # `commit_done` still run
         try:
-            for rid, inp in zip(batch.request_ids, batch.inputs, strict=True):
+            for i, (rid, inp) in enumerate(zip(batch.request_ids, batch.inputs, strict=True)):
+                batch.row, batch.stage = i, StepStage.PLAN
                 req_info = {rid: batch.per_request_info_wrapped[rid]}
                 slot = ctxs[rid].slot
                 submodule_mgmt.set_piecewise_slot(slot)
@@ -2452,17 +2513,22 @@ class Engine:
                 except Exception as error:
                     # this rid fails alone, as in prepare_inputs, and keeps its
                     # admitted state (which queued kernels may still write) until
-                    # its REMOVE. Under TP/SP/CFG the ranks stay in step only if every
-                    # rank raises here.
-                    batch.register_failure(rid, error)
+                    # its REMOVE
+                    batch.fail_row(rid, error)
                 finally:
-                    # on every exit: a raise after plan can leave this slot's
-                    # staging copy queued
-                    if fence:
+                    # on every exit but a stop of this rank: a raise after plan can
+                    # leave this slot's staging copy queued. A stop waits for no slot,
+                    # and an event that raised here would take its place.
+                    if fence and not isinstance(sys.exception(), SystemExit):
                         slot_events[slot] = torch.Event(device=self._device)
                         slot_events[slot].record()
                     if nvtx:
                         range_pop()
+        except SystemExit:
+            # This rank stops (``fail_row``). What it queued can hold a collective
+            # the other ranks never join, so it waits for none of it.
+            slot_events.clear()
+            raise
         finally:
             # Releasing `commit_done` lets the plan thread pre-plan the next
             # batch, which stages `next_slot` while this batch's work may still
@@ -2537,6 +2603,7 @@ class Engine:
         # in `_drive_step`
         step.set_ctx(ctx)
 
+        batch.stage = StepStage.ADMIT
         if nvtx:
             range_push("engine.admit")
         t0 = phase_start()
@@ -2675,6 +2742,7 @@ class Engine:
                 if nvtx:
                     range_pop()
 
+        batch.stage = StepStage.BEFORE
         try:
             if step is not None:
                 step.begin_calls()
@@ -2736,6 +2804,8 @@ class Engine:
         # launch that drops the GIL — not here, which is still several GIL-held
         # staging copies away from it.
         release_event = batch.launch_started_event if set_launch else None
+        captured = lease is not None or submodule_mgmt.piecewise_runners
+        batch.stage = StepStage.REPLAY if captured else StepStage.FORWARD
         if nvtx:
             # the launch/enqueue span, not the GPU work: `synchronize=True`
             # here would drain the stream and destroy the overlap
@@ -2770,9 +2840,11 @@ class Engine:
                 phase_end("engine.after_forward", t0)
                 if nvtx:
                     range_pop()
+        batch.stage = StepStage.AFTER
 
         if step is not None:
             step.check_calls()
+            batch.stage = StepStage.COMMIT
             if nvtx:
                 range_push("engine.commit")
             t0 = phase_start()
@@ -2793,6 +2865,7 @@ class Engine:
                 phase_end("engine.commit", t0)
                 if nvtx:
                     range_pop()
+        batch.stage = StepStage.COMMITTED
         return raw, step
 
     def _forward(
@@ -2878,7 +2951,7 @@ class Engine:
                     inputs=node_inputs,
                 )
             except Exception as error:
-                batch.register_failure(rid, error)
+                batch.fail_row(rid, error)
 
     def exec_and_postprocess(
         self, batch: ExecutingBatch
@@ -3569,15 +3642,16 @@ class Engine:
         if matched <= 0 and leads:
             # cut from 0, the row holds nothing while it waits; its first chunk declines
             # whatever its send leases
-            self._runner.release_cached_prefix(rid, node_name, graph_walk)
+            self.give_back_cached_prefix(node_name, rid, graph_walk)
         return InputSeqLenInfo(end - matched, cached_prefix=matched)
 
     def give_back_cached_prefix(self, node_name: str, rid: int, graph_walk: str) -> bool:
         """For a row measured past a cached prefix that its step left out. On rank 0 of a TP
         instance, give back the lease `input_sequence_len` took and return True: the step that
         takes the row measures it again. Held while the row waits, the lease would pin pages on
-        rank 0 alone, and the ranks would evict apart. Elsewhere the lease waits with the row."""
-        if node_name not in self._tp_leader_nodes:
+        rank 0 alone, and the ranks would evict apart. Elsewhere the lease waits with the row, as
+        does one a step carried to every rank and that step's refused admit didn't take."""
+        if node_name not in self._tp_leader_nodes or self._runner.sent_lease(rid, node_name):
             return False
         self._runner.release_cached_prefix(rid, node_name, graph_walk)
         return True
@@ -3794,9 +3868,11 @@ class Engine:
         batch.step_context.is_preplan = True
         step.set_ctx(batch.step_context)
         try:
+            batch.stage = StepStage.ADMIT
             t0 = phase_start()
             admit_outcome = self._runner.pre_admit(step)
             phase_end("engine.pre_admit", t0)
+            batch.stage = StepStage.PREPARE
             if not admit_outcome.ok:
                 # exec re-drives the step and reports the failure from there
                 self.reset_pre_plan_for_batch(batch)
@@ -3808,8 +3884,8 @@ class Engine:
                 with stream if stream is not None else nullcontext():
                     self._order_after_pre_plans()
                     # A raise here takes what a raise from `pre_plan` below takes:
-                    # `StepExecutor._preplan_spec` resets the pre-plan, whose reservation
-                    # stays with its streams for exec's admit to find.
+                    # `StepExecutor._preplan_spec` resets the pre-plan, which gives its
+                    # reservation back, and exec admits the step again.
                     if ctx.resident is not None:
                         ctx.plan_phase = "res.pre_plan"
                         t0 = phase_start()
@@ -3860,6 +3936,7 @@ class Engine:
         to a step that never ran.
         """
         if batch is not None:
+            stage, batch.stage = batch.stage, StepStage.PLAN
             if batch.preplanned_rids is not None and self._enable_nvtx:
                 # a discarded pre-plan falls back to inline plan; mark it so the
                 # cost is visible next to the nvtx ranges
@@ -3878,6 +3955,8 @@ class Engine:
                 cg_runner.release(lease, len(batch.request_ids))
         # through the runner, so its record of the staged step goes too
         self._runner.clear_preplan()
+        if batch is not None:
+            batch.stage = stage
 
     # ── Eviction ────────────────────────────────────────────────────────
     #

@@ -17,6 +17,7 @@ sys.path.insert(0, ".")
 import pytest
 import torch
 
+from mstar.engine.engine import StepStage
 from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.worker import make_worker
 from mstar.worker.micro_scheduler import CHAIN_LANE, ScheduledBatch
@@ -120,7 +121,7 @@ def test_gpu_thread_drops_the_stage_when_prepare_inputs_raises() -> None:
         node_name="dit", launch_started_event=None, preplanned_rids=("a",), read_check_rids=None,
         request_ids=("a",), step_context=SimpleNamespace(rebuild_rids=frozenset()),
         release_waiters=lambda: released.append(True),
-        per_request_info={"a": SimpleNamespace(request_id="a")},
+        per_request_info={"a": SimpleNamespace(request_id="a")}, failed_requests={}, tp_seq=-1,
     )
     batch = SimpleNamespace(node_name="dit", graph_walk="decode", output_signals=(),
                             request_walks={})
@@ -184,17 +185,18 @@ def _batch(preplanned) -> SimpleNamespace:
         preplanned_rids=preplanned, preplan_event=object(),
         outputs_ready=SimpleNamespace(set=lambda: None),
         release_waiters=lambda: None,
-        exec_timings=SimpleNamespace(start=None),
+        exec_timings=SimpleNamespace(start=None), stage=StepStage.DECLARE,
     )
 
 
 def test_exec_drops_the_stage_when_a_step_raises_before_promotion() -> None:
     cleared = []
-    runner = SimpleNamespace(staged=True, clear_preplan=lambda: cleared.append(True))
+    runner = SimpleNamespace(staged=True, clear_preplan=lambda: cleared.append(batch.stage))
     batch = _batch(preplanned=("a",))
     with pytest.raises(ValueError, match="declare"):
         _exec_fake(runner, ValueError("declare failed")).exec(batch)
-    assert cleared == [True]
+    # a raise in the drop itself isn't one in the declare, which a lockstep rank can go on from
+    assert cleared == [StepStage.PLAN] and batch.stage is StepStage.DECLARE
     assert batch.preplanned_rids is None and batch.preplan_event is None
 
 
@@ -218,17 +220,17 @@ def test_reset_drops_the_kept_step_of_a_partly_dropped_batch() -> None:
     cleared = []
     fake = make_engine(
         _submodules={"dit": make_mgmt()},
-        _runner=SimpleNamespace(clear_preplan=lambda: cleared.append(True)),
+        _runner=SimpleNamespace(clear_preplan=lambda: cleared.append(batch.stage)),
     )
     batch = SimpleNamespace(
         request_ids=["a"], node_name="dit", inputs=[object()], step=object(),
         preplanned_rids=("a", "b"), preplan_event=object(),
-        step_context=SimpleNamespace(slot_lease=None),
+        step_context=SimpleNamespace(slot_lease=None), stage=StepStage.PREPARE,
     )
     assert fake.preplan_is_stale(batch)
     fake.reset_pre_plan_for_batch(batch)
     assert batch.step is None and batch.preplanned_rids is None and batch.preplan_event is None
-    assert cleared == [True]
+    assert cleared == [StepStage.PLAN] and batch.stage is StepStage.PREPARE
 
 
 class _FakeEvent:

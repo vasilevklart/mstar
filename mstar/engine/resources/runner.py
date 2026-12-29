@@ -159,6 +159,8 @@ class StepRunner:
         self.prefix_tokens: dict[str, tuple[int, int]] = {}
         # rid -> node -> how far into its prompt `prefix_tokens` counts it as skipped there
         self._prefix_counted: dict[str, dict[str, int]] = {}
+        # rid -> the nodes whose steps carried its cached-prefix leases to the other ranks (`sent_lease`)
+        self._sent_leases: dict[str, set[str]] = {}
 
     def resolve_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str, inputs,
@@ -199,6 +201,9 @@ class StepRunner:
         prefix, and as skipped the furthest into it any prefix reached. So its
         later walks and a step prepared again add only what they skip past that.
         """
+        if self._sent_leases and (prefix is None or not prefix.tokens):
+            # declined, which ends the lease on every rank: one taken after it is rank 0's alone again
+            self._sent_leases.get(rid, set()).discard(node_name)
         for key in self._sweep(self._node_order, self._order, node_name):
             self._resources[key].apply_cached_prefix(
                 rid, node_name, graph_walk, inputs, prefix,
@@ -215,14 +220,21 @@ class StepRunner:
         self.prefix_tokens[node_name] = (queried, hit + counted[node_name] - before)
 
     def lease_cached_prefix(
-        self, rid: str, node_name: str, graph_walk: str,
+        self, rid: str, node_name: str, graph_walk: str, send: bool = False,
     ) -> dict[str, CachedLease]:
+        """``send``: a step carries the leases to the other ranks, which take them too."""
         leases = {}
         for key in self._sweep(self._node_order, self._order, node_name):
             lease = self._resources[key].lease_cached_prefix(rid, node_name, graph_walk)
             if lease is not None:
                 leases[key] = lease
+        if send and leases:
+            self._sent_leases.setdefault(rid, set()).add(node_name)
         return leases
+
+    def sent_lease(self, rid: str, node_name: str) -> bool:
+        """Whether every rank holds ``rid``'s lease on ``node_name``, so that this one can't give it back alone."""
+        return node_name in self._sent_leases.get(rid, ())
 
     def adopt_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str, leases: dict[str, CachedLease],
@@ -234,8 +246,16 @@ class StepRunner:
         return ready
 
     def release_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> None:
+        if self._sent_leases:
+            self._sent_leases.get(rid, set()).discard(node_name)
         for key in self._sweep(self._node_order, self._order, node_name):
             self._resources[key].release_cached_prefix(rid, node_name, graph_walk)
+
+    def end_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> None:
+        """For a row that failed before its step was admitted."""
+        self._sent_leases.get(rid, set()).discard(node_name)
+        for key in self._sweep(self._node_order, self._order, node_name):
+            self._resources[key].end_cached_prefix(rid, node_name, graph_walk)
 
     def page_trails(self, node_name: str) -> dict[str, tuple[int, ...]]:
         return {
@@ -419,6 +439,7 @@ class StepRunner:
 
     def remove_request(self, rid: str) -> None:
         self._prefix_counted.pop(rid, None)
+        self._sent_leases.pop(rid, None)
         self._admission.remove_request(rid)
         for key in self._order:
             self._resources[key].remove_request(rid)
@@ -692,10 +713,13 @@ class StepRunner:
         the later full `admit` covers the rest; these resources see their own
         state as already reserved and no-op
 
-        Unwound on refusal exactly as ``admit`` is.
+        Unwound on refusal exactly as ``admit`` is, and on a raise: exec admits the step again.
         """
         if step.ctx.repeats != 1:
             self._settle_repeats(step)
+        # A step that declares an unknown resource raises here. The key made after the sweep would raise too, with no
+        # record yet to give back what the sweep took by.
+        self._keys_for(step)
         ready = True
         admitted: list[str] = []
         for key in self._preplan_keys_for(step):
@@ -704,6 +728,10 @@ class StepRunner:
             t0 = phase_start()
             try:
                 outcome = self._resources[key].admit(step.get(key), step.ctx)
+            except BaseException:
+                # nothing records the sweep yet, so `clear_preplan` can't give back what it took
+                self._unwind(step, [*admitted, key])
+                raise
             finally:
                 if t0 is not None:
                     phase_end(f"res.pre_admit.{key}", t0)

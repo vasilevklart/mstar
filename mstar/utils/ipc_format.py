@@ -311,6 +311,9 @@ class ScheduleTPNode(MessageBody):
     speculative: bool = False
     spec_seq: int = -1
     spec_from_seq: int = -1
+    # The step this one was built beside, while that step ran: it reads nothing of
+    # that step's and runs whatever that step comes to. -1 when none was running.
+    beside_seq: int = -1
     resident_delta: OffloadDelta = field(default_factory=OffloadDelta.new)
     # under a combined walk, request_ids[i] runs walks[walk_idx[i]]; empty
     # means every rid runs graph_walk

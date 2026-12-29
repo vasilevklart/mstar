@@ -1,5 +1,6 @@
 import functools
 import math
+import os
 import socket
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -77,6 +78,33 @@ def _barrier(group: dist.ProcessGroup | None = None) -> None:
         dist.barrier(group=group)
 
 
+_TORCH_DISTRIBUTED = os.path.dirname(dist.__file__)
+
+
+def raised_in_collective(error: BaseException | None) -> bool:
+    """Whether ``error``, or one it came from, is a collective's own: it timed out, or a peer went away. Which ranks
+    joined it is unknown, and a group is no use after one."""
+    came_from, seen = [error], set()
+    while came_from:
+        error = came_from.pop()
+        if error is None or id(error) in seen:  # a chain can lead back into itself
+            continue
+        seen.add(id(error))
+        if isinstance(error, dist.DistError):
+            return True
+        at = error.__traceback__
+        while at is not None and at.tb_next is not None:
+            at = at.tb_next
+        # gloo raises a plain RuntimeError out of torch.distributed's own frame
+        if (
+            at is not None and isinstance(error, RuntimeError)
+            and at.tb_frame.f_code.co_filename.startswith(_TORCH_DISTRIBUTED)
+        ):
+            return True
+        came_from += error.__cause__, error.__context__
+    return False
+
+
 def _rms_norm(r: torch.Tensor, weight: torch.Tensor, eps: float, weight_bias: float) -> torch.Tensor:
     """The fused kernel's norm, unfused: fp32, scaling by ``weight + weight_bias``.
     The kernel takes half precision only, so other dtypes get the unsharded
@@ -134,6 +162,8 @@ class CommGroup:
         # a gloo twin of ``device_group``, or on XPU the mixed group's gloo
         # side; a lockstep instance's only group
         self.cpu_group = None
+        # the run's rendezvous store, for ``every_rank_reports``; set on a lockstep instance's group
+        self.store = None
         self.initialized = False
         # (dtype, hidden) -> its fused all-reduce workspace; see ``init_allreduce_fusion``
         self._ar_fusion: dict[tuple[torch.dtype, int], ArFusionWorkspace] = {}
@@ -174,6 +204,40 @@ class CommGroup:
         t = torch.tensor(values, dtype=torch.int64)
         dist.all_reduce(t, op=op, group=self.cpu_group)
         return t.tolist()
+
+    def every_rank_reports(self, event: str, timeout: timedelta) -> bool:
+        """Whether every rank of the group reports ``event``, which happens once, within ``timeout`` of each other. No
+        collective: a rank that never calls this holds up only the ranks that did, and no later vote, so it is for what
+        may have happened on some ranks alone."""
+        if self.world_size == 1:
+            return True
+        if self.store is None:
+            raise ValueError(f"a report over ranks {self.group_members} before init_dist set up their store")
+        event = f"ranks {self.group_members} {event}"
+        reports, seen = [f"{event}/{rank}" for rank in range(self.world_size)], f"{event}/seen"
+        try:
+            self.store.set(reports[self.rank], "1")
+            self.store.wait(reports, timeout)
+            if self.store.add(seen, 1) == self.world_size:  # the last rank to see them all
+                for key in (*reports, seen):
+                    self.store.delete_key(key)
+        except RuntimeError:  # a rank reported nothing in time, or the store's host is gone
+            return False
+        return True
+
+    def collectives(self) -> tuple[int, ...]:
+        """How many collectives this rank has launched on each of the group's process groups, which torch counts as it
+        launches them, from compiled code too. Not in it: a captured graph's replay, and the all-reduces that go
+        around the process group (``counts_collectives``)."""
+        return tuple(
+            group._get_sequence_number_for_group() for group in (self.device_group, self.cpu_group) if group is not None
+        )
+
+    @property
+    def counts_collectives(self) -> bool:
+        """Whether every collective an eager forward runs on this group is in ``collectives``: not the fused
+        all-reduces, nor the backends on symmetric memory or FlashInfer's kernel."""
+        return type(self._all_reduce) is AllReduce and not self._ar_fusion
 
     @classmethod
     def trivial(cls) -> "CommGroup":
@@ -507,6 +571,22 @@ class JointGroups:
         all-reduce on ``instance``."""
         return self.instance.agree(values, op)
 
+    def every_rank_reports(self, event: str, timeout: timedelta) -> bool:
+        """``CommGroup.every_rank_reports`` over the whole lockstep instance."""
+        return self.instance.every_rank_reports(event, timeout)
+
+    def _groups(self) -> list[CommGroup]:
+        return [*(getattr(self, f"{axis}_group") for axis in PARALLEL_AXES), self.instance]
+
+    def collectives(self) -> tuple[int, ...]:
+        """``CommGroup.collectives`` of every group of the instance this rank is in: equal on two ranks of it that have
+        launched the same ones."""
+        return tuple(count for group in self._groups() for count in group.collectives())
+
+    @property
+    def counts_collectives(self) -> bool:
+        return all(group.counts_collectives for group in self._groups())
+
 
 @dataclass
 class WorkerParallelGroups:
@@ -608,9 +688,10 @@ class WorkerParallelGroups:
         timeout_kwargs = resolve_dist_timeout(self.dist_timeout_s)
         # a configured dist_timeout_s covers the rendezvous store too
         timeout = timeout_kwargs.get("timeout", default_group_timeout(backend))
+        store = rendezvous_store(init_method, self.global_rank, self.num_workers, timeout)
         dist.init_process_group(
             backend=backend,
-            store=rendezvous_store(init_method, self.global_rank, self.num_workers, timeout),
+            store=store,
             world_size=self.num_workers,
             rank=self.global_rank,
             device_id=device,
@@ -689,6 +770,7 @@ class WorkerParallelGroups:
                         f"{sorted({b for unit in self.node_to_routing_units.get(node, ()) for b in unit})}"
                     )
                 comm_group.cpu_group = cpu_pg
+                comm_group.store = store
             comm_group.initialized = True
 
     def _all_groups(self) -> list[CommGroup]:

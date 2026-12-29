@@ -49,6 +49,7 @@ from mstar.model.base import KVLabel, PrefixKeys
 from mstar.testing_utils.engine import make_engine
 from mstar.testing_utils.model import StubModel
 from mstar.testing_utils.resource import StubResource
+from mstar.testing_utils.worker import make_worker
 from mstar.validation.resources import _unskippable_resources
 
 NODE, WALK, PAGE = "llm", "prefill", 4
@@ -77,6 +78,9 @@ class _StubChains:
 
     def chain_keys(self, rid, label, pages):
         return self.keys.get(rid, [])[:pages]
+
+    def prefix_converted(self, rid, label):
+        return False
 
     def keyed_walks(self, label):
         return frozenset({WALK})
@@ -201,6 +205,107 @@ def test_a_declined_hit_gives_its_snapshot_back_and_restores_nothing():
     step, ctx = _step("b", 4), _ctx("b")
     assert pool.admit(step, ctx).ok
     assert not pool._restores, "a row running from token 0 restored a snapshot"
+
+
+@pytest.mark.parametrize("applied", [8, 0, None], ids=["all of it", "declined", "unprobed"])
+def test_ranks_evict_the_same_snapshot_after_they_fail_a_prompt_on_either_side_of_its_hit(applied):
+    """Rank 0 fails b before it applies the prefix the node agreed on, the follower after it."""
+    ranks = [_pool(world_size=2), _pool(world_size=2)]
+    for rank, pool in enumerate(ranks):
+        oldest = _snapshot(pool, "a", A, 8, 1.0)
+        _snapshot(pool, "c", [5] * 20, 8, 2.0)
+        pool.ingest_request("b")
+        pool._take_snapshot("b", "main", [pool._kv.chain_key("a", "main", n) for n in (1, 2)], 8)
+        if rank == 1:
+            prefix = None if applied is None else CachedPrefix("main", applied, applied)
+            pool.apply_cached_prefix("b", NODE, WALK, None, prefix)
+
+        pool.end_cached_prefix("b", NODE, WALK)
+
+        assert not pool._leases and not pool._snap_refs
+        assert pool._reserve_snapshot() == oldest
+
+
+def _lease_that_raises(world_size: int) -> tuple[RecurrentStatePool, int]:
+    """A pool with two snapshots, where ``b`` leases the oldest, and that snapshot. Giving it back raises once."""
+    pool = _pool(world_size=world_size)
+    oldest = _snapshot(pool, "a", A, 8, 1.0)
+    _snapshot(pool, "c", [5] * 20, 8, 2.0)
+    pool._kv.add("b", A)
+    pool.ingest_request("b")
+    pool._take_snapshot("b", "main", pool._kv.chain_keys("b", "main", 2), 8)
+
+    def boom(snap):
+        del pool._unref  # a second try works
+        raise ValueError("boom")
+
+    pool._unref = boom
+    return pool, oldest
+
+
+def test_rank_0_stops_if_it_cant_give_back_the_snapshot_of_a_prompt_its_step_leaves_out():
+    """The worker's loop goes on from an exception. No step carried the lease, so no follower holds the snapshot, and
+    rank 0 would hold it alone until the scheduler gets to the prompt again."""
+    pool, oldest = _lease_that_raises(world_size=2)
+    engine = make_engine(
+        _runner=StepRunner({"state": pool}, node_resources={NODE: ["state"]}), _tp_leader_nodes=frozenset({NODE}),
+    )
+    worker = make_worker(
+        engine_manager=SimpleNamespace(get_engine=lambda node: engine),
+        graph_runtime=SimpleNamespace(supports_inline_emit=False),
+        executor=SimpleNamespace(pin_this_thread=lambda: None, start=lambda: None),
+    )
+
+    def leave_b_out():
+        worker.pipeline._pass = go_on
+        worker.scheduler._give_back_cached_prefixes((NODE, WALK), {"b": WALK}, None)
+
+    def go_on():
+        pytest.fail(f"rank 0 went on, with {pool._leases} and so a hold on snapshot {oldest}: {pool._snap_refs}")
+
+    worker.pipeline._pass = leave_b_out
+    with pytest.raises(SystemExit, match="other snapshots than the rest") as stop:
+        worker.pipeline.run()
+    assert str(stop.value.__cause__) == "boom"
+
+
+def _remove_once_admitted(pool: RecurrentStatePool) -> None:
+    if "b" in pool._slots:
+        assert pool.admit(_step("b", 3), _ctx("b")).ok and pool._restores
+    pool.remove_request("b")
+
+
+_GIVES_BACK = {
+    "unprobed": lambda pool: pool.apply_cached_prefix("b", NODE, WALK, None, None),
+    "declined": lambda pool: pool.apply_cached_prefix("b", NODE, WALK, None, CachedPrefix("main", 0, 0)),
+    "removed": lambda pool: pool.remove_request("b"),
+    "removed once admitted": _remove_once_admitted,
+}
+# at one rank these give nothing back
+_GIVES_BACK_ABOVE_ONE_RANK = {
+    "left out of its step": lambda pool: pool.release_cached_prefix("b", NODE, WALK),
+    "failed": lambda pool: pool.end_cached_prefix("b", NODE, WALK),
+}
+
+
+@pytest.mark.parametrize("how", [*_GIVES_BACK, *_GIVES_BACK_ABOVE_ONE_RANK])
+def test_a_rank_that_raises_as_it_gives_a_leased_snapshot_back_stops(how):
+    pool, _ = _lease_that_raises(world_size=2)
+    with pytest.raises(SystemExit, match="other snapshots than the rest"):
+        (_GIVES_BACK | _GIVES_BACK_ABOVE_ONE_RANK)[how](pool)
+
+
+@pytest.mark.parametrize("how", _GIVES_BACK)
+def test_at_one_rank_a_raise_as_a_leased_snapshot_is_given_back_leaves_it_to_the_requests_removal(how):
+    pool, oldest = _lease_that_raises(world_size=1)
+    with pytest.raises(ValueError, match="boom"):
+        _GIVES_BACK[how](pool)
+    assert pool._snap_refs == {oldest: 1}
+
+    pool.remove_request("b")
+
+    assert not pool._leases and not pool._snap_refs, "nothing names the snapshot, but it is still held"
+    assert pool._reserve_snapshot() == oldest
 
 
 def test_a_full_set_evicts_the_oldest_snapshot_nothing_holds():

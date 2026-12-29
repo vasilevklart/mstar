@@ -466,7 +466,7 @@ def _speculator(chain: ChainPick, prep, taken=None, asked=None) -> Speculator:
         request_state=SimpleNamespace(),
     ).speculator
     speculator._spec_preparer = SimpleNamespace(prepare=prep)
-    speculator._yield_away_speculation = lambda batch, gave_way=False: SimpleNamespace(
+    speculator.yield_away = lambda batch, gave_way=False: SimpleNamespace(
         scheduled_batch=batch, gave_way=gave_way,
     )
     return speculator

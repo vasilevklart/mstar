@@ -132,7 +132,7 @@ def test_finished_request_re_queued_fails_alone():
     batch.register_prepare_batch = lambda inputs: setattr(batch, "inputs", inputs)
     batch.drop_rids = lambda rids: setattr(
         batch, "request_ids", [r for r in batch.request_ids if r not in rids])
-    batch.register_failure = lambda rid, err, walk=None: batch.failed_requests.__setitem__(rid, str(err))
+    batch.fail_row = lambda rid, err, walk=None: batch.failed_requests.__setitem__(rid, str(err))
     eng = make_engine(_submodules={"dit": make_mgmt(dit)})
 
     eng.prepare_inputs(batch)

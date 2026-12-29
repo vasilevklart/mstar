@@ -32,7 +32,8 @@ from test_micro_scheduler import WALK as SCHED_WALK
 from test_micro_scheduler import _batch as _sched_batch
 from test_micro_scheduler import _Runtime as _SchedRuntime
 
-from mstar.engine.engine import Engine, ExecutingBatch, SubmoduleManagement
+from mstar.distributed.communication import CommGroup, JointGroups
+from mstar.engine.engine import Engine, ExecutingBatch, StepStage, SubmoduleManagement
 from mstar.engine.resources import (
     AdmitOutcome,
     AllocationFailed,
@@ -771,7 +772,8 @@ class _FakeExecEngine(Engine):
         self, batch, submodule_mgmt, request_ids, inputs, req_info, ctx,
         lease, running_batched, step, set_launch,
     ):
-        del batch, submodule_mgmt, inputs, req_info, lease, running_batched
+        del submodule_mgmt, inputs, req_info, lease, running_batched
+        batch.stage = StepStage.BEFORE  # planned
         rid = request_ids[0]
         assert step is not None, "the step admitted for this rid must reach it"
         assert tuple(ctx.request_ids) == (rid,), "each rid drives its own ctx"
@@ -1016,6 +1018,85 @@ def test_a_raising_rids_slot_is_still_fenced(monkeypatch):
     assert set(batch.failed_requests) == {"b"}
 
 
+def test_a_row_that_stops_the_rank_ends_the_step_there(monkeypatch):
+    """In a lockstep step the check that every rank failed b comes before c's forward. When it stops the rank, c doesn't
+    run, and nothing waits on the device: b's kernels may hold a collective the other ranks never join."""
+    engine = _fenced(monkeypatch, raise_on="b", num_slots=2, next_slot=1)
+    batch = _exec_batch(["a", "b", "c"], slot=0)
+    batch.commit_done = _LoggedEvent(engine.events)
+
+    def settle(its, rid, error):
+        engine.events.append(("settle", rid))
+        assert its is batch and batch.failed_requests.keys() == {"b"} and str(error) == "forward failed for b"
+        raise SystemExit("here, and not on every rank")
+
+    batch.settle_failure = settle
+    with pytest.raises(SystemExit):
+        engine._exec_per_request(batch)
+
+    assert [e for e in engine.events if e[0] not in ("declare", "admit", "launch")] == [
+        ("run", "a"), ("record", 0), ("raise", "b"), ("settle", "b"), ("commit_done", ""),
+    ]
+
+
+@pytest.mark.parametrize("broken", ["__init__", "record"])
+def test_a_slot_event_that_raises_takes_no_stops_place(monkeypatch, broken):
+    """The device can be failing too by the time b stops the rank. An error of b's slot event in place of the stop would
+    end the step as a failed one, after a wait for a's slot, which the next step takes."""
+    engine = _fenced(monkeypatch, raise_on="b", num_slots=2, next_slot=1)
+    batch = _exec_batch(["a", "b"], slot=0)
+    batch.commit_done = _LoggedEvent(engine.events)
+
+    def settle(its, rid, error):
+        def raising(*args):
+            raise RuntimeError("device lost")
+
+        monkeypatch.setattr(_FakeEvent, broken, raising)
+        raise SystemExit("here, and not on every rank")
+
+    batch.settle_failure = settle
+    with pytest.raises(BaseException) as raised:
+        engine._exec_per_request(batch)
+
+    events = [e for e in engine.events if e[0] not in ("declare", "admit", "launch")]
+    assert (raised.type, events) == (
+        SystemExit, [("run", "a"), ("record", 0), ("raise", "b"), ("commit_done", "")],
+    )
+
+
+@pytest.mark.parametrize("raises", ["naming the row", "counting collectives", "asking"])
+def test_a_rank_that_cant_ask_about_a_failed_row_waits_for_nothing(monkeypatch, raises):
+    """The same, with the real check, when what it asks the other ranks with raises. An error that isn't the check's
+    own stop would end the step as a failed one, after a wait for b's slot."""
+    engine = _fenced(monkeypatch, raise_on="b", num_slots=2, next_slot=1)
+
+    def broken(*args):
+        raise RuntimeError("not supported by this backend")
+
+    def counted():
+        return 3
+
+    group = CommGroup(my_global_rank=0, my_group_rank=0, group_members=[0, 1])
+    group.device_group = SimpleNamespace(
+        _get_sequence_number_for_group=broken if raises == "counting collectives" else counted,
+    )
+    group.every_rank_reports = broken if raises == "asking" else lambda event, timeout: True
+    joint = JointGroups(tp_group=group, sp_group=CommGroup.trivial(), instance=group)
+    worker = make_worker(parallel_groups=SimpleNamespace(get_joint_group_for_node=lambda node: joint))
+    batch = _exec_batch(["a", "b", "c"], slot=0)
+    batch.tp_seq, batch.commit_done = 4, _LoggedEvent(engine.events)
+    if raises != "naming the row":  # the rows' infos are bare objects, with no wire id
+        batch.per_request_info = {rid: SimpleNamespace(request_id=rid) for rid in "abc"}
+    batch.settle_failure = worker.executor._body._settle_row
+
+    with pytest.raises(SystemExit, match="step seq 4 failed.* asking the other ranks about it raised"):
+        engine._exec_per_request(batch)
+
+    assert [e for e in engine.events if e[0] not in ("declare", "admit", "launch")] == [
+        ("run", "a"), ("record", 0), ("raise", "b"), ("commit_done", ""),
+    ]
+
+
 def test_per_request_drains_and_releases_when_the_loop_itself_raises(monkeypatch):
     """A raise outside the per-rid try (setting b's slot) fails the batch, and
     still drains ``next_slot`` (a's) before releasing the plan thread."""
@@ -1055,3 +1136,14 @@ def test_postprocess_skips_a_rid_whose_forward_raised():
 
     assert submodule.postprocessed == ["a"]
     assert batch.failed_requests == {"b": "ValueError: forward failed for b"}
+
+
+def test_a_row_whose_postprocess_raises_is_settled_before_the_next_rows():
+    submodule = _TailSubmodule()
+    engine = make_engine(_submodules={"node": make_mgmt(submodule=submodule)})
+    batch, settled = _exec_batch(["a", "b"]), []
+    batch.settle_failure = lambda its, rid, error: settled.append((rid, list(submodule.postprocessed)))
+
+    engine._postprocess_batch(batch, {"a": {}, "b": {"token": 1}})
+
+    assert settled == [("a", ["a"])] and submodule.postprocessed == ["a", "b"]

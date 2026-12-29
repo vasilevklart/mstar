@@ -134,6 +134,12 @@ def build_executing_batch(services: WorkerServices, batch: ScheduledBatch) -> Ex
             skip_missing=True,
         )
     )
+    if unresolved and batch.tp_seq >= 0 and batch.read_check_rids is None:
+        # Rank 0 sends no row it can't resolve itself, so it runs these, and this step has no check to take them out.
+        raise RuntimeError(
+            f"{batch.node_name}/{batch.graph_walk}: an input of "
+            f"{[services.graph_runtime.get_rid_string(rid) for rid in unresolved]} is missing on this rank alone"
+        )
     for rid in unresolved:
         # Before the get_fwd_info loop below, so a rid that is going to be
         # failed anyway is not asked for forward-pass state as well.
@@ -163,6 +169,7 @@ def build_executing_batch(services: WorkerServices, batch: ScheduledBatch) -> Ex
         rebuild_rids=batch.rebuild_rids, rebuilds=services.rebuilds,
     )
     node_batch.read_check_rids = batch.read_check_rids
+    node_batch.tp_seq = batch.tp_seq
     for rid in unresolved:
         # Reported the way a per-rid stage reports: left in
         # ``failed_requests`` for the run loop to drop and fail, so the

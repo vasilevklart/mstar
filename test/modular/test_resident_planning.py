@@ -1273,17 +1273,18 @@ def _preplan_batch(planner, rids, bs):
     ctx.resident = planner
     return SimpleNamespace(
         node_name="n", inputs=[SimpleNamespace() for _ in rids], request_ids=list(rids), per_request_info={},
-        step_context=ctx, preplan_event=None, preplanned_rids=None, step=None, uniform_inputs=None,
+        step_context=ctx, preplan_event=None, preplanned_rids=None, step=None, uniform_inputs=None, tp_seq=-1,
     )
 
 
-@pytest.mark.parametrize("raiser", ["resident", "runner"])
+@pytest.mark.parametrize("raiser", ["resident", "runner", "a later resource's admit"])
 def test_a_raise_in_the_preplan_gives_its_reservation_back(monkeypatch, raiser):
     """`pre_admit` reserved a crossing page and something raises before the stage
     is done. The plan thread's wrapper unwinds the pre-plan as it does one thrown
     away: the page goes back, so rank 0 holds no page a TP follower that never
     planned the step lacks, the in-flight mark goes, and exec's admit takes the page
-    again. The same for a raise from the planner and from the runner's own pre-plan."""
+    again. The same for a raise from the planner, from the runner's own pre-plan, and
+    from a resource `pre_admit` reaches after the KV."""
     res = _resources()
     planner = ResidentPlanner("n", {WALK}, {k: res[k] for k in ("kv", "pool", "rope")}, CPU, max_bs=4)
     _ingest(res, 1)
@@ -1298,8 +1299,9 @@ def test_a_raise_in_the_preplan_gives_its_reservation_back(monkeypatch, raiser):
     monkeypatch.setattr(torch, "Event", _RecordedEvent)
     engine = _preplan_engine(res, planner)
     batch = _preplan_batch(planner, [1], 1)
-    target = planner if raiser == "resident" else engine._runner
-    name = "plan" if raiser == "resident" else "pre_plan"
+    target, name = {
+        "resident": (planner, "plan"), "runner": (engine._runner, "pre_plan"),
+    }.get(raiser, (res["rope"], "admit"))
     real = getattr(target, name)
 
     def boom(*args, **kwargs):
@@ -1311,7 +1313,7 @@ def test_a_raise_in_the_preplan_gives_its_reservation_back(monkeypatch, raiser):
     monkeypatch.setattr(target, name, real)
 
     assert batch.preplan_event is None and batch.preplanned_rids is None and batch.step is None
-    assert engine._pre_plan_done["n"].recorded
+    assert name == "admit" or engine._pre_plan_done["n"].recorded
     assert engine._runner._pre_admitted is None and not engine._runner.staged
     assert not stream.step_in_flight
     assert len(stream.page_indices) == 1

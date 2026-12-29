@@ -46,6 +46,7 @@ from mstar.worker.spec_rows import DeferredRowInputs, loop_counter_snapshots
 from mstar.worker.stream_buffers import StreamBufferManager
 
 if TYPE_CHECKING:
+    from mstar.utils.ipc_format import ScheduleTPNode
     from mstar.worker.engine_manager import EngineManager
     from mstar.worker.step_executor import PendingBatch
 
@@ -381,6 +382,7 @@ class SpeculationBuilder:
             chunk_ranges=chunk_ranges,
             rebuild_rids=rebuild_rids, rebuilds=ctx.scheduler.rebuilds,
         )
+        spec_node_batch.tp_seq = tp_seq
         return Speculation(
             scheduled_batch=spec_batch,
             node_batch=spec_node_batch,
@@ -778,7 +780,7 @@ class Speculator:
             # the waiting rows take the whole step, as a step of their own
             batch = self.scheduler.take_chain_step(chain)
             self.popped = batch
-            return None if batch is None else self._yield_away_speculation(batch, gave_way=True)
+            return None if batch is None else self.yield_away(batch, gave_way=True)
         if prompt_lens is not None and not self._leaves_room(chain, graph_walk, prompt_lens):
             return None
         # prep keeps the first `room` of the chain's rows, in the pick's order
@@ -816,7 +818,7 @@ class Speculator:
             fresh_batch is None
             or fresh_batch.request_to_worker_graph.keys().isdisjoint(batch_N.request_to_worker_graph)
         ):
-            return None if fresh_batch is None else self._yield_away_speculation(fresh_batch, gave_way=True)
+            return None if fresh_batch is None else self.yield_away(fresh_batch, gave_way=True)
 
         if fresh_batch is not None:
             # The merge below relabels these node objects with the spec
@@ -1011,27 +1013,19 @@ class Speculator:
             return None
 
         # Same gate as the serial path: a step must not be built against a page
-        # state that is still mid-replay. Every poll retries the owed moves, so
-        # returning here makes progress where reading the half-applied state as
-        # "not ready" never could.
-        # Of the steps before the head, only N may still index a page of the head's hit, or hold pages back
-        committed = pending.node_batch.commit_done
-        caught_up = committed.is_set()
-        while not self.lockstep.settle_delta(caught_up):
-            if not self.lockstep.awaits_commit(pending.node_batch.request_ids):
-                return None
-            if caught_up:
-                raise SystemExit(
-                    f"TP ranks diverged: rank 0's moves still wait on step seq {pending.tp_seq} after it committed here"
-                )
-            # every exit of N's step releases its commit
-            committed.wait()
-            caught_up = True
-
-        batch_N = pending.batch
+        # state that is still mid-replay.
+        if not self.lockstep.settle_beside(pending):
+            return None
         # The leader names its rids by wire string; these are this rank's handles.
-        head_rids = self.lockstep.tp_rids(head)
-        # before anything is popped: lists that do not match the rows raise
+        speculation = self._build_followed(pending, head, self.lockstep.commit_to(head))
+        if speculation is None:
+            self.lockstep.committed = None  # every pop was undone, so a later poll tries again
+        return speculation
+
+    def _build_followed(
+        self, pending: PendingBatch, head: ScheduleTPNode, head_rids: list[int],
+    ) -> Speculation | None:
+        batch_N = pending.batch
         chunk_ranges = tp_chunk_ranges(head, head_rids)
         # rows whose input read failed here: built without, as on the serial path
         unread = self.lockstep.unread_rows(head, head_rids)
@@ -1124,6 +1118,8 @@ class Speculator:
             else:
                 self.streams.return_edge(r, se)
 
+        # An input this rank no longer holds raises here and stops the rank (``Lockstep.commit_to``), read check or
+        # not. Only a step built with inputs of its own hands such a row to the check (``build_executing_batch``).
         # Both seeded with their rid lists, so the `in prep_inputs` test below
         # still separates prepped rids from fresh ones -- a ready rid with no
         # prepped edge gets an empty mapping, as a zero-length slice used to.
@@ -1166,7 +1162,7 @@ class Speculator:
         # Committed: the serial path must not see the head any more.
         self.lockstep.pop_follow_head()
         if fresh:
-            self.scheduler.note_follow_pop(key(head.node_name, head.graph_walk))
+            self.scheduler.note_follow_pop(self.scheduler._key(head.node_name, head.graph_walk))
         logger.debug(
             "Follow-speculating: %s %s (seq %d from %d)",
             head.node_name, head_rids, head.spec_seq, head.spec_from_seq,
@@ -1264,7 +1260,6 @@ class Speculator:
                         speculation.node_batch,
                         speculative=True, spec_from_seq=pending.tp_seq,
                     )
-            self.lockstep.maybe_broadcast_nospec(pending, speculation)
             # ``yield_away_from_target`` stays None when the admit
             # refused, so the non-speculative path below schedules
             # without the fairness exclusion — it should be free to pick
@@ -1288,22 +1283,32 @@ class Speculator:
                     batch = self.scheduler.next_batch(exclude_target=yield_away_from_target)
                     self.popped = batch
                 if batch is not None:
-                    speculation = self._yield_away_speculation(batch)
+                    speculation = self.yield_away(batch)
             if speculation is not None and speculation.is_yield_away:
-                # A leader stamps the seq it sends; a follower's
-                # batch keeps the one it came off the FIFO with.
-                ya_seq = self.lockstep.broadcast(speculation.node_batch)
-                speculation.tp_seq = ya_seq if ya_seq >= 0 else speculation.scheduled_batch.tp_seq
+                # A leader stamps the seq it sends, and names N, so the followers
+                # build the step beside N as this rank did; a follower's
+                # batch keeps the seq it came off the FIFO with.
+                ya_seq = self.lockstep.broadcast(speculation.node_batch, beside_seq=pending.tp_seq)
+                if ya_seq >= 0:
+                    speculation.tp_seq = ya_seq
+            # Last, once what went out is known: a step sent above is N's decision
+            # itself. A raise before this owes the marker (``StepPipeline.run``).
+            self.lockstep.maybe_broadcast_nospec(pending, speculation)
 
         self.popped = None
         return speculation, yield_away_from_target
 
-    def _yield_away_speculation(
+    def yield_away(
         self, batch: ScheduledBatch, gave_way: bool = False,
-    ) -> Speculation:
+    ) -> Speculation | None:
         """A step independent of the one in flight, built now so it overlaps
-        it; broadcast by the caller once N's marker is out."""
+        it: the scheduler's pick on rank 0, which its caller broadcasts, and on a
+        follower the step rank 0 sent. None when rank 0 could build no row of its pick."""
         node_batch = build_executing_batch(self._services, batch)
+        if left_out := self.lockstep.leave_out_failed(batch, node_batch):
+            self.lifecycle.fail(left_out)
+            if not batch.request_to_worker_graph:
+                return None
         logger.debug("Yield away: %s %s", batch.node_name, node_batch.request_ids)
         return Speculation(
             scheduled_batch=batch,
@@ -1315,4 +1320,5 @@ class Speculator:
             is_same_node=False,
             is_yield_away=True,
             gave_way=gave_way,
+            tp_seq=batch.tp_seq,
         )

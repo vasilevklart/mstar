@@ -18,7 +18,7 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList, StoredOutputs
 from mstar.engine import apply_dynamo_config
-from mstar.engine.engine import ExecutingBatch
+from mstar.engine.engine import ExecutingBatch, StepStage
 from mstar.engine.resources.sampler.config import SAMPLED_LOGPROB
 from mstar.engine.verify_cut import VERIFY_TOKENS
 from mstar.graph.runtime.base import (
@@ -128,6 +128,19 @@ class GpuStepBody:
         node_batch: ExecutingBatch,
         plan_future: Future | None = None,
     ) -> dict[int, NameToTensorList]:
+        try:
+            return self._run(batch, node_batch, plan_future)
+        except Exception as error:
+            # the step's verdict (``StepPipeline._step_result``), on which every rank voids the next head
+            self.lockstep.check_failure(node_batch, "raised", error)
+            raise
+
+    def _settle_row(self, node_batch: ExecutingBatch, rid: int, error: Exception) -> None:
+        self.lockstep.check_failure(node_batch, "failed", error, rid)
+
+    def _run(
+        self, batch: ScheduledBatch, node_batch: ExecutingBatch, plan_future: Future | None,
+    ) -> dict[int, NameToTensorList]:
         """Run the engine on the GPU executor thread.
 
         The NVTX range bracketing this call is ``synchronize=False`` —
@@ -145,6 +158,8 @@ class GpuStepBody:
             set_step_key(step_key(batch.node_name, batch.graph_walk))
         laps = PhaseLaps("worker.gpu_thread.")
         engine = self.engine_manager.get_engine(batch.node_name)
+        if node_batch.tp_seq >= 0:
+            node_batch.settle_failure = self._settle_row
         if self.enable_nvtx:
             range_push("worker.gpu_thread_start", synchronize=False)
             range_pop(synchronize=False)
@@ -584,7 +599,10 @@ class StepExecutor:
         ``prepare_inputs`` ahead of the forward would take (and unlock).
 
         Returns True when the batch was pre-planned; False means ``exec``
-        plans it inline, which is always correct, just slower.
+        plans it inline, which is always correct, just slower. Except that a
+        rank of a lockstep step that raised as its resources changed for it
+        stops (``Lockstep.check_failure``): the step may never run, and the
+        ranks would go on with other pages.
         """
         spec_batch = speculation.node_batch
         engine = self.engine_manager.get_engine(spec_batch.node_name)
@@ -615,7 +633,9 @@ class StepExecutor:
                 cpu="worker.plan_thread.pre_plan.cpu",
             ):
                 return engine.pre_plan_for_batch(spec_batch)
-        except Exception:
+        except Exception as error:
+            if spec_batch.stage is not StepStage.PREPARE:
+                self.lockstep.check_failure(spec_batch, "raised", error)
             logger.exception("Worker %s: plan_executor pre-plan failed", self.worker_id)
             self.reset_skip_plan_flags(spec_batch)
             return False
@@ -632,7 +652,12 @@ class StepExecutor:
         lease, so a different slot's valid in-flight pre-plan isn't stomped.
         """
         engine = self.engine_manager.get_engine(spec_node_batch.node_name)
-        engine.reset_pre_plan_for_batch(spec_node_batch)
+        try:
+            engine.reset_pre_plan_for_batch(spec_node_batch)
+        except Exception as error:
+            # on the plan thread or the main one, so ``GpuStepBody`` doesn't check it
+            self.lockstep.check_failure(spec_node_batch, "raised", error)
+            raise
 
     def _submit_gpu_step(
         self, batch: ScheduledBatch, node_batch: ExecutingBatch,
@@ -1138,6 +1163,7 @@ class StepExecutor:
         # failed in prepare_inputs / their forward / postprocess.
         failed = dict(batch_N.node_batch.failed_requests)
         self.drop_failed_rids(batch_N, outputs, failed)
+        self.lockstep.lose_rows(batch_N.node_name, failed)
         self.lifecycle.fail(failed)
         for rid in failed:
             stops.pop(rid, None)

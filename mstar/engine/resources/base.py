@@ -463,6 +463,11 @@ class Resource(ResidentHooks, ABC):
         """Give back what `lease_cached_prefix` or `adopt_cached_prefix` took, for a step that will not run."""
         return
 
+    def end_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> None:
+        """Above one rank, end the lease of a row that failed before its step was admitted. The ranks can have failed
+        it on either side of `apply_cached_prefix`, or partway through, and have to hold the same after this."""
+        return
+
     def page_trail(self) -> tuple[int, ...] | None:
         """What a TP follower checks against rank 0's before each step, such as how many page
         allocations this resource has made and a hash of their pages in order. None where it

@@ -620,6 +620,65 @@ def test_rank_0_gives_back_what_it_leased_for_a_row_its_step_leaves_out(_gdn_ran
     _agree(ranks, "b")
 
 
+@pytest.mark.parametrize("pages", [2, 1], ids=["a hit", "pages no snapshot ends on"])
+def test_a_row_left_out_after_a_step_that_never_admitted_it_keeps_the_lease_every_rank_holds(_gdn_ranks, pages):
+    """A step carried b's lease to every rank, and was refused at the row ahead of b, so b's admit never took it. Rank
+    0 measures b again for the retry and leaves it out. The lease isn't rank 0's alone, so it waits with b on every
+    rank."""
+    ranks = leader, follower = _gdn_ranks
+    for node in ranks:
+        node.prefill("a", A)
+    b = A[:pages * PAGE] + _tokens(350 - pages * PAGE, seed=14)
+    for node in ranks:
+        node.ingest("b", b)
+    engines = {node: _chunking_engine(node, b) for node in ranks}
+    chunks, unheld = _chunks(engines[leader], "b", len(b)), _held(follower)
+    assert _follow(follower, _send(leader, "b", chunks[0], engines[leader]))
+    held = _held(follower)
+    assert _held(leader) == held != unheld
+
+    engines[leader].input_sequence_len(NODE, WALK, None, {}, rid="b")
+    engines[leader].give_back_cached_prefix(NODE, "b", WALK)
+
+    assert _held(leader) == held, "rank 0 gave back a lease the other ranks hold"
+    assert _chunks(engines[leader], "b", len(b)) == chunks
+    _prefill_in_chunks(ranks, engines, "b", b, chunks)
+    _agree(ranks, "b")
+
+
+@pytest.mark.parametrize("ends", ["removed", "never run", "declined"])
+def test_a_lease_taken_after_the_one_every_rank_held_went_is_rank_0s_alone_again(ends):
+    """The request with the first lease was removed, and the next one has its handle; or the step that carried it never
+    ran, and every rank gave it back; or b was measured before its pages were cached, so its first chunk started at 0
+    and declined the hit, and its admit was then refused."""
+    ranks = leader, follower = [_Node(rank=rank, world_size=2, gdn=True, prefix_slots=0) for rank in range(2)]
+    b = A[:2 * PAGE] + _tokens(350 - 2 * PAGE, seed=14)
+    engines = {node: _chunking_engine(node, b) for node in ranks}
+    for node in ranks:
+        node.kv._transfer = SimpleNamespace(remove_request=lambda rid: None)
+        node.ingest("b", b)
+    first, _ = _chunks(engines[leader], "b", len(b))
+    for node in ranks:
+        node.prefill("a", A)
+    unheld = _held(follower)
+    assert _follow(follower, _send(leader, "b", first, engines[leader]))
+    assert first.start == 0 and _held(leader) == _held(follower) != unheld
+    for node in ranks:
+        if ends == "removed":
+            node.runner.remove_request("b")
+            node.ingest("b", b)
+        elif ends == "never run":
+            node.runner.release_cached_prefix("b", NODE, WALK)
+        else:
+            _prepare(engines[node], "b", first)
+            engines[node]._chunking.release("b", NODE)
+    assert _held(leader) == _held(follower) == unheld
+
+    assert engines[leader].input_sequence_len(NODE, WALK, None, {}, rid="b").cached_prefix == 2 * PAGE
+    assert _held(leader) != unheld
+    assert engines[leader].give_back_cached_prefix(NODE, "b", WALK) and _held(leader) == unheld
+
+
 def test_a_rebuilds_probe_on_rank_0_holds_nothing_the_other_ranks_dont(_gdn_ranks):
     """A rebuild row is measured through `Engine.unserved_len`, and nothing gives back what that
     probe would lease, so rank 0 takes no lease there: the rebuild's step leases as it is sent."""

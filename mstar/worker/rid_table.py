@@ -12,7 +12,7 @@ to whichever request gets that handle next. Known handle-keyed state:
 RequestLifecycle.{failed_rids, arrivals, pending_removes, _removes_awaiting_step,
 _unreported} (purged by removed), MicroScheduler.{backlog, last_ran, chunk_started,
 cached_prefix} (purged by clear_rid), Admission.{held_until, parked} (purged by clear),
-Lockstep.read_failed_rids (purged by clear), Rebuilds.{_kept, _keeps_ids, _prefilling,
+Lockstep.{read_failed_rids, _lost_rids} (purged by clear), Rebuilds.{_kept, _keeps_ids, _prefilling,
 _writes, _cursors}, Preemption._preempted, RequestStateManager.{per_request_info,
 _fwd_by_partition} and StreamBufferManager._rids (purged by remove_request), the
 engine's and tensor manager's per-request state (including ChunkingManagement.prepared, and the tensor store's rid
@@ -23,7 +23,7 @@ _preplan_taken, _reserved}, KDAManager._verifying, KVManager.{_deferred, _admit_
 RingKVManager._committed_frames, RollingKVManager.{_requests, _admit_taken, _wants, _reserved} and
 SizedValueStore._requests
 (purged by remove_request), KVManager._ended (purged by its remove_request), ResidentPlanner.{_slot_of, _stale, _moved}
-(purged by release), StepRunner._prefix_counted (purged by StepRunner.remove_request),
+(purged by release), StepRunner.{_prefix_counted, _sent_leases} (purged by StepRunner.remove_request),
 SamplerCells._cells and SamplerResource._sampled_rids (purged by the
 sampler's remove_request), HostFields._fields (purged by the engine's
 remove_request), RopeManager.{_counters, _deferred} and LongRopeManager._long_rids (purged by their

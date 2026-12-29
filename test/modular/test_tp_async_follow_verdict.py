@@ -8,8 +8,9 @@ serial path with a continuing rid whose loop ended at N — a batch the serial
 readiness check can never build, while the leader runs it (one wasted
 forward) and then hangs in the collective. So:
 
-* the leader ALWAYS sends one of {speculative head from N, ``TPNoSpeculation``
-  marker for N} for every lockstep step it looked at speculating from;
+* the leader ALWAYS sends one of {speculative head from N, step built beside N,
+  ``TPNoSpeculation`` marker for N} for every lockstep step it looked at
+  speculating from;
 * the follower's ``StepPipeline._await_tp_follow_step`` — one loop that both waits for N
   and watches the FIFO — builds a head the moment it lands (during N, the
   point of the flag), and once N has finished does not return without a
@@ -20,6 +21,9 @@ forward) and then hangs in the collective. So:
   on which the leader clears its own speculation before threading), unless
   the prefix cache is open, where the leader pre-planned the head and the
   follower builds it too;
+* a step the leader built beside N reads nothing of N's, and the leader runs it
+  whatever N comes to. The follower builds it while N runs, whatever N's verdict,
+  and leaves one it can't build in that time to the serial path;
 * a step whose forward raised is closed (``Lockstep.close_follow_step``): a head from it,
   queued or arriving later, becomes a step of moves alone.
 
@@ -140,19 +144,28 @@ def _stub(cache_open: bool = False, async_sched=(True, None)):
     return stub
 
 
-def _leader(leads: bool = True, async_nodes=None, async_sched: bool = True):
+def _leader(leads: bool = True, async_nodes=None, async_sched: bool = True, followers=None):
     """Rank 0 of NODE's instance, or with ``leads`` off a follower shard of it. Its
-    ``Lockstep`` is real; what it sends lands in ``.sent``."""
+    ``Lockstep`` is real; what it sends lands in ``.sent``. ``followers``: those of
+    each node it leads, which is NODE alone, followed by w1, without it."""
     sent = []
-    group = types.SimpleNamespace(_workers=["w0", "w1"])
-    return types.SimpleNamespace(sent=sent, lockstep=make_worker(
-        parallel_nodes={NODE}, parallel_leader_nodes={NODE} if leads else set(), is_tp_follower=not leads,
-        async_sched=(async_sched, async_nodes),
+    followers = followers or {NODE: ["w1"]}
+    group = types.SimpleNamespace(_workers=["w0", *followers[NODE]])
+    leader = types.SimpleNamespace(sent=sent, lockstep=make_worker(
+        parallel_nodes=set(followers), parallel_leader_nodes=set(followers) if leads else set(),
+        is_tp_follower=not leads, async_sched=(async_sched, async_nodes),
         graph_runtime=types.SimpleNamespace(get_sharding_config=lambda rid: types.SimpleNamespace(
             get_sharding_group=lambda node, walk: group,
         )),
         communicator=types.SimpleNamespace(send=lambda dest, msg: sent.append((dest, msg))),
     ).lockstep)
+    leader.lockstep._followers = followers if leads else {}
+    return leader
+
+
+def _sent_step(tp_seq, node=NODE):
+    """What ``Speculator.build`` made of N's successor, a step of ``node``: sent as ``tp_seq``, or not (-1)."""
+    return types.SimpleNamespace(tp_seq=tp_seq, node_batch=types.SimpleNamespace(node_name=node))
 
 
 def _markers(leader, pending, speculation) -> list[tuple[str, int]]:
@@ -201,6 +214,11 @@ def _head(rids, seq, from_seq):
         node_name=NODE, graph_walk=WALK, request_ids=list(rids),
         speculative=True, spec_seq=seq, spec_from_seq=from_seq,
     )
+
+
+def _beside(rids, seq, n):
+    """A step rank 0 built beside its step ``n``."""
+    return ScheduleTPNode(node_name=NODE, graph_walk="prefill", request_ids=list(rids), spec_seq=seq, beside_seq=n)
 
 
 def _nospec(from_seq):
@@ -270,8 +288,20 @@ def test_leader_owes_a_marker_whenever_no_head_went_out():
     ld = _leader()
     p = _pending(4)
     assert _markers(ld, p, None) == [("w1", 4)]
-    assert _markers(ld, p, types.SimpleNamespace(tp_seq=-1)) == [("w1", 4)]
-    assert _markers(ld, p, types.SimpleNamespace(tp_seq=5)) == []
+    assert _markers(ld, p, _sent_step(-1, node="encoder")) == [("w1", 4)]
+    assert _markers(ld, p, _sent_step(5)) == []
+
+
+def test_a_step_of_another_node_settles_n_only_for_the_followers_it_goes_to():
+    """Rank 0 yields from NODE to a node it leads on fewer ranks. The step it sends
+    is the decision on N for w1; w2 and w3 get no step, so they are owed the marker."""
+    ld = _leader(followers={NODE: ["w1", "w2", "w3"], "talker": ["w1"]})
+    assert _markers(ld, _pending(4), _sent_step(5, node="talker")) == [("w2", 4), ("w3", 4)]
+
+
+def test_a_step_this_rank_follows_is_no_decision_on_the_step_it_leads():
+    """Its seq is another leader's, and nothing of it went to N's followers."""
+    assert _markers(_leader(), _pending(4), _sent_step(9, node="followed")) == [("w1", 4)]
 
 
 def test_only_the_leader_of_a_lockstep_node_owes_a_marker():
@@ -309,7 +339,7 @@ def _tp_loop(monkeypatch, forward_raises=()):
         is_async_schedulable=lambda node, walk: True, push_back_node=lambda *a: None,
     )
     w.speculator.settle = lambda *a, **k: None
-    w.lockstep.broadcast = lambda node_batch, **k: 0
+    w.lockstep.broadcast = lambda node_batch, **k: _sent(w, 0)
     rec = types.SimpleNamespace(ran=[], markers=[], failed={}, errors=[])
     w.lockstep.maybe_broadcast_nospec = lambda pending, speculation: rec.markers.append(pending.tp_seq)
     w.pipeline._handle_error = lambda exc, *a: rec.errors.append(exc)
@@ -327,15 +357,21 @@ def _tp_loop(monkeypatch, forward_raises=()):
     return w, sched, state, rec
 
 
+def _sent(w, seq):
+    """What ``Lockstep.broadcast`` leaves behind, and a follower's take: the other ranks run ``seq``."""
+    w.lockstep.committed = seq
+    return seq
+
+
 def _builds_step_1(w, sched, state, head=False):
     """``Speculator.build`` on a leader: from step 0, step 1 (row 1), sent
     as seq 1, as a head or a yield-away; nothing after that."""
     def build(pending):
         if pending is None or pending.tp_seq != 0:
             return None, None
-        spec = w.speculator._yield_away_speculation(sched.next_batch())
+        spec = w.speculator.yield_away(sched.next_batch())
         spec.is_yield_away = not head
-        spec.tp_seq = 1
+        spec.tp_seq = _sent(w, 1)
         return spec, None
     return build
 
@@ -506,14 +542,18 @@ def test_a_leader_goes_on_after_a_raise_past_a_step_it_submitted(monkeypatch):
     assert [str(e) for e in rec.errors] == ["boom"] and rec.markers == [0]
 
 
-def test_a_followers_own_raise_does_not_stop_it(monkeypatch):
-    """Only a leader knows the step it dropped was broadcast. A follower stays
-    on the handler's path, however its step was taken."""
+@pytest.mark.parametrize("raise_in", ["settling", "post-processing"])
+def test_a_followers_own_raise_stops_it_only_while_it_holds_a_step_it_took(monkeypatch, raise_in):
+    """The other ranks run step 1, which this rank took off rank 0's FIFO, so a raise that drops it stops this rank
+    as it does rank 0. Once step 1 has launched, a raise in step 0 costs step 0 alone."""
     w, sched, state, rec = _tp_loop(monkeypatch)
-    w.pipeline.is_tp_follower = True  # its step took seq 1 off the leader's FIFO
+    w.pipeline.is_tp_follower = True
     w.speculator.build = _builds_step_1(w, sched, state)
-    w.speculator.settle = _raises
-    with pytest.raises(_StopLoopError):
+    if raise_in == "settling":
+        w.speculator.settle = _raises
+    else:
+        w.pipeline._finish_step = _raises_once()
+    with pytest.raises(SystemExit if raise_in == "settling" else _StopLoopError):
         w.run()
     assert [str(e) for e in rec.errors] == ["boom"]
 
@@ -778,6 +818,113 @@ def test_a_forward_that_raised_is_the_steps_verdict_and_voids_its_head():
     assert set(p.node_batch.failed_requests) == {"r0"}
     head = s.lockstep.follow_head()
     assert (head.spec_seq, head.request_ids, head.speculative) == (5, [], False), "the head's seq counted as consumed"
+
+
+def _taking(s, *results):
+    """``MicroScheduler.follow_beside`` answers ``results`` in turn, popping the head for a step."""
+    results = list(results)
+
+    def follow_beside(pending):
+        batch = results.pop(0)
+        if batch is not None:
+            s.lockstep.pop_follow_head()
+        return batch
+
+    s.scheduler.follow_beside = follow_beside
+    s.speculator.yield_away = lambda batch: types.SimpleNamespace(scheduled_batch=batch, is_yield_away=True)
+    s.speculator.follow = _raises  # it depends on nothing of N's, so it is no head from N
+    return results
+
+
+def _step_beside():
+    return ScheduledBatch(node_name=NODE, graph_walk="prefill", request_to_worker_graph={"p0": "wg1"}, tp_seq=5)
+
+
+def _landing(pending, landed_after, s):
+    """``pending``'s kernels finish once the follower has waited ``landed_after`` times."""
+    pending.node_batch.completion_event = types.SimpleNamespace(query=lambda: s.communicator.waits >= landed_after)
+    return pending
+
+
+def test_await_takes_a_step_built_beside_n_while_n_runs():
+    s = _stub()
+    batch = _step_beside()
+    _taking(s, batch)
+    s.communicator.deliveries = {1: [_beside(["p0"], seq=5, n=4)]}
+    armed = []
+
+    outputs, spec = _await(s, _pending(4, _future(s, _output(), done_after=10)), armed.append)
+
+    assert outputs is None and spec.scheduled_batch is batch and armed == [spec]
+    assert s.communicator.waits == 1
+    assert s.pipeline.in_flight_rids == {"p0"}, "a remove of its row would land ahead of its admit"
+
+
+@pytest.mark.parametrize("cache_open", [False, True])
+@pytest.mark.parametrize("verdict", [
+    {}, {"admit_error": "kv cache: out of pages"}, {"failed_requests": ["r0"]},
+])
+def test_await_takes_a_step_built_beside_n_whatever_ns_verdict(verdict, cache_open):
+    s = _stub(cache_open=cache_open)
+    batch, out = _step_beside(), _output()
+    _taking(s, batch)
+    s.lockstep.enqueue_follow(_beside(["p0"], seq=5, n=4))
+    outputs, spec = _await(s, _pending(4, _future(s, out), **verdict))
+    assert outputs is out and spec.scheduled_batch is batch
+
+
+def test_await_retries_a_step_beside_n_only_while_n_runs():
+    """Its row's input hasn't landed here yet. Once N has, there is nothing left to
+    overlap, so N is post-processed and the step stays for the serial path."""
+    s = _stub()
+    left = _taking(s, None, None, None, None, _step_beside())
+    head, out = _beside(["p0"], seq=5, n=4), _output()
+    s.lockstep.enqueue_follow(head)
+
+    assert _await(s, _landing(_pending(4, _future(s, out)), 3, s)) == (out, None)
+
+    assert s.communicator.waits == 3 and len(left) == 1
+    assert s.lockstep.follow_head() is head
+    assert not s.lockstep.is_no_spec(4)
+
+
+def test_await_ends_on_a_step_beside_n_that_held_no_rows():
+    """Popping it is all there is to do with it, and no other decision on N comes."""
+    s = _stub()
+    s.scheduler.follow_beside = lambda pending: s.lockstep.pop_follow_head() and None
+    s.lockstep.enqueue_follow(_beside([], seq=5, n=4))
+    pending = _landing(_pending(4, _future(s, _output(), done_after=10)), 99, s)
+    assert _await(s, pending) == (None, None)
+    assert s.communicator.waits == 0
+
+
+def test_a_step_beside_n_waits_for_the_moves_ns_commit_lets_land():
+    """The step carries a drop of a request N runs, which can't land until N commits
+    here. The follower waits for the commit, then builds the step."""
+    s = _stub()
+    committed, applied = [], []
+
+    def apply(delta, rebuilds, caught_up):
+        if not committed:
+            return False
+        while (move := delta.pop_left()) is not None:
+            applied.append((move.rid, caught_up))
+        return True
+
+    s.engine_manager._apply = apply
+    bound(s.scheduler, runtime=types.SimpleNamespace(get_rid_handle=lambda wire: wire))
+    head = _beside(["p0"], seq=5, n=4)
+    head.resident_delta = OffloadDelta.new()
+    head.resident_delta.add(MoveKind.DROP, "r0", count=2, node=NODE)
+    s.lockstep.enqueue_follow(head)
+    pending = _pending(4)
+    pending.node_batch.request_ids = ["r0"]
+    pending.node_batch.commit_done = types.SimpleNamespace(
+        is_set=lambda: bool(committed), wait=lambda: committed.append(True),
+    )
+
+    assert s.lockstep.settle_beside(pending)
+    assert applied == [("r0", True)]
 
 
 def test_await_never_returns_without_a_decision_once_N_finished():
