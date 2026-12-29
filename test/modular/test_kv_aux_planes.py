@@ -178,10 +178,13 @@ def test_a_retrieve_refuses_aux_planes():
         transfer.start_async_retrieve(0, 4, [1], [2], kv_transfer_info=None)
 
 
-def test_a_pool_with_aux_planes_refuses_a_quantized_format():
-    """`write_aux` stores each plane with no scale, so its values would land in e4m3 pages unscaled."""
+def test_aux_planes_never_take_a_pool_s_quantized_format():
+    """`write_aux` stores each plane with no scale, so its values would land in e4m3 pages unscaled: a quantized pool's
+    caller names the dtype they keep."""
     cfg = PagedKVConfig(num_layers=2, num_kv_heads=1, head_dim=8, max_seq_len=8 * PAGE_SIZE, max_num_pages=8,
                         page_size=PAGE_SIZE, aux_planes={"idx": AuxPlanes(num_layers=2, width=WIDTH)})
     quant = KVQuant(KVFormatName.FP8_E4M3FN, "unit", torch.ones(2, 1), torch.ones(2, 1), path=None)
-    with pytest.raises(ValueError, match=r"aux planes \['idx'\] are written with no scale .* not fp8_e4m3fn"):
-        KVCache(cfg, torch.device("cpu"), format=Fp8KV(quant, 1, 0, torch.device("cpu")))
+    fp8 = Fp8KV(quant, 1, 0, torch.device("cpu"))
+    with pytest.raises(ValueError, match=r"aux planes \['idx'\] are written with no scale .* not torch.float8_e4m3fn"):
+        KVCache(cfg, torch.device("cpu"), format=fp8)
+    assert KVCache(cfg, torch.device("cpu"), format=fp8, aux_dtype=torch.float32).aux["idx"].dtype == torch.float32

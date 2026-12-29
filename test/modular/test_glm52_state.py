@@ -69,7 +69,8 @@ def _main_specs(model: Glm52Model) -> list:
             max_seq_len=model.context_limit(), num_qo_heads=cfg.num_attention_heads, layout=KVLayout.MLA,
             kv_lora_rank=cfg.kv_lora_rank, qk_rope_head_dim=cfg.qk_rope_head_dim,
         )
-        attn = AttentionConfig(kv_cache="kv", backend=AttnBackend.FLASHINFER_MLA, sm_scale=cfg.softmax_scale)
+        attn = AttentionConfig(kv_cache="kv", backend=AttnBackend.FLASHINFER_MLA, sm_scale=cfg.softmax_scale,
+                               verify_span=cfg.mtp_num_draft_tokens + 1)
     else:
         kv = PagedKVConfig(
             num_layers=num_kv_layers, num_kv_heads=cfg.num_attention_heads, head_dim=cfg.padded_head_dim,
@@ -91,6 +92,7 @@ def _main_specs(model: Glm52Model) -> list:
         # plane per FULL layer, and the resource attends at the MLA's scale, densely while no row reaches index_topk
         full = [i for i in range(cfg.num_hidden_layers) if is_full_indexer_layer(cfg, i)]
         kv.aux_planes = {INDEX_PLANES: AuxPlanes(num_layers=len(full), width=cfg.index_head_dim)}
+        attn.picks = "index_keys"  # whose resource says whether any read is left for a dense plan
         specs.append(DSASpec(resource_key="dsa", nodes=nodes, config=DSAConfig(
             kv_cache="kv", topk=cfg.index_topk, sm_scale=cfg.softmax_scale, dense_below_topk=True,
             index_head_dim=cfg.index_head_dim, index_heads=cfg.index_n_heads)))

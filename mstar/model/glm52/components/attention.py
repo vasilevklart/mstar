@@ -111,6 +111,24 @@ class Glm52MLAAttention(MLAAttention):
             return None
         return self._index_pass(hidden_states, q_c, position_ids)
 
+    def _select_block_row(self, hidden_states, q_c, position_ids, row, block, rows):
+        """A draft picks as the pass over the whole block picks for that row, once a row reaches more than
+        ``index_topk`` positions. The block's index keys so far go in first, over what the last step's rejected rows
+        left there; the step's own pass writes them again and keeps them. So no draft attends every position there,
+        which an fp8 latent array has no read for."""
+        if self.index is None or not selects(self.index):
+            return None
+        n, d, heads = hidden_states.shape[0], self.indexer.head_dim, self.indexer.n_heads
+        k = self.indexer.compute_k(hidden_states, position_ids)
+        keys = rows.setdefault("keys", k.new_zeros(n, block, d))
+        keys[:, row] = k
+        self.index.add(self.layer, k=keys.view(n * block, d), keep=False)
+        q, weights = self.indexer.compute_query(q_c, hidden_states, position_ids)
+        queries, scales = q.new_zeros(n, block, heads, d), weights.new_zeros(n, block, heads)
+        queries[:, row], scales[:, row] = q, weights
+        return self.index.read(
+            self.layer, queries.view(n * block, heads, d), weights=scales.view(n * block, heads))
+
     # The branch on `selects` and the indexer's query stay out of the compiled frame, and DSA steps run eager.
     @torch.compiler.disable
     def _index_pass(

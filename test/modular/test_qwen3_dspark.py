@@ -262,6 +262,7 @@ def test_a_drafting_model_declares_the_rebuild_policy_it_has_without_a_drafter(c
 
 
 def test_asynchronous_drafting_plans_ahead_reading_each_anchor_on_the_device_and_routing_each_run(ckpt):
+    from mstar.engine.verify_cut import VERIFY_TOKENS
     from mstar.graph.base import Loop
 
     target, dspark = ckpt
@@ -270,12 +271,14 @@ def test_asynchronous_drafting_plans_ahead_reading_each_anchor_on_the_device_and
         assert (walk.section if isinstance(walk, Loop) else walk).enable_async_scheduling
     sub = build_node(model)
     assert sub.device_loopback is not None and sub.device_loopback.covers("decode")
-    # the run goes to the host for the engine's cut; only the next anchor stays on the device
-    assert sub.device_loopback_signals("decode") == frozenset() and sub.inline_signals("decode") == {}
+    # the client's tokens are the run the engine's cut ends, sent as values
+    assert sub.inline_signals("decode") == {"text_inputs": VERIFY_TOKENS}
     # where the sampler keeps no slot masters (no capture) a row brings its anchor routed
     sub.reads_loopback = lambda walk: False
     assert sub.uniform_row_inputs("decode", has_loopback=True) is None
+    assert sub.device_loopback_signals("decode") == frozenset()
     sub.reads_loopback = lambda walk: True
+    assert sub.device_loopback_signals("decode") == {"text_inputs"}
     row = sub.uniform_row_inputs("decode", has_loopback=True)
     assert row.input_ids is None and row.input_seq_len == 4
     looped = sub.prepare_inputs("decode", None, {"text_inputs": []}, has_loopback=True)

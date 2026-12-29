@@ -143,10 +143,12 @@ def _oracle(block, x, topk_w, topk_ids):
     return out + act @ down.T, mag + act.abs() @ down.abs().T
 
 
-def _pair_max():
+def _pair_max(block):
     from mstar.utils.fused_moe import decode as moe_decode
 
-    return moe_decode._tuning(torch.device("cuda", torch.cuda.current_device())).pair_max_tokens
+    E, two_inter, H = block.experts.gate_up_proj_fp8.shape
+    device = torch.device("cuda", torch.cuda.current_device())
+    return moe_decode._tuning(device, (H, E, two_inter // 2, block.gate.top_k)).pair_max_tokens
 
 
 def _current(block, x):
@@ -189,7 +191,7 @@ def test_decode_matches_oracle_at_rank_shapes(rank_block, tokens, fp32_matmul):
         assert block._use_decode(x)
         chained = block(x)
     assert got.dtype == torch.bfloat16 and got.shape == x.shape
-    grouped = tokens > _pair_max()
+    grouped = tokens > _pair_max(block)
     _assert_near_oracle(got, oracle, grouped)
     new_err, old_err = _rel_err(got, oracle[0]), _rel_err(old, oracle[0])
     assert new_err * 4 <= old_err
@@ -249,7 +251,7 @@ def test_odd_expert_count_and_top_k(tokens, fp32_matmul):
     with torch.no_grad():
         got = block._dispatch_decode(x, topk_w, topk_ids)
         oracle = _oracle(block, x, topk_w, topk_ids)
-    _assert_near_oracle(got, oracle, grouped=tokens > _pair_max())
+    _assert_near_oracle(got, oracle, grouped=tokens > _pair_max(block))
 
 
 @gpu

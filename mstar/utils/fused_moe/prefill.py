@@ -73,16 +73,17 @@ def _down(a, a_scale, w2, s2, topk_weights, ids, sorted_ids, expert_ids, padded,
 
 
 @triton.jit
-def _quantize(y, q, s, rows, live, r, col, eps, fp8_min, fp8_max, G: tl.constexpr,
-              NG: tl.constexpr, NGP: tl.constexpr):
+def _quantize(y, q, s, rows, live, r, col, eps, fp8_min, fp8_max, stride_sr, stride_sg,
+              G: tl.constexpr, NG: tl.constexpr, NGP: tl.constexpr):
     """``per_token_group_quant_fp8``'s math on ``y [BR, NGP, G]`` fp32: one scale per group
-    of G, e4m3 values into ``q (rows, NG * G)`` and scales into ``s (rows, NG)``."""
+    of G, e4m3 values into ``q (rows, NG * G)`` and scales into ``s`` by its row and group strides."""
     y_s = tl.maximum(tl.max(tl.abs(y), 2), eps) / fp8_max
     y_q = tl.minimum(tl.maximum(y / y_s[:, :, None], fp8_min), fp8_max)
     tl.store(q + r.to(tl.int64)[:, None, None] * (NG * G) + col, y_q.to(q.dtype.element_ty),
              mask=live)
     g = tl.arange(0, NGP)[None, :]
-    tl.store(s + r.to(tl.int64)[:, None] * NG + g, y_s, mask=(r < rows)[:, None] & (g < NG))
+    tl.store(s + r.to(tl.int64)[:, None] * stride_sr + g * stride_sg, y_s,
+             mask=(r < rows)[:, None] & (g < NG))
 
 
 @triton.jit
@@ -95,17 +96,17 @@ def _groups(rows, BR: tl.constexpr, G: tl.constexpr, NG: tl.constexpr, NGP: tl.c
 
 
 @triton.jit
-def _quant_kernel(x, q, s, rows, eps, fp8_min, fp8_max,
+def _quant_kernel(x, q, s, rows, eps, fp8_min, fp8_max, stride_sr, stride_sg,
                   G: tl.constexpr, NG: tl.constexpr, NGP: tl.constexpr, BR: tl.constexpr):
     """BR rows of ``x (rows, NG * G)`` per program (the shared kernel takes one group)."""
     r, col, live = _groups(rows, BR, G, NG, NGP)
     y = tl.load(x + r.to(tl.int64)[:, None, None] * (NG * G) + col, mask=live,
                 other=0.0).to(tl.float32)
-    _quantize(y, q, s, rows, live, r, col, eps, fp8_min, fp8_max, G, NG, NGP)
+    _quantize(y, q, s, rows, live, r, col, eps, fp8_min, fp8_max, stride_sr, stride_sg, G, NG, NGP)
 
 
 @triton.jit
-def _act_quant_kernel(h1, q, s, rows, limit, eps, fp8_min, fp8_max,
+def _act_quant_kernel(h1, q, s, rows, limit, eps, fp8_min, fp8_max, stride_sr, stride_sg,
                       G: tl.constexpr, NG: tl.constexpr, NGP: tl.constexpr, BR: tl.constexpr,
                       CLAMP: tl.constexpr):
     """``act_and_mul`` (SwiGLU, clamped with CLAMP, rounded to bf16) of BR rows of
@@ -121,7 +122,7 @@ def _act_quant_kernel(h1, q, s, rows, limit, eps, fp8_min, fp8_max,
     g32 = gate.to(tl.float32)
     act = (g32 * tl.sigmoid(g32)).to(h1.dtype.element_ty)
     y = (act * up).to(h1.dtype.element_ty).to(tl.float32)
-    _quantize(y, q, s, rows, live, r, col, eps, fp8_min, fp8_max, G, NG, NGP)
+    _quantize(y, q, s, rows, live, r, col, eps, fp8_min, fp8_max, stride_sr, stride_sg, G, NG, NGP)
 
 
 @triton.jit
@@ -138,18 +139,20 @@ def _sum_add_kernel(h3, shared, out, T, K: tl.constexpr, H: tl.constexpr, BD: tl
     tl.store(out + t * H + d, total.to(out.dtype.element_ty))
 
 
-def _group_quant(x, group, *, swiglu=False, limit=None):
-    """(e4m3 values, fp32 scales per group) of ``x``, or with ``swiglu`` of
-    ``act_and_mul(x)``, clamped at ``limit`` unless it is None."""
+def _group_quant(x, group, *, swiglu=False, limit=None, rows=None, group_major=False):
+    """(e4m3 values ``(rows, width)``, fp32 scales ``(rows, groups)``) of ``x``, or with ``swiglu`` of
+    ``act_and_mul(x)``, clamped at ``limit`` unless it is None. ``rows`` past x's are left
+    uninitialized; ``group_major`` gives the scales as ``(groups, rows)``."""
+    padded = x.shape[0] if rows is None else rows
     rows, width = x.shape
     if swiglu:
         width //= 2
-    q = torch.empty(rows, width, dtype=FP8_DTYPE, device=x.device)
-    s = torch.empty(rows, width // group, dtype=torch.float32, device=x.device)
     ng = width // group
+    q = torch.empty(padded, width, dtype=FP8_DTYPE, device=x.device)
+    s = torch.empty((ng, padded) if group_major else (padded, ng), dtype=torch.float32, device=x.device)
     br = max(1, 4096 // triton.next_power_of_2(width))
     fp8 = torch.finfo(FP8_DTYPE)
-    args = (rows, 1e-10, fp8.min, fp8.max)
+    args = (rows, 1e-10, fp8.min, fp8.max, *((1, padded) if group_major else (ng, 1)))
     kw = dict(G=group, NG=ng, NGP=triton.next_power_of_2(ng), BR=br, num_warps=4)
     if not swiglu:
         _quant_kernel[(triton.cdiv(rows, br),)](x, q, s, *args, **kw)

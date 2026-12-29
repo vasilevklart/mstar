@@ -1245,8 +1245,9 @@ class PagedLatentAttend(OpBinding):
     """`LatentAttend` on a latent array: FlashInfer's MLA attention over the array's pool."""
 
     def check(self, array: Array, key: str, read: Read) -> None:
-        if not isinstance(read.mask, Causal | Selected):
-            raise _no_layout(array, f"reads[{key!r}].mask must be Causal or Selected, the masks a latent read plans")
+        if not isinstance(read.mask, Causal | Window | Selected):
+            raise _no_layout(array, f"reads[{key!r}].mask must be Causal, Window or Selected, the masks a latent read "
+                                    "plans")
         if read.walks is not None:
             raise _no_layout(array, f"reads[{key!r}].walks must be None, since FlashInfer's MLA plan has no walk")
         if not read.packed:
@@ -1256,7 +1257,10 @@ class PagedLatentAttend(OpBinding):
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         return [AttentionSpec(
             resource_key=key, nodes=array.nodes,
-            config=AttentionConfig(kv_cache=array.name, backend=AttnBackend.FLASHINFER_MLA, sm_scale=read.op.scale),
+            config=AttentionConfig(
+                kv_cache=array.name, backend=AttnBackend.FLASHINFER_MLA, sm_scale=read.op.scale,
+                verify_span=array.verify_span,
+            ),
         )]
 
     def steps(
@@ -1265,6 +1269,8 @@ class PagedLatentAttend(OpBinding):
         steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position)
 
     def for_mask(self, mask: Mask) -> OpBinding:
+        if isinstance(mask, Window):
+            return WindowedLatentAttend(mask.size)
         return SELECTED_LATENT_ATTEND if isinstance(mask, Selected) else self
 
     def bind(self, array: Array, key: str, resources: Mapping[str, Any]) -> "_LatentRead":
@@ -1288,11 +1294,11 @@ class _LatentRead:
 
     def run(
         self, q: torch.Tensor, *, label: str, kv_cache_layer: torch.Tensor, q_pe: torch.Tensor,
-        selected: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        selected: torch.Tensor | None = None, return_lse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if selected is not None:
             raise ValueError(f"Array {self._array.name!r}: selected, on a read whose mask picks no positions")
-        return self._attn.run(q, label=label, kv_cache_layer=kv_cache_layer, q_pe=q_pe)
+        return self._attn.run(q, label=label, kv_cache_layer=kv_cache_layer, q_pe=q_pe, return_lse=return_lse)
 
     def select_last_hidden(self, x: torch.Tensor, label: str = "main") -> torch.Tensor:
         return self._attn.select_last_hidden(x, label=label)
@@ -1324,8 +1330,39 @@ class SelectedLatentAttend(PagedLatentAttend):
 SELECTED_LATENT_ATTEND = SelectedLatentAttend()
 
 
+class WindowedLatentAttend(PagedLatentAttend):
+    """`LatentAttend` through a `Window`: MLA attention over each query's last ``window`` entries, on a pool that gives
+    a request's pages back once the window has passed them. The pool releases every layer alike, so the array takes no
+    other read."""
+
+    keeps_window = True
+
+    def __init__(self, window: int):
+        self._window = window
+
+    def check(self, array: Array, key: str, read: Read) -> None:
+        super().check(array, key, read)
+        others = sorted(array.reads.keys() - {key})
+        if others:
+            raise _no_layout(array, f"reads {others} beside reads[{key!r}], whose Window releases the entries they "
+                                    "could reach; declare them on an array of their own")
+
+    def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
+        (spec,) = super().specs(array, key, read)
+        return [replace(spec, config=replace(spec.config, sliding_window=self._window))]
+
+    def retention(self, key: str, layout: Layout) -> RetentionPolicy:
+        """The window, and the entries a commit counted that its row then takes back (`_kept_layout`): the rejected rows
+        of a verify step leave the next query a window to read."""
+        if key in layout.kept_windows:
+            raise RuntimeError(f"state_layout: kept_windows sizes the read {key!r}, whose Window has a size of its own")
+        return RetentionPolicy(context_budget=self._window + max(0, layout.scratch - 1))
+
+
 class _SelectedRead(_LatentRead):
-    """A latent read through a `Selected` mask, which runs the dense plan where the model passes no picks."""
+    """A latent read through a `Selected` mask. Where the model passes no picks, it runs the dense plan, or the picks'
+    kernel over every entry (`DSAManager.attends_every`). Under a pick that every step makes there is neither, and the
+    read is refused (`AttentionConfig.picked`)."""
 
     def __init__(self, array: Array, attn: Any, dsa: Any, scale: float):
         super().__init__(array, attn)
@@ -1333,14 +1370,17 @@ class _SelectedRead(_LatentRead):
 
     def run(
         self, q: torch.Tensor, *, label: str, kv_cache_layer: torch.Tensor, q_pe: torch.Tensor,
-        selected: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if selected is None:
-            return self._attn.run(q, label=label, kv_cache_layer=kv_cache_layer, q_pe=q_pe)
-        # the check reads the picks on the host, which a capture can't
-        if _DEBUG_ASSERTS and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
+        selected: torch.Tensor | None = None, return_lse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if selected is None and not self._dsa.attends_every:
+            return self._attn.run(q, label=label, kv_cache_layer=kv_cache_layer, q_pe=q_pe, return_lse=return_lse)
+        # The check reads the picks on the host, which a capture can't, so a replayed step's are never checked. The
+        # eager runs that size and warm a capture, whose plan has no host rows, aren't either: their stand-in rows'
+        # pages are all the pool's sink page.
+        if (_DEBUG_ASSERTS and selected is not None and self._dsa.current(label).host is not None
+                and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())):
             self._check_distinct(selected)
-        return self._dsa.attend(selected, q, q_pe, kv_cache_layer, self._scale, label=label)
+        return self._dsa.attend(selected, q, q_pe, kv_cache_layer, self._scale, label=label, return_lse=return_lse)
 
     def _check_distinct(self, selected: torch.Tensor) -> None:
         picks = selected.sort(dim=1).values
@@ -2783,13 +2823,17 @@ class LatentHandle(PagedArrayHandle):
         self._kv.write_kv(row, None, layer_idx=self._pool_layer[layer], label=self.label)
 
     @torch.compiler.disable
-    def read(self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any) -> torch.Tensor:
+    def read(
+        self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Attend ``q``, (tokens, q_heads, rank), with ``q_pe``, (tokens, q_heads, rope_dim), which a latent with no
-        ``kpe`` takes none of. ``selected`` goes to the layer's read, whose mask says whether it takes one."""
+        ``kpe`` takes none of. ``selected`` goes to the layer's read, whose mask says whether it takes one. With
+        ``return_lse``, also the natural log-sum-exp of each query's scores, (tokens, q_heads) fp32, by which the
+        reads of two arrays merge into one softmax (`merge_mla_banks`)."""
         layer = self._layer_id(layer)
         if q is None:
             raise self._no_layout("a read with no op")
-        unknown = sorted(mask_args.keys() - {"q_pe", "selected"})
+        unknown = sorted(mask_args.keys() - {"q_pe", "selected", "return_lse"})
         if unknown:
             raise self._no_layout(f"read arguments {unknown}, which neither LatentAttend nor a mask defines")
         q_pe = mask_args.pop("q_pe", None)
@@ -3988,7 +4032,7 @@ class PagedStorage(Storage):
                 layout = verify.rows(layout, array.verify_span)
             retention = None
             if kept or layout.kept_windows:
-                policies = {key: binding.retention(key, layout) for key, binding in kept}
+                policies = {key: binding.retention(key, _kept_layout(array, layout)) for key, binding in kept}
                 unread = sorted(layout.kept_windows.keys() - policies.keys())
                 if unread:
                     raise RuntimeError(f"state_layout[{array.name!r}][{label!r}].kept_windows: {unread} name no "
@@ -4003,6 +4047,14 @@ class PagedStorage(Storage):
                 retention=retention,
             )
         return layouts
+
+
+def _kept_layout(array: Array, layout: Layout) -> Layout:
+    """``layout`` as a kept window is sized by: with the ``scratch`` of ``array``'s verify steps, the only entries a
+    commit counts and a row then takes back. A step that keeps nothing is never counted, so its queries find their
+    windows whatever ``scratch`` a request declares for it. So every request keeps the same of its stream, which the
+    resident tables' ring is sized by once (`PagedKVConfig.stream_retention`)."""
+    return replace(layout, scratch=Rewind.scratch(array.verify_span) if array.verify_span > 1 else 0)
 
 
 def _check_sink(array: Array, label: str, key: str, policy: RetentionPolicy, layout: Layout) -> None:
@@ -4125,6 +4177,12 @@ class LatentStorage(PagedStorage):
     def resolve(self, arrays: Sequence[Array], declared: Sequence[Array], setup: "StateSetup") -> Resolved:
         resolved = super().resolve(arrays, declared, setup)
         for array in arrays:
+            for key, read in array.reads.items():
+                binding = _default_binding(self, read)
+                if binding.keeps_window:
+                    # the array's one read, so every request's layout keeps this much of its stream
+                    resolved.specs[array.name][0].config.stream_retention = binding.retention(
+                        key, _kept_layout(array, Layout()))
             keys = _paged_keys(array, declared)
             if keys is not None:
                 # the key array's entries sit on these pages at each token's slot, a plane per layer of the key array
@@ -4133,6 +4191,16 @@ class LatentStorage(PagedStorage):
                 pool.config.aux_planes = {INDEX_PLANES: AuxPlanes(
                     num_layers=len(keys.layers), width=binding.row(keys, read).width,
                 )}
+                # Where every step picks, a resource whose every read does plans no dense attention. Where some don't,
+                # that is up to the resource of the picks.
+                of = {picks: {resolved.resource_of[key] for key, each in array.reads.items()
+                              if isinstance(each.mask, Selected) is picks} for picks in (True, False)}
+                for spec in resolved.specs[array.name]:
+                    if spec.resource_key in of[True] - of[False]:
+                        if binding.dense_below_topk:
+                            spec.config.picks = keys.name
+                        else:
+                            spec.config.picked = True
         return resolved
 
     def steps(

@@ -10,7 +10,7 @@ import torch
 
 pytest.importorskip("triton")
 
-def test_an_amd_gpu_gets_neither_pdl_nor_the_sm90_gemm(monkeypatch):
+def test_an_amd_gpu_gets_neither_pdl_nor_flashinfers_gemms(monkeypatch):
     from mstar.utils import dense_fp8, mla_prep
 
     rocm = SimpleNamespace(cuda_capability=lambda device=None: None,
@@ -23,6 +23,47 @@ def test_an_amd_gpu_gets_neither_pdl_nor_the_sm90_gemm(monkeypatch):
 
     assert not mla_prep._pdl(device)
     assert not dense_fp8._probe_fi(device)
+    for gemm in (dense_fp8._fi_cutlass, dense_fp8._fi_trtllm):
+        assert not dense_fp8._probe_groupwise(device, gemm, ((256, 256),))
+
+
+@pytest.mark.parametrize("capability, runs", [((9, 0), False), ((10, 0), True), ((10, 3), True), ((12, 0), False)])
+def test_the_groupwise_gemms_are_probed_on_sm100_and_sm103_only(monkeypatch, capability, runs):
+    from mstar.utils import dense_fp8
+
+    monkeypatch.setattr(dense_fp8, "current_platform", SimpleNamespace(cuda_capability=lambda device=None: capability))
+    launched = []
+
+    def _fi_cutlass(x, w, s, glu):
+        launched.append((w.shape, s.shape))
+
+    assert dense_fp8._probe_groupwise(torch.device("cpu"), _fi_cutlass, ((256, 256), (1024, 256))) is runs
+    assert launched == ([((256, 256), (2, 2)), ((1024, 256), (8, 2))] if runs else [])
+
+
+def test_the_groupwise_gemms_take_only_what_no_other_implementation_does(monkeypatch):
+    """The built-in rule on SM100: CUTLASS's GEMM above w8a16's token limit, on the shapes it takes. A
+    table row whose GEMM didn't load falls to the rule."""
+    from mstar.kernels import Choice
+    from mstar.utils import dense_fp8
+
+    device = torch.device("cuda", 0)
+    monkeypatch.setitem(dense_fp8._FI_OK, device, False)
+    monkeypatch.setitem(dense_fp8._W8A8_OK, device, False)
+    monkeypatch.setitem(dense_fp8._FI_CUTLASS_OK, device, True)
+    monkeypatch.setitem(dense_fp8._FI_TRTLLM_OK, device, False)
+
+    def picks(n, k, glu, *tokens):
+        return [dense_fp8._choose(device, n, k, glu, m)[0] for m in tokens]
+
+    for rows in (None, ((64,), (Choice("flashinfer_trtllm"), Choice("flashinfer_cutlass")))):
+        monkeypatch.setattr(dense_fp8, "_table_rows", lambda *shape, rows=rows: rows)
+        assert picks(6144, 2048, False, 32, 33, 64, 65, 8192) == ["w8a16"] + ["flashinfer_cutlass"] * 4
+    monkeypatch.setattr(dense_fp8, "_table_rows", lambda *shape: None)
+    assert picks(256, 6144, True, 128, 129) == ["w8a16", "flashinfer_cutlass"]
+    assert picks(2048, 2048 + 64, False, 4096) == picks(2044, 2048, False, 4096) == ["w8a16"]
+    monkeypatch.setitem(dense_fp8._W8A8_OK, device, True)
+    assert picks(6144, 2048, False, 33, 8192) == ["cublas", "cublas"]
 
 
 # What dense_fp8 picked before its choice moved into the fp8_linear table: see the file's
@@ -57,6 +98,9 @@ def test_each_gpu_picks_what_dense_fp8_picked_before_the_table(monkeypatch):
         monkeypatch.setattr(registry, "device_key", lambda dev, gpu=gpu: DeviceKey(gpu, "sm_90"))
         monkeypatch.setitem(dense_fp8._FI_OK, device, fi_ok)
         monkeypatch.setitem(dense_fp8._W8A8_OK, device, cublas_ok)
+        # refused on SM90; tests before this one may have probed a real SM100
+        monkeypatch.setitem(dense_fp8._FI_CUTLASS_OK, device, False)
+        monkeypatch.setitem(dense_fp8._FI_TRTLLM_OK, device, False)
         registry.reset_lookups()
         for name, (n, k, glu) in golden["shapes"].items():
             want = [pick for count, pick in golden["picks"][scen][name] for _ in range(count)]

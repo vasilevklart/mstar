@@ -18,17 +18,25 @@ def mtp_prefill_key(rows: Iterable[InputMetadata | NodeInputs]) -> str | None:
     return None if all(row.is_final_chunk for row in rows) else EAGER_PREFILL_KEY
 
 
-def next_ids(input_ids: torch.Tensor, last: torch.Tensor, paired: torch.Tensor) -> torch.Tensor:
-    """Each row's next token for an MTP pass over a prefill's ``input_ids``: row i takes token i + 1, and each
+def shifted(rows: torch.Tensor) -> torch.Tensor:
+    """``rows`` (a prefill's token ids, or their embeddings) moved up by one, and a sink row past them, for
+    `pair_last`. The last row takes the first: a captured bucket's padding rows must hold valid ids."""
+    return torch.cat([rows[1:], rows[:1], rows[:1]])
+
+
+def pair_last(rows: torch.Tensor, last: torch.Tensor, paired: torch.Tensor) -> torch.Tensor:
+    """What each row of a prefill pairs with, written into ``rows`` (`shifted`): row i has token i + 1, and each
     prompt's last row ``last[j]`` takes ``paired[j]``, the token sampled there or the next chunk's first.
 
-    A captured bucket's padding row (span 0) repeats the last index of the row before. Its ``paired`` goes to a sink
-    slot past the rows, so it never takes a real row's token, whatever the two hold. Rolled, not shifted into empty
-    memory: the padding rows' tokens must be valid ids for the embedding. Device ops only, so a captured replay runs
-    it too.
+    A captured bucket's padding row (span 0) repeats the last index of the row before. Its ``paired`` goes to the sink,
+    so it never takes a real row's token, whatever the two hold. Device ops only, so a captured replay runs it too.
     """
-    tokens = input_ids.shape[0]
+    tokens = rows.shape[0] - 1
     real = torch.ones_like(last, dtype=torch.bool)
     real[1:] = last[1:] != last[:-1]
-    nxt = torch.cat([torch.roll(input_ids, -1), input_ids[:1]])
-    return nxt.index_copy_(0, torch.where(real, last, tokens), paired.to(nxt.dtype))[:tokens]
+    return rows.index_copy_(0, torch.where(real, last, tokens), paired.to(rows.dtype))[:tokens]
+
+
+def next_ids(input_ids: torch.Tensor, last: torch.Tensor, paired: torch.Tensor) -> torch.Tensor:
+    """Each row's next token for an MTP pass over a prefill's ``input_ids`` (`pair_last`)."""
+    return pair_last(shifted(input_ids), last, paired)

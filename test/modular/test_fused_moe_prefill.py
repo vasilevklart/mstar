@@ -129,6 +129,9 @@ def test_glue_kernels_match_the_shared_ones(rows, width, limit):
     q, s = prefill._group_quant(x, 128)
     q_ref, s_ref = per_token_group_quant_fp8(x, 128)
     assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8)) and torch.equal(s, s_ref)
+    q, s = prefill._group_quant(x, 128, rows=rows + 3, group_major=True)
+    assert q.shape == (rows + 3, width) and s.shape == (width // 128, rows + 3)
+    assert torch.equal(q[:rows].view(torch.uint8), q_ref.view(torch.uint8)) and torch.equal(s.t()[:rows], s_ref)
 
     h1 = (torch.randn(rows, 2 * width, device="cuda") * 6).to(torch.bfloat16)
     h2 = torch.empty(rows, width, device="cuda", dtype=torch.bfloat16)

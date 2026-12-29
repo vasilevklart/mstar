@@ -307,7 +307,7 @@ def test_full_to_shared_threading_order(monkeypatch):
     trace = []
     layer = {}
 
-    def spy(self, selection, q_nope, q_pe, latent_layer, sm_scale, label="main"):
+    def spy(self, selection, q_nope, q_pe, latent_layer, sm_scale, label="main", return_lse=False):
         trace.append((layer["idx"], selection))
         return torch.zeros_like(q_nope)
 
@@ -430,7 +430,7 @@ def test_decode_past_topk_matches_an_independent_reference(monkeypatch):
             selected.append(n)
         return picks
 
-    def checked_attend(self, slots, q_nope, q_pe, latent_layer, sm_scale, label=None):
+    def checked_attend(self, slots, q_nope, q_pe, latent_layer, sm_scale, label=None, return_lse=False):
         out = attend(self, slots, q_nope, q_pe, latent_layer, sm_scale, label)
         ctx = self.current(label)
         n, page = ctx.host.pos[0] + 1, ctx.page_size

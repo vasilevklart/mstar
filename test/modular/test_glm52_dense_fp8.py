@@ -1,6 +1,7 @@
 """The ``dense_fp8`` kernels at one GLM-5.2 TP8 rank's shapes: each path (w8a16 FMA and dot,
-flashinfer and cuBLAS W8A8) against a float64 oracle under a rounding bound, graph replay and
-torch.compile."""
+flashinfer's and cuBLAS's W8A8 GEMMs) against a float64 oracle under a rounding bound, graph replay
+and torch.compile."""
+import subprocess
 import sys
 from pathlib import Path
 
@@ -22,6 +23,11 @@ SHAPES = {
     "shared_gu": (512, 6144, True), "shared_down": (6144, 256, False),
     "dense_gu": (3072, 6144, True), "dense_down": (6144, 1536, False),
 }
+
+
+# each W8A8 GEMM by the fp8_linear implementation that runs it
+W8A8 = ("flashinfer", "cublas", "flashinfer_cutlass", "flashinfer_trtllm")
+GROUPWISE = ("flashinfer_cutlass", "flashinfer_trtllm")
 
 
 def _random_fp8(rows, cols, gen, block=BLOCK):
@@ -91,6 +97,12 @@ def dense_fp8():
     return dense_fp8
 
 
+def _need(dense_fp8, impl):
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not dense_fp8._runs(impl, device):
+        pytest.skip(f"{impl}'s block-scaled fp8 GEMM is not available")
+
+
 @pytest.fixture(scope="module")
 def rank_weights(dense_fp8):
     gen = torch.Generator(device="cuda").manual_seed(0)
@@ -128,24 +140,124 @@ def test_w8a16_reads_an_e4m3_weight_as_its_uint8_view(dense_fp8, rank_weights, n
 
 
 @pytest.mark.parametrize("name", list(SHAPES))
-@pytest.mark.parametrize("path, tokens", [("fi", 3), ("fi", 8), ("fi", 33), ("fi", 300), ("cublas", 65),
-                                          ("cublas", 1025), ("cublas", 2048)])
-def test_w8a8_within_the_rounding_bound(dense_fp8, rank_weights, name, path, tokens):
+@pytest.mark.parametrize("impl", W8A8)
+@pytest.mark.parametrize("tokens", [3, 8, 33, 65, 300, 1025, 2048])
+def test_w8a8_within_the_rounding_bound(dense_fp8, rank_weights, name, impl, tokens):
     """W8A8: x rounded to e4m3 under its 128-group scale (2^-4 relative, or 2^-9 of the
     scale for subnormals, allowing a power-of-two rounded scale), then exact products; the
     fp8 MMA's partial sums get 2^-11 of sum |x w|; under glu the gate and up outputs round
     to bf16 before the SwiGLU."""
+    _need(dense_fp8, impl)
     q, s = rank_weights[name]
     n, k, glu = SHAPES[name]
-    device = torch.device("cuda", torch.cuda.current_device())
-    if not (dense_fp8._FI_OK if path == "fi" else dense_fp8._W8A8_OK).get(device):
-        pytest.skip(f"the {path} block-scaled fp8 GEMM is not available")
     gen = torch.Generator(device="cuda").manual_seed(tokens)
     x = _x(tokens, k, gen)
-    got = dense_fp8._fi(x, q, s, glu) if path == "fi" else dense_fp8._w8a8(x, q, s, BLOCK, glu)
+    got = dense_fp8._launch(impl, None, x, q, s, BLOCK, glu)
     ref, mag, amag, imag = _oracle(x, q, s, glu)
     bound = 2.0**-8 * (ref.abs() + imag) + 1.07 * amag + 2.0**-11 * mag + 1e-30
     assert got.shape == ref.shape and _worst(got, ref, bound) <= 1.0
+
+
+@pytest.mark.parametrize("name", list(SHAPES))
+@pytest.mark.parametrize("impl", GROUPWISE)
+def test_groupwise_gemms_multiply_the_quantized_x(dense_fp8, rank_weights, name, impl):
+    """Given x as quantized, the GEMM's fp8 products are exact and accumulate in fp32: every token
+    count to 48 (flashinfer's CUTLASS kernel for 17 to 32 tokens returns wrong rows), and counts
+    around its 128-token tiles."""
+    from mstar.utils.fused_moe.prefill import _group_quant
+
+    _need(dense_fp8, impl)
+    q, s = rank_weights[name]
+    n, k, glu = SHAPES[name]
+    # reused as the padding rows' memory: e4m3 NaNs
+    torch.full((64 << 20,), 0xFF, dtype=torch.uint8, device="cuda")
+    x = _x(300, k, torch.Generator(device="cuda").manual_seed(3))
+    a, a_scale = _group_quant(x, 128)
+    xq = a.double() * a_scale.double().repeat_interleave(128, 1)
+    ref, mag, _, imag = _oracle(xq, q, s, glu)
+    bound = 2.0**-8 * (ref.abs() + imag) + k * 2.0**-24 * mag + 1e-30
+    wrong = [m for m in (*range(1, 49), 127, 128, 129, 255, 257, 300)
+             if not _worst(dense_fp8._launch(impl, None, x[:m], q, s, BLOCK, glu), ref[:m], bound[:m]) <= 1.0]
+    assert not wrong
+
+
+@pytest.mark.parametrize("impl", ("w8a16", *W8A8))
+@pytest.mark.parametrize("name", ["q_b", "shared_gu"])
+def test_strided_and_unaligned_x_give_the_aligned_result(dense_fp8, rank_weights, monkeypatch, name, impl):
+    _need(dense_fp8, impl)
+    q, s = rank_weights[name]
+    n, k, glu = SHAPES[name]
+    x = _x(37, k, torch.Generator(device="cuda").manual_seed(4))
+    strided = torch.zeros(37, 2 * k, dtype=x.dtype, device="cuda")
+    strided[:, ::2] = x
+    unaligned = torch.zeros(37 * k + 1, dtype=x.dtype, device="cuda")[1:].view(37, k)
+    unaligned.copy_(x)
+    monkeypatch.setattr(dense_fp8, "_choose", lambda *args: (impl, None))
+    want = dense_fp8.linear(x, q, s, BLOCK, glu)
+    assert torch.equal(dense_fp8.linear(strided[:, ::2], q, s, BLOCK, glu), want)
+    assert torch.equal(dense_fp8.linear(unaligned, q, s, BLOCK, glu), want)
+
+
+@pytest.mark.parametrize("impl", GROUPWISE)
+@pytest.mark.parametrize("name", ["qkv_a", "shared_gu", "shared_down"])
+@pytest.mark.parametrize("tokens", [3, 22, 130, 1025])
+def test_groupwise_replay_follows_its_inputs(dense_fp8, rank_weights, name, impl, tokens):
+    _need(dense_fp8, impl)
+    q, s = rank_weights[name]
+    q, s, glu = q.clone(), s.clone(), SHAPES[name][2]
+    gen = torch.Generator(device="cuda").manual_seed(tokens)
+    x = _x(tokens, q.shape[1], gen)
+
+    def run():
+        return dense_fp8._launch(impl, None, x, q, s, BLOCK, glu)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    for _ in range(3):
+        x.copy_(_x(tokens, q.shape[1], gen))
+        s.mul_(1.25)
+        q.copy_(q.roll(1, 0))
+        graph.replay()
+        assert torch.equal(out, run())
+
+
+CAPTURE_AFTER_RESERVE = """
+import sys
+import torch
+from mstar.utils import dense_fp8
+from mstar.utils.fused_moe.prefill import _group_quant
+
+impl = sys.argv[1]
+dense_fp8.reserve("cuda")
+if not dense_fp8._runs(impl, torch.device("cuda", 0)):
+    sys.exit(77)
+torch.manual_seed(0)
+for n, k in ((2624, 6144), (6144, 2048), (6144, 256), (8192, 256)):
+    q = torch.randint(0, 0x70, (n, k), dtype=torch.uint8, device="cuda")
+    s = torch.rand(-(-n // 128), k // 128, device="cuda") * 1e-3
+    x = torch.randn(40, k, device="cuda").bfloat16()
+    for rows, group_major in ((None, True), (40, False)):  # Triton's kernels compile at their first launch
+        _group_quant(x, 128, rows=rows, group_major=group_major)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+        out = dense_fp8._launch(impl, None, x, q, s, (128, 128), False)
+    x.normal_()
+    graph.replay()
+    assert torch.equal(out, dense_fp8._launch(impl, None, x, q, s, (128, 128), False)), (n, k)
+"""
+
+
+@pytest.mark.parametrize("impl", GROUPWISE)
+def test_reserve_loads_every_groupwise_kernel_a_capture_launches(impl):
+    """In a new process, a GEMM's first launch after ``reserve`` is inside a capture."""
+    root = Path(__file__).resolve().parents[2]
+    done = subprocess.run([sys.executable, "-c", CAPTURE_AFTER_RESERVE, impl], cwd=root,
+                          capture_output=True, text=True, timeout=600, check=False)
+    if done.returncode == 77:
+        pytest.skip(f"{impl}'s block-scaled fp8 GEMM is not available")
+    assert done.returncode == 0, done.stderr[-3000:]
 
 
 def test_graph_replay_is_bitwise_and_leaves_the_counters_at_zero(dense_fp8, rank_weights):

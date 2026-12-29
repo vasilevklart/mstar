@@ -13,7 +13,15 @@ from mstar.model.components.fp8_formats import FP8_BLOCK
 from mstar.model.components.quant_linear import QuantLinear
 from mstar.platforms import CudaPlatform, RocmPlatform
 from mstar.utils import dense_fp8
-from mstar.utils.fp8_block import FP8_DTYPE, dequantize_fp8_block_weight, quantize_fp8_block_weight
+from mstar.utils.fp8_block import (
+    E8M0_DTYPE,
+    FP8_DTYPE,
+    Fp8BlockQuantConfig,
+    Mxfp8QuantConfig,
+    dequant_fp8_block_stream,
+    dequantize_fp8_block_weight,
+    quantize_fp8_block_weight,
+)
 
 
 def _weight(rows=256, cols=384, seed=0):
@@ -111,3 +119,77 @@ def test_quantizing_a_weight_reserves_the_kernels_counters_on_its_device(monkeyp
     monkeypatch.setattr(dense_fp8, "reserve", reserved.append)
     QuantLinear.from_linear(nn.Linear(256, 128, dtype=torch.bfloat16), FP8_BLOCK)
     assert reserved == [torch.device("cpu")]
+
+
+# -- a checkpoint's weights and scales, dequantized as they stream in -------------------------------
+
+BLOCK_FP8, MXFP8 = Fp8BlockQuantConfig(weight_block_size=(4, 4)), Mxfp8QuantConfig()
+
+
+def _stored(quant) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """An e4m3 weight, its scales in the dtype ``quant``'s checkpoint holds them in, and the bf16 weight they stand for,
+    worked out here an element at a time."""
+    g = torch.Generator().manual_seed(3)
+    weight = (torch.randn(8, 64, generator=g) * 40).to(FP8_DTYPE)
+    if quant is MXFP8:
+        scales = torch.randint(110, 135, (8, 2), generator=g, dtype=torch.uint8)
+        factors = 2.0 ** (scales.float() - 127)
+    else:
+        scales = factors = torch.rand(2, 16, generator=g) + 0.1
+    (rows, cols), values = quant.weight_block_size, weight.float()
+    want = torch.tensor([[float(values[i, j] * factors[i // rows, j // cols]) for j in range(64)] for i in range(8)])
+    return weight, scales, want.to(torch.bfloat16)
+
+
+def _streamed(quant, *tensors: tuple[str, torch.Tensor], keep=None) -> dict[str, torch.Tensor]:
+    return dict(dequant_fp8_block_stream(iter(tensors), quant, keep_fp8=keep))
+
+
+@pytest.mark.parametrize("scales_first", [False, True])
+@pytest.mark.parametrize("held", [FP8_DTYPE, torch.uint8], ids=["e4m3", "bytes"])
+@pytest.mark.parametrize("quant", [BLOCK_FP8, MXFP8], ids=["fp8", "mxfp8"])
+def test_a_weight_in_e4m3_or_its_bytes_meets_its_scales(quant, held, scales_first):
+    weight, scales, want = _stored(quant)
+    pair = [("a.weight", weight.view(held)), ("a.weight_scale_inv", scales)]
+    out = _streamed(quant, *(reversed(pair) if scales_first else pair))
+    assert out.keys() == {"a.weight"} and torch.equal(out["a.weight"], want)
+
+
+def test_mxfp8_scales_are_read_from_bytes_or_native_ue8m0():
+    weight, scales, want = _stored(MXFP8)
+    out = _streamed(MXFP8, ("a.weight", weight), ("a.weight_scale_inv", scales.view(E8M0_DTYPE)))
+    assert torch.equal(out["a.weight"], want)
+
+
+@pytest.mark.parametrize("held", [FP8_DTYPE, torch.uint8, torch.float8_e5m2, torch.int8], ids=str)
+@pytest.mark.parametrize("quant", [BLOCK_FP8, MXFP8], ids=["fp8", "mxfp8"])
+def test_a_one_byte_weight_without_its_scales_is_refused(quant, held):
+    """Passed on, a plain linear's loader would copy the bytes as numbers."""
+    with pytest.raises(ValueError, match=r"unpaired quantized tensors.*'a': \['\.weight'\]"):
+        _streamed(quant, ("a.weight", _stored(quant)[0].view(held)), ("b.weight", torch.ones(2, 2)))
+
+
+@pytest.mark.parametrize("quant, change, error, message", [
+    (BLOCK_FP8, lambda w, s: (w, s[:, :-1]), ValueError, "does not match weight"),
+    (BLOCK_FP8, lambda w, s: (w, s.to(torch.uint8)), TypeError, "a.weight_scale_inv is torch.uint8"),
+    (BLOCK_FP8, lambda w, s: (w, s.to(torch.uint8).view(E8M0_DTYPE)), TypeError, "is torch.float8_e8m0fnu"),
+    (MXFP8, lambda w, s: (w, s[:-1]), ValueError, "does not match weight"),
+    (MXFP8, lambda w, s: (w, s.view(FP8_DTYPE)), TypeError, "a.weight_scale_inv is torch.float8_e4m3fn"),
+    (MXFP8, lambda w, s: (w, 2.0 ** (s.float() - 127)), TypeError, "a.weight_scale_inv is torch.float32"),
+    (MXFP8, lambda w, s: (w, s.float()), TypeError, "a.weight_scale_inv is torch.float32"),
+    (MXFP8, lambda w, s: (w, s.long()), TypeError, "a.weight_scale_inv is torch.int64"),
+    (MXFP8, lambda w, s: (w.view(torch.float8_e5m2), s), TypeError, "a.weight is torch.float8_e5m2"),
+], ids=["fp8-shape", "fp8-byte-scales", "fp8-ue8m0-scales", "mxfp8-shape", "mxfp8-e4m3-scales", "mxfp8-fp32-scales",
+        "mxfp8-scales-cast-to-fp32", "mxfp8-int64-scales", "e5m2-weight"])
+def test_a_pair_the_format_does_not_store_is_refused(quant, change, error, message):
+    weight, scales = change(*_stored(quant)[:2])
+    with pytest.raises(error, match=message):
+        _streamed(quant, ("a.weight", weight), ("a.weight_scale_inv", scales))
+
+
+@pytest.mark.parametrize("held", [FP8_DTYPE, torch.uint8], ids=["e4m3", "bytes"])
+def test_a_kept_pair_goes_on_as_it_is(held):
+    weight, scales, _ = _stored(MXFP8)
+    out = _streamed(MXFP8, ("a.weight", weight.view(held)), ("a.weight_scale_inv", scales), keep=lambda base: True)
+    assert out["a.weight"].dtype == held and torch.equal(out["a.weight"].view(torch.uint8), weight.view(torch.uint8))
+    assert out["a.weight_scale_inv"] is scales

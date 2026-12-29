@@ -5,9 +5,10 @@ Decode batches meet the weights as bf16 (w8a16): a few tokens as fp32 FMAs on we
 in registers (fused_moe.decode's per-pair GEMV), more as a bf16 ``tl.dot`` per scale block
 (e4m3 to bf16 is exact). The last program of an output tile sums its split-K partials in split
 order, so the result does not depend on scheduling. Larger batches quantize x to e4m3 per 128
-columns (W8A8): flashinfer's SM90 block-scale GEMM, then cuBLAS's.
+columns (W8A8): on SM90 flashinfer's block-scale GEMM, then cuBLAS's; on SM100 and SM103
+flashinfer's groupwise GEMM, from CUTLASS or TRT-LLM.
 
-Which of the three runs is the kernel registry's ``fp8_linear`` op: a GPU's table row for the
+Which of them runs is the kernel registry's ``fp8_linear`` op: a GPU's table row for the
 shape and token count where it has one (``mstar/kernels/tables/fp8_linear/``) and the GPU can run
 it, else the built-in rule in ``_builtin``.
 
@@ -23,7 +24,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from mstar.kernels import Impl, KernelOp, register
+from mstar.kernels import Impl, KernelOp, Tolerance, register
 from mstar.kernels.registry import on_reset, row_bounds
 from mstar.platforms import current_platform
 from mstar.utils.fp8_block import FP8_DTYPE
@@ -31,16 +32,20 @@ from mstar.utils.fp8_block import FP8_DTYPE
 logger = logging.getLogger(__name__)
 
 # The built-in rule: tokens up to which w8a16 is the fastest (H100); the shared expert's small
-# GEMMs keep it longer. Above, flashinfer's GEMM up to _FI_MAX_TOKENS, cuBLAS's beyond. A GPU
-# where that differs has its rows in the fp8_linear table.
+# GEMMs keep it longer. Above, flashinfer's SM90 GEMM up to _FI_MAX_TOKENS and cuBLAS's beyond,
+# or its CUTLASS one on SM100 and SM103. A GPU where that differs has its rows in the fp8_linear
+# table.
 _W8A16_MAX_TOKENS = 32
 _W8A16_MAX_TOKENS_BY_SHAPE = {(256, 6144, True): 128, (6144, 256, False): 128}
 _FI_MAX_TOKENS = 512
+_CUTLASS_MIN_TOKENS = 36  # what `_fi_cutlass` pads a smaller batch to
 # block-scaled fp8 in torch's scaled_mm (1x128 activations, 128x128 weights), probed per device:
 # the API exists from torch 2.10 but raises off SM90 or on a cuBLASLt before 12.9 (cu128 builds)
 _W8A8_API = hasattr(F, "scaled_mm") and hasattr(F, "ScalingType")
 _W8A8_OK: dict[torch.device, bool] = {}
 _FI_OK: dict[torch.device, bool] = {}
+_FI_CUTLASS_OK: dict[torch.device, bool] = {}
+_FI_TRTLLM_OK: dict[torch.device, bool] = {}
 # Split-K arrival counters, one per output tile; every launch leaves them at zero.
 _COUNTERS: dict[torch.device, torch.Tensor] = {}
 _MAX_TILES = 4096
@@ -60,6 +65,22 @@ def _cublas_unavailable(target) -> str | None:
     return None if _W8A8_OK.get(target.device) else "cuBLAS's block-scaled GEMM does not run here"
 
 
+def _fi_cutlass_unavailable(target) -> str | None:
+    return _groupwise_unavailable(target, _FI_CUTLASS_OK, 128)
+
+
+def _fi_trtllm_unavailable(target) -> str | None:
+    return _groupwise_unavailable(target, _FI_TRTLLM_OK, 256)
+
+
+def _groupwise_unavailable(target, ok, k_step) -> str | None:
+    reserve(target.device)
+    if not ok.get(target.device):
+        return "flashinfer's SM100 groupwise GEMM does not run here"
+    n, k = target.shape["N"], target.shape["K"]
+    return None if _groupwise_fits(n, k, k_step) else f"it takes N in 8s and K in {k_step}s, not {n} x {k}"
+
+
 def cublas_unavailable(device: torch.device) -> str | None:
     """Why cuBLAS's block-scaled GEMM, which takes every GEMM above ``_FI_MAX_TOKENS`` tokens, doesn't run on
     ``device``, as its probe found. None where it runs. Unlike `reserve` it allocates no split-K counters."""
@@ -70,14 +91,22 @@ def cublas_unavailable(device: torch.device) -> str | None:
     return None if _w8a8_ok(device) else "cuBLAS's block-scaled GEMM does not run here"
 
 
+# x's e4m3 rounding, 2^-4 of a value at most, is most of a W8A8 output's error
+_W8A8_TOLERANCE = Tolerance(2**-4)
 FP8_LINEAR = register(KernelOp(
     name="fp8_linear", shape=("N", "K", "glu"), bucket="M",
     impls=(
-        Impl("w8a16", _w8a16_unavailable,
+        Impl("w8a16", _w8a16_unavailable, tolerance=Tolerance(2**-7),
              doc="the Triton kernel here; its config is the tile (DOT, BN, BK, SPLIT, STAGES, num_warps[, TB]), "
                  "none for the built-in tile of the token count"),
-        Impl("flashinfer", _fi_unavailable, doc="flashinfer's SM90 block-scale GEMM, x quantized per 128 columns"),
-        Impl("cublas", _cublas_unavailable, doc="cuBLAS's block-scaled GEMM, x quantized per 128 columns"),
+        Impl("flashinfer", _fi_unavailable, _W8A8_TOLERANCE,
+             doc="flashinfer's SM90 block-scale GEMM, x quantized per 128 columns"),
+        Impl("cublas", _cublas_unavailable, _W8A8_TOLERANCE,
+             doc="cuBLAS's block-scaled GEMM, x quantized per 128 columns"),
+        Impl("flashinfer_cutlass", _fi_cutlass_unavailable, _W8A8_TOLERANCE,
+             doc="flashinfer's SM100 / SM103 CUTLASS groupwise GEMM, x quantized per 128 columns"),
+        Impl("flashinfer_trtllm", _fi_trtllm_unavailable, _W8A8_TOLERANCE,
+             doc="flashinfer's SM100 / SM103 TRT-LLM groupwise GEMM, x quantized per 128 columns"),
     ),
     doc="a block-fp8 (128 x 128 scales) dense linear: N outputs (per half with glu), K inputs, glu 1 for "
         "a [gate; up] weight's SwiGLU; rows by token count",
@@ -266,11 +295,17 @@ def _w8a16_kernel(x, w, s, out, part, cnt, M, N_OUT,
 
 def reserve(device: torch.device | str) -> None:
     """Allocate the split-K counters for ``device`` and probe flashinfer's and cuBLAS's GEMMs
-    there (which loads them), outside any graph capture."""
+    there (which builds and loads them), outside any graph capture. A probe that fails, its query
+    of the GPU too, rules out its GEMM and raises nothing: a tensor-parallel rank finalizes its
+    weights here, and its peers go on to the next collective."""
     device = _resolved(device)
     if device.type == "cuda" and device not in _COUNTERS:
         _COUNTERS[device] = torch.zeros(_MAX_TILES, dtype=torch.int32, device=device)
         _FI_OK[device] = _probe_fi(device)
+        _FI_CUTLASS_OK[device] = _probe_groupwise(device, _fi_cutlass, ((128, 128),))
+        # one (N, K) for each kernel TRT-LLM picks from
+        _FI_TRTLLM_OK[device] = _probe_groupwise(
+            device, _fi_trtllm, ((256, 256), (1024, 256), (8192, 256), (20480, 1024)))
         _w8a8_ok(device)
 
 
@@ -298,16 +333,17 @@ def _probe_w8a8(device: torch.device) -> bool:
               torch.ones(1, 1, device=device), (128, 128), False)
         return True
     except Exception as exc:  # noqa: BLE001 - NotImplementedError off SM90 / old cuBLASLt
-        logger.warning("cuBLAS block-scaled fp8 GEMM unavailable (%r); dense fp8 above %d "
-                       "tokens takes the w8a16 kernel", exc, _FI_MAX_TOKENS)
+        if not _FI_CUTLASS_OK.get(device):
+            logger.warning("cuBLAS block-scaled fp8 GEMM unavailable (%r); dense fp8 above %d "
+                           "tokens takes the w8a16 kernel", exc, _FI_MAX_TOKENS)
         return False
 
 
 def _probe_fi(device: torch.device) -> bool:
     """flashinfer's SM90 block-scale GEMM runs here (and is loaded before any capture)."""
-    if current_platform.cuda_capability(device) != (9, 0):
-        return False
     try:
+        if current_platform.cuda_capability(device) != (9, 0):
+            return False
         from flashinfer.gemm import fp8_blockscale_gemm_sm90
 
         w = torch.zeros(128, 128, dtype=FP8_DTYPE, device=device)
@@ -317,6 +353,22 @@ def _probe_fi(device: torch.device) -> bool:
     except Exception as exc:  # noqa: BLE001 - not built for this GPU / version, or its JIT build failed
         logger.warning("flashinfer block-scaled fp8 GEMM unavailable (%r); dense fp8 up to %d tokens takes "
                        "cuBLAS's or the w8a16 kernel", exc, _FI_MAX_TOKENS)
+        return False
+
+
+def _probe_groupwise(device: torch.device, gemm, shapes) -> bool:
+    """``gemm``, one of flashinfer's SM100 groupwise GEMMs, runs here (and is loaded before any
+    capture: a kernel loads at its first launch, and the weights ``shapes`` (N, K) launch them all)."""
+    try:
+        if current_platform.cuda_capability(device) not in ((10, 0), (10, 3)):
+            return False
+        for n, k in shapes:
+            gemm(torch.zeros(4, k, dtype=torch.bfloat16, device=device),
+                 torch.zeros(n, k, dtype=FP8_DTYPE, device=device),
+                 torch.ones(n // 128, k // 128, device=device), False)
+        return True
+    except Exception as exc:  # noqa: BLE001 - no compiler, no cubins, another flashinfer, or a failed driver query
+        logger.warning("%s: flashinfer's groupwise fp8 GEMM unavailable (%r)", gemm.__name__, exc)
         return False
 
 
@@ -386,6 +438,11 @@ def _w8a16_tiles(M: int, N: int, K: int, glu: bool, block_size=(128, 128)) -> di
     return dict(DOT=dot, BN=bn, BK=bk, SPLIT=split, STAGES=3, num_warps=4)
 
 
+def _token_tile(m: int) -> int:
+    """The dot tile's tokens, where its config names none."""
+    return min(64, max(16, triton.next_power_of_2(m)))
+
+
 def _w8a16(x, w, s, block_size, glu, cfg=None):
     M, K = x.shape
     N = w.shape[0] // 2 if glu else w.shape[0]
@@ -395,8 +452,8 @@ def _w8a16(x, w, s, block_size, glu, cfg=None):
     sb = min(bk, bi)  # each dot stays inside one scale block
     assert bk % sb == 0 and bi % sb == 0 and K % (split * bk) == 0 and bo % bn == 0
     assert not glu or N % bn == 0
-    if dot:  # token tiles of up to 64
-        tb = cfg.pop("TB", min(64, max(16, triton.next_power_of_2(M))))
+    if dot:
+        tb = cfg.pop("TB", None) or _token_tile(M)
     else:  # the FMA tile keeps one accumulator per token: up to 4
         tb = triton.next_power_of_2(M)
         assert tb <= 4 and (bk % bi == 0 or bi % bk == 0)
@@ -422,7 +479,6 @@ def _w8a8(x, w, s, block_size, glu):
     (fused_moe.prefill's kernel), the weight's 128 x 128 scales as they are. cuBLAS wants the
     activation scales token-major with the token count a multiple of 4 (x is zero-padded) and
     the weight's K blocks padded to a multiple of 4."""
-    from mstar.utils.fused_moe.kernels import act_and_mul_triton
     from mstar.utils.fused_moe.prefill import _group_quant
 
     M, K = x.shape
@@ -433,25 +489,64 @@ def _w8a8(x, w, s, block_size, glu):
     h = F.scaled_mm(a, w.view(FP8_DTYPE).t(), a_scale.t().contiguous().t(),
                     F.ScalingType.BlockWise1x128, s.t(), F.ScalingType.BlockWise128x128,
                     output_dtype=x.dtype)[:M]
-    if not glu:
-        return h
-    out = torch.empty(M, h.shape[1] // 2, dtype=x.dtype, device=x.device)
-    act_and_mul_triton(h, out, activation="silu")
-    return out
+    return _swiglu(h) if glu else h
 
 
 def _fi(x, w, s, glu):
     """flashinfer's SM90 block-scale GEMM; it group-quantizes x per 128 columns itself."""
     from flashinfer.gemm import fp8_blockscale_gemm_sm90
 
+    h = fp8_blockscale_gemm_sm90(x, w.view(FP8_DTYPE), None, s)
+    return _swiglu(h) if glu else h
+
+
+def _fi_cutlass(x, w, s, glu):
+    """flashinfer's groupwise GEMM from CUTLASS, both operands' scales K-major. It wants the token
+    count a multiple of 4, and its kernel for 32 tokens and fewer returns wrong rows from 17 up under
+    K-major scales (0.7.6): x's quantized rows are padded past both, uninitialized, and dropped."""
+    from flashinfer.gemm import gemm_fp8_nt_groupwise
+
+    from mstar.utils.fused_moe.prefill import _group_quant
+
+    a, a_scale = _group_quant(x, 128, rows=max(_CUTLASS_MIN_TOKENS, triton.cdiv(x.shape[0], 4) * 4))
+    h = gemm_fp8_nt_groupwise(a, w.view(FP8_DTYPE), a_scale, s, scale_major_mode="K")[:x.shape[0]]
+    return _swiglu(h) if glu else h
+
+
+def _fi_trtllm(x, w, s, glu):
+    """flashinfer's groupwise GEMM from TRT-LLM. It reads x's scales token-first and the weight's
+    K-first, passed as the ``(M, K / 128)`` and ``(K / 128, N / 128)`` views it documents."""
+    from flashinfer.gemm import gemm_fp8_nt_groupwise
+
+    from mstar.utils.fused_moe.prefill import _group_quant
+
+    a, a_scale = _group_quant(x, 128, group_major=True)
+    h = gemm_fp8_nt_groupwise(a, w.view(FP8_DTYPE), a_scale.t(), s.t(), backend="trtllm")
+    return _swiglu(h) if glu else h
+
+
+def _swiglu(h):
+    """``silu(gate) * up`` of ``h (M, 2 N)``, gate first."""
     from mstar.utils.fused_moe.kernels import act_and_mul_triton
 
-    h = fp8_blockscale_gemm_sm90(x, w.view(FP8_DTYPE), None, s)
-    if not glu:
-        return h
-    out = torch.empty(h.shape[0], h.shape[1] // 2, dtype=x.dtype, device=x.device)
+    out = torch.empty(h.shape[0], h.shape[1] // 2, dtype=h.dtype, device=h.device)
     act_and_mul_triton(h, out, activation="silu")
     return out
+
+
+def _groupwise_fits(n: int, k: int, k_step: int = 128) -> bool:
+    """Whether flashinfer's groupwise GEMMs take the shape: they step K by whole tiles, and TMA strides
+    their bf16 output rows in 16 bytes."""
+    return n % 8 == 0 and k % k_step == 0
+
+
+def _runs(impl: str, device: torch.device) -> bool:
+    """Whether ``impl``'s probe passed on ``device``."""
+    if impl == "w8a16":
+        return True
+    ok = {"flashinfer": _FI_OK, "cublas": _W8A8_OK, "flashinfer_cutlass": _FI_CUTLASS_OK,
+          "flashinfer_trtllm": _FI_TRTLLM_OK}[impl]
+    return bool(ok.get(device))
 
 
 def _table_rows(device: torch.device, n: int, k: int, glu: bool):
@@ -464,13 +559,15 @@ def _table_rows(device: torch.device, n: int, k: int, glu: bool):
 
 
 def _builtin(device: torch.device, n: int, k: int, glu: bool, m: int) -> str:
-    """GLM-5.2's dispatch on any GPU: w8a16 up to its token limit, flashinfer to _FI_MAX_TOKENS
-    where it runs, then cuBLAS where it runs, else w8a16."""
+    """GLM-5.2's dispatch on any GPU: w8a16 up to its token limit, flashinfer's SM90 GEMM to
+    _FI_MAX_TOKENS where it runs, then cuBLAS or flashinfer's CUTLASS GEMM where it runs, else w8a16."""
     if m <= _W8A16_MAX_TOKENS_BY_SHAPE.get((n, k, glu), _W8A16_MAX_TOKENS):
         return "w8a16"
     if m <= _FI_MAX_TOKENS and _FI_OK.get(device):
         return "flashinfer"
-    return "cublas" if _W8A8_OK.get(device) else "w8a16"
+    if _W8A8_OK.get(device):
+        return "cublas"
+    return "flashinfer_cutlass" if _FI_CUTLASS_OK.get(device) and _groupwise_fits(n, k) else "w8a16"
 
 
 def _choose(device: torch.device, n: int, k: int, glu: bool, m: int, block_size=(128, 128)):
@@ -483,8 +580,7 @@ def _choose(device: torch.device, n: int, k: int, glu: bool, m: int, block_size=
     if rows is not None:
         bounds, choices = rows
         choice = choices[bisect.bisect_left(bounds, m)]
-        if (choice.impl == "w8a16" or (choice.impl == "flashinfer" and _FI_OK.get(device))
-                or (choice.impl == "cublas" and _W8A8_OK.get(device))):
+        if _runs(choice.impl, device):
             return choice.impl, choice.config
     return _builtin(device, n, k, glu, m), None
 
@@ -498,10 +594,18 @@ def _linear(x, w, s, block_size, glu):
     if M == 0:
         return x.new_empty(0, N)
     impl, config = _choose(x.device, N, K, glu, M, block_size)
+    return _launch(impl, config, x, w, s, block_size, glu)
+
+
+def _launch(impl, config, x, w, s, block_size, glu):
     if impl == "flashinfer":
         return _fi(x, w, s, glu)
     if impl == "cublas":
         return _w8a8(x, w, s, block_size, glu)
+    if impl == "flashinfer_cutlass":
+        return _fi_cutlass(x, w, s, glu)
+    if impl == "flashinfer_trtllm":
+        return _fi_trtllm(x, w, s, glu)
     return _w8a16(x, w, s, block_size, glu, config)
 
 

@@ -16,7 +16,7 @@ import torch
 
 from mstar.engine.resources.kv import cache as kv_cache
 from mstar.engine.resources.kv.cache import KVCache
-from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
+from mstar.engine.resources.kv.config import AuxPlanes, KVLayout, PagedKVConfig
 from mstar.engine.resources.kv.format import Fp8KV, KVFormatName, KVQuant, PlainKV
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.engine.state import Array, ArrayStep, Attend, Causal, KVEntry, Read
@@ -24,6 +24,7 @@ from mstar.engine.state.adapters import StateSetup, _resolve, build_handle
 from mstar.engine.state.state_op import bind_state_ops
 from mstar.model.components.qwen3_lm import qk_norm_rope_attend
 from mstar.platforms import current_platform
+from mstar.utils.quant_fp8 import to_e4m3
 
 requires_fp8_cuda = pytest.mark.skipif(
     not torch.cuda.is_available() or not current_platform.has_cuda_capability(8, 9),
@@ -125,6 +126,48 @@ def test_the_triton_scatter_stores_exactly_the_bytes_fp8kv_quantize_gives(heads,
     expected_k, expected_v = _quantized_bytes(fmt, k, v, 1)
     assert torch.equal(stored_k, expected_k), f"{int((stored_k != expected_k).sum())} K bytes differ from the rule"
     assert torch.equal(stored_v, expected_v), f"{int((stored_v != expected_v).sum())} V bytes differ from the rule"
+
+
+def _latents(device: str) -> tuple[KVCache, torch.Tensor]:
+    """An fp8 pool of latents beside a bf16 plane, and latents that reach every edge of e4m3."""
+    cfg = PagedKVConfig(num_layers=LAYERS, num_kv_heads=1, head_dim=96, max_seq_len=64, max_num_pages=PAGES,
+                        page_size=PAGE, layout=KVLayout.MLA, kv_lora_rank=96, qk_rope_head_dim=0,
+                        aux_planes={"keys": AuxPlanes(num_layers=LAYERS, width=12)})
+    cache = KVCache(cfg, torch.device(device), aux_dtype=torch.bfloat16, format=Fp8KV(
+        KVQuant.unit(KVFormatName.FP8_E4M3FN, LAYERS, 1), 1, 0, torch.device(device)))
+    return cache, _edges(17, 1, 96)[:, 0].to(device)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_fp8_cuda)])
+def test_a_latent_pool_stores_exactly_the_bytes_fp8kv_quantize_gives(device, monkeypatch):
+    launches, kernel = [], kv_cache._latent_scatter_quant_kernel
+
+    class Spy:
+        def __getitem__(self, grid):
+            launches.append(grid)
+            return kernel[grid]
+
+    monkeypatch.setattr(kv_cache, "_latent_scatter_quant_kernel", Spy())
+    cache, latents = _latents(device)
+    page, slot = _slots(17, device)
+    cache.write_tokens(1, latents, None, page, slot)
+    assert launches == ([(17,)] if device == "cuda" else [])
+    want, _ = cache.format.quantize(latents[:, None], latents[:, None], 1)
+    assert torch.equal(cache.layer_view(1).view(torch.uint8)[page, slot].cpu(), want[:, 0].view(torch.uint8).cpu())
+    assert int(cache.tensor[0].view(torch.uint8).count_nonzero()) == 0, "the write reached another layer"
+    # the plane beside them holds what it is given
+    assert cache.aux["keys"].dtype == torch.bfloat16
+    cache.write_aux("keys", 1, latents[:, :12], page, slot)
+    torch.testing.assert_close(cache.aux_view("keys", 1)[page, slot], latents[:, :12], equal_nan=True, rtol=0, atol=0)
+
+
+@requires_fp8_cuda
+def test_the_cast_s_kernel_gives_the_clamped_cast_s_bytes():
+    x = _edges(37, 3, 1001).cuda()
+    want = x.float().clamp(-448, 448).to(torch.float8_e4m3fn)
+    assert torch.equal(to_e4m3(x).view(torch.uint8), want.view(torch.uint8))
+    turned = x.transpose(0, 1)  # not contiguous: torch's own ops
+    assert torch.equal(to_e4m3(turned).view(torch.uint8), want.transpose(0, 1).view(torch.uint8))
 
 
 def test_a_pool_of_full_and_sliding_layers_stores_each_layer_with_its_own_scales():

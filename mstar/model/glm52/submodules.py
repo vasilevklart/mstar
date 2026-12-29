@@ -15,7 +15,6 @@ from mstar.engine.accelerator_graph_config import (
     AcceleratorGraphConfig,
     BatchedAcceleratorGraphConfig,
     PackedAcceleratorGraphConfig,
-    distribute_tokens,
 )
 from mstar.engine.engine import ExecutingBatch
 from mstar.engine.state import (
@@ -68,9 +67,9 @@ class _Count(NamedTuple):
     ignore_eos: int
 
 
-class _PackedPrefillConfig(PackedAcceleratorGraphConfig):
-    """Packed prefill capture without the buckets whose capture rows would pass the context
-    limit: ``distribute_tokens`` gives row 0 the remainder, and such a capture fails."""
+class PackedPrefillConfig(PackedAcceleratorGraphConfig):
+    """Packed prompt capture without the buckets whose longest capture row (``token_layout``)
+    would pass the context limit: such a capture fails."""
 
     def __init__(self, *, max_row_tokens: int, **kwargs):
         super().__init__(**kwargs)
@@ -78,10 +77,79 @@ class _PackedPrefillConfig(PackedAcceleratorGraphConfig):
 
     def get_total_tokens(self, bs: int) -> list[int]:
         return [n for n in super().get_total_tokens(bs)
-                if distribute_tokens(n // self.total_tokens_multiplier, bs)[0] <= self.max_row_tokens]
+                if max(self.token_layout(n // self.total_tokens_multiplier, bs)) <= self.max_row_tokens]
 
 
-class Glm52LLMSubmodule(ARNodeSubmodule):
+class FusedMoeNode:
+    """Mixin of an LLM node over MoE blocks (`Glm52SparseMoeBlock` or a model's own), with its ``language_model`` and
+    ``config``: whether the blocks can be captured, the captures' compile flags, and the parameter dtypes the loader
+    fixed.
+
+    A block says whether a CUDA graph can capture its forward in its ``capturable`` property, read once the weights
+    have loaded. The layers of one model may differ, so the node asks every one."""
+
+    def _moe_capture_blocked(self, tp_world_size: int) -> bool:
+        """Whether any MoE block can't be captured; warns once, since every step then runs eager."""
+        lm = getattr(self, "language_model", None)
+        blocks = [
+            (name, module) for name, module in (lm.named_modules() if lm is not None else ())
+            if hasattr(type(module), "capturable")
+        ]
+        if blocks:
+            stuck = [f"{name} ({type(module).__name__})" for name, module in blocks if not module.capturable]
+        elif (
+            getattr(self.config, "quantization_config", None) is not None
+            and getattr(self.config, "moe_fp8_resident", False)
+        ):
+            stuck = ["<no fused MoE block resolved>"]
+        else:
+            stuck = []
+        blocked = bool(stuck)
+        if tp_world_size > 1:
+            comm = next(
+                (getattr(m, "comm_group", None) for _, m in blocks if getattr(m, "comm_group", None) is not None),
+                None,
+            )
+            if comm is not None and comm.world_size > 1 and comm.cpu_group is not None:
+                blocked = bool(comm.agree([int(blocked)], torch.distributed.ReduceOp.MAX)[0])
+        # getattr: some tests build submodules that never ran __init__
+        if blocked and not getattr(self, "_capture_block_warned", False):
+            self._capture_block_warned = True
+            logger.warning(
+                "%s: %d MoE blocks run a dispatch CUDA graphs can't capture (first: %s); no graphs are registered "
+                "and decode runs eager, which is far slower. kernels: auto serves the fused kernels, which capture, "
+                "where they run.",
+                type(self).__name__, len(stuck), stuck[0] if stuck else "<blocked on another TP rank>",
+            )
+        return blocked
+
+    def _compile_flags(self) -> dict[str, Any]:
+        # "default" is torch.compile's own mode (cuBLAS GEMMs, no autotuning), the fastest here
+        return {"compile": self.config.graph_compile, "compile_mode": "default"}
+
+    def to(self, *args, **kwargs):
+        """Honor device moves; refuse post-load dtype casts (per-param dtypes
+        are fixed at load — fp32 block scales + router bias, uint8 fp8)."""
+        device, dtype, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
+        if dtype is not None:
+            logger.info(
+                "%s: ignoring post-load dtype cast to %s "
+                "(per-param dtypes are fixed at load; see restore_fp32_params).",
+                type(self).__name__, dtype,
+            )
+        if device is not None:
+            self.__dict__.pop("_device", None)
+            return super().to(device=device, non_blocking=non_blocking)
+        return self
+
+    def get_device(self) -> torch.device:
+        # cached: the base walks parameters() on every call
+        if "_device" not in self.__dict__:
+            self._device = super().get_device()
+        return self._device
+
+
+class Glm52LLMSubmodule(FusedMoeNode, ARNodeSubmodule):
     """Embed + 78 decoder layers + lm_head, one fat TP node."""
 
     def __init__(self, language_model: nn.Module, config: Glm52ModelConfig):
@@ -197,47 +265,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
 
     # ── capture configs ──
 
-    def _moe_resolved_fused(self) -> bool:
-        """True iff the loaded MoE blocks resolved to the fused fp8 kernel."""
-        from mstar.model.glm52.components.moe import Glm52SparseMoeBlock
-
-        lm = getattr(self, "language_model", None)
-        if lm is None:
-            return False
-        for module in lm.modules():
-            if isinstance(module, Glm52SparseMoeBlock):
-                return bool(getattr(module, "_use_fused", False))
-        return False
-
-    def _moe_capture_blocked(self, tp_world_size: int) -> bool:
-        """The reference MoE dispatch paths (.nonzero() / host loops) are not
-        stream-capturable; only the fused fp8 path is.
-        """
-        fp8_reference = (
-            self.config.quantization_config is not None
-            and self.config.moe_fp8_resident
-            and not self._moe_resolved_fused()
-        )
-        naive_tp = self.config.quantization_config is None and tp_world_size > 1
-        blocked = fp8_reference or naive_tp
-        # getattr: some tests build submodules that never ran __init__
-        if blocked and not getattr(self, "_capture_block_warned", False):
-            self._capture_block_warned = True
-            logger.warning(
-                "Glm52LLMSubmodule: %s; no CUDA graphs are registered and "
-                "decode runs eager, which is far slower. %s",
-                "the reference MoE dispatch is active" if fp8_reference
-                else "naive TP MoE dispatch is active",
-                "kernels: auto serves the capturable fused fp8 kernel where it "
-                "runs." if fp8_reference
-                else "Serve the fp8 checkpoint to get the fused kernel.",
-            )
-        return blocked
-
-    def _compile_flags(self) -> dict[str, Any]:
-        # "default" is torch.compile's own mode (cuBLAS GEMMs, no autotuning), the fastest here
-        return {"compile": self.config.graph_compile, "compile_mode": "default"}
-
     @property
     def disable_torch_compile(self) -> bool:
         # graph_compile covers the uncaptured steps too, which the engine compiles. An MTP
@@ -245,27 +272,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         # dsa_long_context those run eager, and the frame would key on each prompt's length
         return (self.config.mtp_num_draft_tokens > 0 or self.config.dsa_long_context
                 or not self.config.graph_compile)
-
-    def to(self, *args, **kwargs):
-        """Honor device moves; refuse post-load dtype casts (per-param dtypes
-        are fixed at load — fp32 block scales + router bias, uint8 fp8)."""
-        device, dtype, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
-        if dtype is not None:
-            logger.info(
-                "Glm52LLMSubmodule: ignoring post-load dtype cast to %s "
-                "(per-param dtypes are fixed at load; see restore_fp32_params).",
-                dtype,
-            )
-        if device is not None:
-            self.__dict__.pop("_device", None)
-            return super().to(device=device, non_blocking=non_blocking)
-        return self
-
-    def get_device(self) -> torch.device:
-        # cached: the base walks parameters() on every call
-        if "_device" not in self.__dict__:
-            self._device = super().get_device()
-        return self._device
 
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
@@ -287,7 +293,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
                 capture_batch_sizes=self.MTP_CAPTURE_BATCH_SIZES if self.mtp_k else None,
                 **flags,
             ),
-            _PackedPrefillConfig(
+            PackedPrefillConfig(
                 max_row_tokens=self._context_limit(),
                 capture_graph_walk="prefill",
                 capture_token_lengths=list(self.PREFILL_TOKEN_BUCKETS),

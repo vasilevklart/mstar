@@ -23,7 +23,7 @@ from typing import NamedTuple
 
 import torch
 
-from mstar.engine.resources.dsa import sparse_mla
+from mstar.engine.resources.dsa import sparse_mla, trtllm_mla
 from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, IndexRow
 from mstar.utils.h2d import PinnedStager
 
@@ -72,13 +72,14 @@ class DSAContext:
     kpool: int
     needs_selection: bool = True
     decode_rows: bool = False
-    sparse_plan: sparse_mla.SparseGraphPlan | sparse_mla.EagerSparsePlan | None = None
+    sparse_plan: sparse_mla.SparseGraphPlan | sparse_mla.EagerSparsePlan | trtllm_mla.TrtllmPlan | None = None
     # the resource's reused eager plans, which an eager step plans through
-    eager: sparse_mla.EagerSparsePlans | None = None
+    eager: sparse_mla.EagerSparsePlans | trtllm_mla.TrtllmEagerPlans | None = None
     # the resource's pinned int32 stager, which an eager step's row indices go through
     stager: PinnedStager | None = None
-    # row_meta's, for the rows it was built from
+    # row_meta's and every_slot's, for the rows each was built from
     _row_meta: tuple | None = field(default=None, init=False, repr=False, compare=False)
+    _every: tuple | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def width(self) -> int:
@@ -102,6 +103,23 @@ class DSAContext:
                 self.page_start[self.row_req.long()].to(torch.int32),
                 torch.zeros_like(self.row_req))
         return meta[3:]
+
+    def every_slot(self) -> torch.Tensor:
+        """``[rows, width]`` int32: the slot of every entry each row sees, oldest first and -1 past
+        them, for a step whose rows see no more than ``width``. Built once for a forward's layers,
+        and again under a capture, as ``row_meta``."""
+        if self.needs_selection or self.kpool > 1:
+            raise RuntimeError("DSA: a step whose rows may see more entries than they pick attends its picks")
+        capturing = self.pos.is_cuda and torch.cuda.is_current_stream_capturing()
+        if self._every is None or self._every[0] is not self.pos or self._every[1] != capturing:
+            at = torch.arange(self.width, dtype=torch.int32, device=self.pos.device)
+            live = at[None, :] <= self.pos[:, None]
+            entry = self.page_start[self.row_req.long()].to(torch.int32)[:, None] + torch.where(
+                live, (at // self.page_size)[None, :], 0)
+            pages = self.pages.index_select(0, entry.view(-1)).view(entry.shape)
+            slots = torch.where(live, pages * self.page_size + at % self.page_size, -1).to(torch.int32)
+            self._every = self.pos, capturing, slots
+        return self._every[2]
 
     def device_rows(self, rows: list[int]) -> torch.Tensor:
         """``rows`` as an int32 device index, copied from pinned memory: a pageable
@@ -175,27 +193,45 @@ def select(q: torch.Tensor, w: torch.Tensor, view: torch.Tensor,
     """``[rows, width]`` int32 MLA-cache slots each row attends: the tokens of its top ``topk /
     kpool`` pools, then its tail; entries past ``attn_lens`` are unused. ``q (rows, NH, D)``,
     ``w (rows, NH)`` fp32 with the scales folded in, ``view`` the layer's index plane
-    (``kv.aux_view(INDEX_PLANES, plane)``). Single-row spans (decode) score in one launch,
-    longer spans (prefill) in chunks of one request's rows; a TP ``group`` splits a prefill's
-    rows across ranks (``sparse_mla.select_rows``). ``score_bytes`` and ``shard_min_rows`` are
-    the resource's ``DSAConfig`` sizing."""
+    (``kv.aux_view(INDEX_PLANES, plane)``). Single-row spans (decode) and every row of a
+    captured step score on their own, longer spans (prefill) in chunks of one request's rows; a
+    TP ``group`` splits a prefill's rows across ranks (``sparse_mla.select_rows``).
+    ``score_bytes`` and ``shard_min_rows`` are the resource's ``DSAConfig`` sizing."""
     host = ctx.host
     if ctx.decode_rows or host is None or all(n == 1 for _, n, _ in host.spans):
-        scores = _decode_scores(q, w, view, ctx, ctx.pos, ctx.row_req, max(ctx.max_pools, 1))
-        return _slots(scores, ctx)
+        return _select_alone(q, w, view, ctx, score_bytes)
     out = torch.empty(q.shape[0], ctx.width, dtype=torch.int32, device=q.device)
     single = [r0 for r0, n, _ in host.spans if n == 1]
-    if single:  # a mixed step's decode rows, in one launch
-        idx = ctx.device_rows(single)
+    if single:  # a mixed step's decode rows, in one launch where ``score_bytes`` holds it
         pools = max(1, *((host.pos[r] + 1) // ctx.kpool for r in single))
-        scores = _decode_scores(q[idx], w[idx], view, ctx, ctx.pos[idx], ctx.row_req[idx], pools)
-        out[idx] = _slots(scores, ctx, idx)
+        chunk = max(1, score_bytes // (4 * pools))
+        for r0 in range(0, len(single), chunk):
+            idx = ctx.device_rows(single[r0:r0 + chunk])
+            out[idx] = _slots(
+                _decode_scores(q[idx], w[idx], view, ctx, ctx.pos[idx], ctx.row_req[idx], pools), ctx, idx)
     for r0, n, req in host.spans:
         if n > 1:
             out[r0:r0 + n] = sparse_mla.select_rows(
                 lambda a, b, req=req: _select_rows(q, w, view, ctx, req, a, b, score_bytes),
                 r0, r0 + n, ctx.width, q.device, group, _request_pages(ctx, req),
                 min_rows=shard_min_rows)
+    return out
+
+
+def _select_alone(q, w, view, ctx, score_bytes):
+    """Every row on its own, in launches of at most ``score_bytes`` of fp32 scores. A captured
+    mixed step's prompt rows are as wide as the serving window: 2048 of them over 262144 keys
+    are 2 GiB. The launches follow from the step's shape, so a capture holds them. No name holds a
+    launch's scores, which would keep them beside the next one's."""
+    rows, pools = q.shape[0], max(ctx.max_pools, 1)
+    chunk = max(1, score_bytes // (4 * pools))
+    if rows <= chunk:
+        return _slots(_decode_scores(q, w, view, ctx, ctx.pos, ctx.row_req, pools), ctx)
+    out = torch.empty(rows, ctx.width, dtype=torch.int32, device=q.device)
+    for r0 in range(0, rows, chunk):
+        part = slice(r0, min(r0 + chunk, rows))
+        out[part] = _slots(
+            _decode_scores(q[part], w[part], view, ctx, ctx.pos[part], ctx.row_req[part], pools), ctx, part)
     return out
 
 
@@ -215,8 +251,8 @@ def _select_rows(q, w, view, ctx, req, r0, r1, score_bytes):
     for c0 in range(r0, r1, chunk):
         c1 = min(c0 + chunk, r1)
         pools = max(1, (positions[c1 - 1] + 1) // ctx.kpool)  # causal: the last row's
-        scores = _prefill_scores(q[c0:c1], w[c0:c1], view, ctx, req, c0, c1, pools)
-        out[c0 - r0:c1 - r0] = _slots(scores, ctx, slice(c0, c1))
+        out[c0 - r0:c1 - r0] = _slots(
+            _prefill_scores(q[c0:c1], w[c0:c1], view, ctx, req, c0, c1, pools), ctx, slice(c0, c1))
     return out
 
 
@@ -317,15 +353,16 @@ def expand_slots(pool_first: torch.Tensor, ctx: DSAContext, rows=slice(None)) ->
 # -- sparse MLA --------------------------------------------------------------------------------
 
 def sparse_attend(q_nope: torch.Tensor, q_pe: torch.Tensor, latent: torch.Tensor,
-                  slots: torch.Tensor, ctx: DSAContext, sm_scale: float) -> torch.Tensor:
-    """Absorbed MLA of each row over its slots: ``[rows, heads, kv_lora_rank]``. ``latent`` is
-    the layer's latent plane ``[pages, page_size, kv_lora_rank + kpe]``. An eager step on the
+                  slots: torch.Tensor, ctx: DSAContext, sm_scale: float, return_lse: bool = False):
+    """Absorbed MLA of each row over its slots: ``[rows, heads, kv_lora_rank]``, and with
+    ``return_lse`` the rows' natural log-sum-exp ``[rows, heads]`` fp32. ``latent`` is the
+    layer's latent plane ``[pages, page_size, kv_lora_rank + kpe]``. An eager step on the
     kernel plans through ``ctx.eager``, the resource's reused plans."""
     if not sparse_mla.uses_kernel(q_nope, latent):
         lens = ctx.attn_lens() if ctx.host is not None else attn_lens(
             ctx.pos.tolist(), ctx.topk, ctx.kpool)
-        return sparse_mla.reference(q_nope, q_pe, latent, slots, lens, sm_scale)
+        return sparse_mla.reference(q_nope, q_pe, latent, slots, lens, sm_scale, return_lse)
     if ctx.sparse_plan is None:  # eager: every layer of the forward shares one plan
         ctx.sparse_plan = ctx.eager.plan(ctx.attn_lens(), ctx.width, q_nope.shape[1],
                                          q_nope.shape[-1], q_pe.shape[-1], sm_scale)
-    return ctx.sparse_plan.attend(q_nope, q_pe, latent, slots)
+    return ctx.sparse_plan.attend(q_nope, q_pe, latent, slots, return_lse)

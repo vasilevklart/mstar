@@ -112,8 +112,8 @@ class SlidingWindowTests(unittest.TestCase):
             self.assertEqual(AttentionConfig("kv", sliding_window=value).sliding_window, value)
 
     def test_unsupported_backend_fails_before_dependency_access(self):
-        # MLA reads sm_scale but not the window
-        cases = [(AttnBackend.FLASHINFER_MLA, "sliding_window")] + [
+        # MLA reads the window and sm_scale, and cuts no keys off its plan
+        cases = [(AttnBackend.FLASHINFER_MLA, "hide_last")] + [
             (backend, name)
             for backend in (AttnBackend.DENSE, AttnBackend.FLEX, AttnBackend.XPU_PAGED)
             for name in ("sliding_window", "sm_scale")
@@ -412,6 +412,7 @@ class SlidingWindowTests(unittest.TestCase):
             },
             get_graph_walk_graphs=lambda: {"prefill": graph, "decode": graph},
             combined_walk_of=lambda: {("LLM", "prefill"): "mixed", ("LLM", "decode"): "mixed"},
+            get_capture_labels=dict,
         )
         group = {"node_names": ["LLM"], "ranks": [0]}
         for config, leader, pool, bounds in (

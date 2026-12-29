@@ -1,0 +1,135 @@
+{
+  "format": 2,
+  "op": "moe_decode",
+  "entries": [
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"E": 256, "H": 6144, "I": 256, "K": 8},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-26", "harness": "python -m benchmark.kernels.sweep moe_decode --dtype float8_e4m3fn --shape H=6144,E=256,I=256,K=8", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 routed experts at TP8 (hidden 6144, 256 experts, 256/rank, top-8), no SwiGLU clamp", "swiglu_limit": null},
+      "rows": {
+        "1": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 16, "bks": 256, "warps": 2}, "down": {"bn": 16, "bc": 256, "warps": 8}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "2": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 1024, "bjs": 32, "bks": 256, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 8}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "3": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 1024, "bjs": 16, "bks": 256, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "4": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 16, "bks": 256, "warps": 4}, "down": {"bn": 16, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "5": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 1024, "bjs": 32, "bks": 128, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "6": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 16, "bks": 256, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "7": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 16, "bks": 256, "warps": 4}, "down": {"bn": 32, "bc": 128, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "*": {"impl": "triton", "config": {"path": "grouped", "router": {"bk": 256, "splits": 16, "warps": 2}}}
+      },
+      "measured": {
+        "1": {"us": 24.02, "default_us": 25.74, "triton_us": 24.02, "grouped_us": 43.73, "pair_us": 24.02},
+        "2": {"us": 27.43, "default_us": 27.44, "triton_us": 27.34, "grouped_us": 47.04, "pair_us": 27.34},
+        "3": {"us": 35.9, "default_us": 36.65, "triton_us": 35.9, "grouped_us": 53.14, "pair_us": 35.9},
+        "4": {"us": 45.68, "default_us": 67.87, "triton_us": 45.68, "grouped_us": 59.92, "pair_us": 45.68},
+        "5": {"us": 57.41, "default_us": 69.53, "triton_us": 57.41, "grouped_us": 63.52, "pair_us": 57.41},
+        "6": {"us": 61.96, "default_us": 72.39, "triton_us": 61.96, "grouped_us": 69.46, "pair_us": 61.96},
+        "7": {"us": 72.9, "default_us": 89.35, "triton_us": 72.9, "grouped_us": 73.72, "pair_us": 72.9},
+        "8": {"us": 79.33, "default_us": 100.23, "triton_us": 79.33, "grouped_us": 79.33, "pair_us": 81.18},
+        "9": {"us": 83.44, "default_us": 102.83, "triton_us": 83.44, "grouped_us": 84.0, "pair_us": 83.44},
+        "10": {"us": 88.72, "default_us": 106.22, "triton_us": 88.72, "grouped_us": 88.72, "pair_us": 97.24},
+        "11": {"us": 93.4, "default_us": 93.44, "triton_us": 93.33, "grouped_us": 93.33, "pair_us": 100.88},
+        "12": {"us": 100.28, "default_us": 100.11, "triton_us": 100.23, "grouped_us": 100.23, "pair_us": 114.05},
+        "13": {"us": 101.46, "default_us": 101.58, "triton_us": 101.52, "grouped_us": 101.52, "pair_us": 118.51},
+        "14": {"us": 119.67, "default_us": 119.74, "triton_us": 119.73, "grouped_us": 119.73, "pair_us": 128.45},
+        "15": {"us": 131.27, "default_us": 131.33, "triton_us": 131.41, "grouped_us": 131.41, "pair_us": 134.61},
+        "16": {"us": 135.47, "default_us": 135.69, "triton_us": 135.58, "grouped_us": 135.58, "pair_us": 143.15}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"E": 256, "H": 6144, "I": 512, "K": 8},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-26", "harness": "python -m benchmark.kernels.sweep moe_decode --dtype float8_e4m3fn --shape H=6144,E=256,I=512,K=8", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 routed experts at TP4 (hidden 6144, 256 experts, 512/rank, top-8), no SwiGLU clamp", "swiglu_limit": null},
+      "rows": {
+        "1": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 1024, "bjs": 32, "bks": 256, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 8}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "2": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 16, "bk": 256, "bjs": 32, "bks": 128, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "3": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 16, "bks": 256, "warps": 4}, "down": {"bn": 32, "bc": 128, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "4": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 16, "bk": 256, "bjs": 32, "bks": 128, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "5": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 16, "bks": 256, "warps": 4}, "down": {"bn": 16, "bc": 128, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "6": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 16, "bks": 256, "warps": 4}, "down": {"bn": 32, "bc": 128, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "7": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 16, "bks": 256, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "8": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 32, "bks": 128, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "9": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 16, "bk": 256, "bjs": 32, "bks": 128, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "*": {"impl": "triton", "config": {"path": "grouped", "router": {"bk": 256, "splits": 16, "warps": 2}}}
+      },
+      "measured": {
+        "1": {"us": 30.9, "default_us": 30.79, "triton_us": 30.41, "grouped_us": 53.46, "pair_us": 30.41},
+        "2": {"us": 45.02, "default_us": 54.35, "triton_us": 45.02, "grouped_us": 67.51, "pair_us": 45.02},
+        "3": {"us": 63.39, "default_us": 67.24, "triton_us": 63.39, "grouped_us": 81.14, "pair_us": 63.39},
+        "4": {"us": 82.25, "default_us": 108.64, "triton_us": 82.25, "grouped_us": 94.77, "pair_us": 82.25},
+        "5": {"us": 103.69, "default_us": 114.39, "triton_us": 103.69, "grouped_us": 108.66, "pair_us": 103.69},
+        "6": {"us": 117.75, "default_us": 135.09, "triton_us": 117.75, "grouped_us": 125.48, "pair_us": 117.75},
+        "7": {"us": 139.05, "default_us": 168.13, "triton_us": 139.05, "grouped_us": 152.63, "pair_us": 139.05},
+        "8": {"us": 149.36, "default_us": 175.49, "triton_us": 149.36, "grouped_us": 162.95, "pair_us": 149.36},
+        "9": {"us": 159.15, "default_us": 195.88, "triton_us": 159.15, "grouped_us": 173.06, "pair_us": 159.15},
+        "10": {"us": 181.81, "default_us": 215.39, "triton_us": 181.81, "grouped_us": 181.81, "pair_us": 182.52},
+        "11": {"us": 193.52, "default_us": 193.55, "triton_us": 193.42, "grouped_us": 193.42, "pair_us": 193.75},
+        "12": {"us": 203.69, "default_us": 203.67, "triton_us": 203.71, "grouped_us": 203.71, "pair_us": 215.84},
+        "13": {"us": 216.11, "default_us": 216.14, "triton_us": 216.2, "grouped_us": 216.2, "pair_us": 227.83},
+        "14": {"us": 230.55, "default_us": 230.58, "triton_us": 230.57, "grouped_us": 230.57, "pair_us": 249.62},
+        "15": {"us": 248.27, "default_us": 248.23, "triton_us": 248.16, "grouped_us": 248.16, "pair_us": 263.62},
+        "16": {"us": 259.42, "default_us": 259.52, "triton_us": 259.43, "grouped_us": 259.43, "pair_us": 271.26}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"E": 288, "H": 4096, "I": 256, "K": 8},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-26", "harness": "python -m benchmark.kernels.sweep moe_decode --dtype float8_e4m3fn --shape H=4096,E=288,I=256,K=8", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.3-Flash routed experts at TP8 (hidden 4096, 288 experts, 256/rank, top-8), under its SwiGLU clamp", "swiglu_limit": 10.0},
+      "rows": {
+        "2": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 16, "bk": 512, "bjs": 32, "bks": 256, "warps": 4}, "down": {"bn": 16, "bc": 256, "warps": 8}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "3": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 1024, "bjs": 16, "bks": 256, "warps": 4}, "down": {"bn": 16, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "4": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 16, "bk": 256, "bjs": 32, "bks": 128, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "5": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 1024, "bjs": 16, "bks": 256, "warps": 4}, "down": {"bn": 32, "bc": 128, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "6": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 32, "bks": 128, "warps": 4}, "down": {"bn": 16, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "*": {"impl": "triton", "config": {"path": "grouped", "router": {"bk": 256, "splits": 16, "warps": 2}}}
+      },
+      "measured": {
+        "1": {"us": 19.05, "default_us": 20.48, "triton_us": 19.05, "grouped_us": 32.56, "pair_us": 19.05},
+        "2": {"us": 21.14, "default_us": 21.58, "triton_us": 21.14, "grouped_us": 34.24, "pair_us": 21.14},
+        "3": {"us": 27.35, "default_us": 29.04, "triton_us": 27.35, "grouped_us": 36.64, "pair_us": 27.35},
+        "4": {"us": 31.16, "default_us": 43.57, "triton_us": 31.16, "grouped_us": 39.34, "pair_us": 31.16},
+        "5": {"us": 39.39, "default_us": 45.56, "triton_us": 39.39, "grouped_us": 43.78, "pair_us": 39.39},
+        "6": {"us": 45.64, "default_us": 54.81, "triton_us": 45.64, "grouped_us": 47.97, "pair_us": 45.64},
+        "7": {"us": 51.2, "default_us": 64.78, "triton_us": 51.2, "grouped_us": 51.2, "pair_us": 53.65},
+        "8": {"us": 53.7, "default_us": 69.34, "triton_us": 53.7, "grouped_us": 53.7, "pair_us": 56.22},
+        "9": {"us": 57.25, "default_us": 71.12, "triton_us": 57.25, "grouped_us": 57.25, "pair_us": 57.71},
+        "10": {"us": 59.02, "default_us": 73.16, "triton_us": 59.02, "grouped_us": 59.02, "pair_us": 68.11},
+        "11": {"us": 63.42, "default_us": 63.43, "triton_us": 63.41, "grouped_us": 63.41, "pair_us": 70.59},
+        "12": {"us": 65.11, "default_us": 65.02, "triton_us": 65.08, "grouped_us": 65.08, "pair_us": 79.65},
+        "13": {"us": 68.63, "default_us": 68.63, "triton_us": 68.61, "grouped_us": 68.61, "pair_us": 81.68},
+        "14": {"us": 76.46, "default_us": 76.47, "triton_us": 76.39, "grouped_us": 76.39, "pair_us": 91.11},
+        "15": {"us": 83.89, "default_us": 83.87, "triton_us": 83.96, "grouped_us": 83.96, "pair_us": 95.1},
+        "16": {"us": 87.41, "default_us": 87.45, "triton_us": 87.33, "grouped_us": 87.33, "pair_us": 98.52}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"E": 288, "H": 4096, "I": 512, "K": 8},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-26", "harness": "python -m benchmark.kernels.sweep moe_decode --dtype float8_e4m3fn --shape H=4096,E=288,I=512,K=8", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.3-Flash routed experts at TP4 (hidden 4096, 288 experts, 512/rank, top-8), under its SwiGLU clamp", "swiglu_limit": 10.0},
+      "rows": {
+        "1": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 16, "bks": 256, "warps": 2}, "down": {"bn": 16, "bc": 256, "warps": 8}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "2": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 16, "bk": 256, "bjs": 32, "bks": 128, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 8}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "3": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 32, "bks": 128, "warps": 4}, "down": {"bn": 32, "bc": 256, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "4": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 16, "bk": 256, "bjs": 32, "bks": 128, "warps": 4}, "down": {"bn": 16, "bc": 128, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
+        "*": {"impl": "triton", "config": {"path": "grouped", "router": {"bk": 256, "splits": 16, "warps": 2}}}
+      },
+      "measured": {
+        "1": {"us": 24.6, "default_us": 25.31, "triton_us": 24.6, "grouped_us": 36.58, "pair_us": 24.6},
+        "2": {"us": 32.69, "default_us": 35.6, "triton_us": 32.69, "grouped_us": 43.51, "pair_us": 32.69},
+        "3": {"us": 44.72, "default_us": 52.66, "triton_us": 44.72, "grouped_us": 51.31, "pair_us": 44.72},
+        "4": {"us": 56.97, "default_us": 69.43, "triton_us": 56.97, "grouped_us": 57.04, "pair_us": 56.97},
+        "5": {"us": 66.84, "default_us": 88.21, "triton_us": 66.84, "grouped_us": 66.84, "pair_us": 73.65},
+        "6": {"us": 81.21, "default_us": 101.5, "triton_us": 81.21, "grouped_us": 81.21, "pair_us": 81.63},
+        "7": {"us": 92.78, "default_us": 114.37, "triton_us": 92.78, "grouped_us": 92.78, "pair_us": 98.45},
+        "8": {"us": 98.07, "default_us": 119.35, "triton_us": 98.07, "grouped_us": 98.07, "pair_us": 104.37},
+        "9": {"us": 104.18, "default_us": 131.61, "triton_us": 104.18, "grouped_us": 104.18, "pair_us": 110.89},
+        "10": {"us": 108.93, "default_us": 150.98, "triton_us": 108.93, "grouped_us": 108.93, "pair_us": 123.53},
+        "11": {"us": 114.02, "default_us": 113.99, "triton_us": 114.04, "grouped_us": 114.04, "pair_us": 136.85},
+        "12": {"us": 118.68, "default_us": 118.47, "triton_us": 118.58, "grouped_us": 118.58, "pair_us": 148.65},
+        "13": {"us": 122.68, "default_us": 122.86, "triton_us": 122.77, "grouped_us": 122.77, "pair_us": 154.69},
+        "14": {"us": 138.15, "default_us": 138.17, "triton_us": 138.13, "grouped_us": 138.13, "pair_us": 172.98},
+        "15": {"us": 147.57, "default_us": 147.55, "triton_us": 147.5, "grouped_us": 147.5, "pair_us": 181.18},
+        "16": {"us": 151.6, "default_us": 151.73, "triton_us": 151.51, "grouped_us": 151.51, "pair_us": 187.01}
+      }
+    }
+  ]
+}

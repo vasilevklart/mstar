@@ -1,39 +1,61 @@
-"""Linears that keep an fp8 block-scale checkpoint's weights (a config's ``dense_fp8``).
+"""Linears that keep an fp8 checkpoint's weights (a config's ``dense_fp8``).
 
 Each holds this rank's shard of an e4m3 weight, in a uint8 container so ``module.to(bf16)``
-leaves it alone, and its fp32 ``weight_scale_inv`` blocks. The scales shard with the weight,
-so every per-rank size must be a whole number of blocks. ``reference`` dequantizes the
-weight per call (``kernels: reference``); otherwise ``mstar.utils.dense_fp8`` runs them.
+leaves it alone, and its ``weight_scale_inv`` blocks. The scales shard with the weight, so
+every per-rank size must be a whole number of blocks. `dense_fp8_layers` picks a config's
+pair from its checkpoint's format:
+
+* block fp8 (`Fp8Linear`): one fp32 scale per ``block_size``. ``mstar.utils.dense_fp8`` runs
+  it; ``reference`` dequantizes the weight per call (``kernels: reference``).
+* MXFP8 (`Mxfp8Linear`): one UE8M0 byte per 32 values of a row. ``mstar::mxfp8_linear`` runs
+  it on a GPU with cuBLASLt's block-scaled GEMM, a dequantized bf16 linear elsewhere.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import partial
+from typing import NamedTuple
 
 import torch
 from torch import nn
 
 from mstar.distributed.communication import CommGroup
 from mstar.distributed.utils import divide
-from mstar.utils.fp8_block import FP8_DTYPE, dequantize_fp8_block_weight
+from mstar.model.components.block_scaled import MXFP8  # registers torch.ops.mstar.mxfp8_linear
+from mstar.utils.fp8_block import (
+    E8M0_DTYPE,
+    FP8_DTYPE,
+    Fp8BlockQuantConfig,
+    Mxfp8QuantConfig,
+    dequantize_fp8_block_weight,
+    swizzle_block_scales,
+)
 
 REPLICATED, COLUMN, ROW = None, 0, 1
 
 
-def dense_fp8_block(config) -> tuple[int, int] | None:
-    """The scale block when the non-expert linears stay fp8, else None."""
+class DenseFp8Layers(NamedTuple):
+    """The layers a config's dense linears run in when they stay fp8, less their widths, their
+    ``comm_group`` and what they do under TP."""
+
+    linear: Callable[..., Fp8Linear]
+    gated_mlp: Callable[..., Fp8ParallelGatedMLP | Mxfp8ParallelGatedMLP]
+
+
+def dense_fp8_layers(config) -> DenseFp8Layers | None:
+    """The layers of ``config``'s checkpoint format (``quantization_config``) when its
+    non-expert linears stay fp8 (``dense_fp8``), else None."""
     if not getattr(config, "dense_fp8", False):
         return None
-    if config.quantization_config is None:
-        raise ValueError(
-            "dense_fp8 needs the fp8 checkpoint's quantization_config (block scales)")
     assert config.hidden_act == "silu", "the fp8 gate/up kernel applies SwiGLU"
-    return tuple(config.quantization_config.weight_block_size)
-
-
-def fp8_reference(config) -> bool:
-    """Whether a config's fp8 linears run ``reference`` (``kernels: reference``)."""
-    return getattr(config, "kernels", "auto") == "reference"
+    quant = config.quantization_config
+    kwargs = {"reference": getattr(config, "kernels", "auto") == "reference"}
+    if isinstance(quant, Mxfp8QuantConfig):
+        return DenseFp8Layers(partial(Mxfp8Linear, **kwargs), partial(Mxfp8ParallelGatedMLP, **kwargs))
+    if not isinstance(quant, Fp8BlockQuantConfig):
+        raise ValueError(f"dense_fp8 needs an fp8 or mxfp8 checkpoint's quantization_config, got {quant!r}")
+    kwargs["block_size"] = tuple(quant.weight_block_size)
+    return DenseFp8Layers(partial(Fp8Linear, **kwargs), partial(Fp8ParallelGatedMLP, **kwargs))
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -45,10 +67,12 @@ def reference(x, weight, scale, block_size, glu=False):
     in x.dtype."""
     w = dequantize_fp8_block_weight(weight, scale, block_size=block_size).to(x.dtype)
     y = torch.nn.functional.linear(x, w)
-    if glu:
-        g, u = y.chunk(2, dim=-1)
-        y = torch.nn.functional.silu(g) * u
-    return y
+    return _swiglu(y) if glu else y
+
+
+def _swiglu(gate_up: torch.Tensor) -> torch.Tensor:
+    gate, up = gate_up.chunk(2, dim=-1)
+    return torch.nn.functional.silu(gate) * up
 
 
 def fp8_block_linear(x, weight, scale, block_size, glu=False, use_reference=False):
@@ -67,6 +91,8 @@ class Fp8Linear(nn.Module):
     ``shard``: REPLICATED, COLUMN (output rows) or ROW (input columns). ``merged`` > 1 stacks
     that many column shards (gate and up), each loaded by its shard id.
     """
+
+    scale_dtype = torch.float32
 
     def __init__(
         self,
@@ -104,7 +130,7 @@ class Fp8Linear(nn.Module):
             requires_grad=False)
         self.weight_scale_inv = nn.Parameter(
             torch.empty(_ceil_div(self.out_features, bo), _ceil_div(self.in_features, bi),
-                        dtype=torch.float32),
+                        dtype=self.scale_dtype),
             requires_grad=False)
         self._attach_weight_loaders()
 
@@ -156,8 +182,19 @@ class Fp8Linear(nn.Module):
 
             dense_fp8.reserve(device)
 
+    def stack_rows(self, *linears: Fp8Linear) -> None:
+        """Take the rows of ``linears``, loaded over the same input, as this linear's own. They are
+        derived, so they are buffers no checkpoint or state dict names."""
+        # each but the last ends on a scale block, so the next one's blocks start right after
+        assert all(linear.out_features % self.block_size[0] == 0 for linear in linears[:-1])
+        for name in ("weight", "weight_scale_inv"):
+            shape, rows = getattr(self, name).shape, torch.cat([getattr(linear, name).data for linear in linears])
+            assert rows.shape == shape, f"{name}: stacked {tuple(rows.shape)}, expected {tuple(shape)}"
+            delattr(self, name)
+            self.register_buffer(name, rows, persistent=False)
+
     def quantized_tensors(self) -> Mapping[str, torch.dtype]:
-        return {"weight": torch.uint8, "weight_scale_inv": torch.float32}
+        return {"weight": torch.uint8, "weight_scale_inv": self.scale_dtype}
 
     def release(self) -> None:
         """Drop the storage (the absorbed MLA fuses its sources); keep the Parameters."""
@@ -165,9 +202,106 @@ class Fp8Linear(nn.Module):
             p.data = p.data.new_empty(0)
 
 
-class Fp8ParallelGatedMLP(nn.Module):
-    """``ParallelGatedMLP`` over fp8 weights: gate/up stacked column-parallel with SwiGLU in
-    the same launch, down row-parallel."""
+class Mxfp8Linear(Fp8Linear):
+    """`Fp8Linear` over an MXFP8 checkpoint's weight: a UE8M0 ``weight_scale_inv`` byte ``e``
+    scales 32 values of a row by ``2 ** (e - 127)``.
+
+    ``process_weights_after_loading`` settles what runs: on a GPU with the block-scaled GEMM
+    ``mstar::mxfp8_linear``, which quantizes ``x`` to MXFP8 as well, over the scales in the
+    GEMM's layout (``weight_scale``); with ``reference`` or without that GEMM a bf16 linear
+    over the dequantized weight. Until then the weight is dequantized per call.
+    """
+
+    scale_dtype = torch.uint8
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        comm_group: CommGroup | None = None,
+        shard: int | None = REPLICATED,
+        merged: int = 1,
+        reduce_results: bool = False,
+        reference: bool = False,
+    ) -> None:
+        super().__init__(
+            in_features, out_features, Mxfp8QuantConfig.weight_block_size, comm_group, shard=shard, merged=merged,
+            reduce_results=reduce_results, reference=reference)
+        # the scales swizzled for the GEMM, in a uint8 container as the weight is
+        self.register_buffer("weight_scale", None, persistent=False)
+
+    def _load(self, row_unit: int, col_unit: int, param: nn.Parameter,
+              loaded: torch.Tensor, shard_id: int | None = None) -> None:
+        if param is self.weight_scale_inv:
+            # a numeric copy into or out of another dtype would read the exponents as values
+            if param.dtype != torch.uint8 or loaded.dtype not in (torch.uint8, E8M0_DTYPE):
+                raise TypeError(f"mxfp8 scales are UE8M0 bytes; got {loaded.dtype} for a {param.dtype} parameter")
+            loaded = loaded.view(torch.uint8)
+        super()._load(row_unit, col_unit, param, loaded, shard_id)
+
+    def forward(self, x: torch.Tensor, glu: bool = False) -> torch.Tensor:
+        if self.weight_scale is not None:
+            # the kernels index rows as ``row * K``
+            rows = x.reshape(-1, self.in_features).contiguous()
+            y = torch.ops.mstar.mxfp8_linear(
+                rows, self.weight.view(FP8_DTYPE), self.weight_scale.view(E8M0_DTYPE))
+            y = y.view(*x.shape[:-1], self.out_features)
+        elif self.weight.dtype == torch.uint8:
+            y = reference(x, self.weight, self.weight_scale_inv, self.block_size)
+        else:
+            y = torch.nn.functional.linear(x, self.weight.to(x.dtype))
+        if glu:
+            y = _swiglu(y)
+        if self.reduce_results and self.tp_size > 1:
+            y = self.comm_group.all_reduce(y)
+        return y
+
+    def process_weights_after_loading(self, device) -> None:
+        del device  # the weight is on it
+        scales = self.weight_scale_inv.data
+        if not scales.numel():
+            return  # settled already, or released
+        if self.reference or MXFP8.unavailable_reason(self.weight.device) is not None:
+            self.weight.data = dequantize_fp8_block_weight(self.weight.data, scales, self.block_size)
+        else:
+            MXFP8.check(self.out_features, self.in_features, torch.bfloat16)
+            self.weight_scale = swizzle_block_scales(scales)
+        self.weight_scale_inv.data = scales.new_empty(0)
+
+    def quantized_tensors(self) -> Mapping[str, torch.dtype]:
+        held = {"weight_scale_inv": torch.uint8}
+        if self.weight_scale is not None:
+            held["weight_scale"] = torch.uint8
+        if self.weight_scale is not None or self.weight_scale_inv.numel():
+            held["weight"] = torch.uint8  # else dequantized, or released
+        return held
+
+
+class _GatedMLP(nn.Module):
+    """``ParallelGatedMLP`` over ``linear``'s fp8 weights: gate/up stacked column-parallel with
+    SwiGLU in the same call, down row-parallel."""
+
+    def __init__(
+        self,
+        linear: Callable[..., Fp8Linear],
+        hidden_size: int,
+        intermediate_size: int,
+        comm_group: CommGroup | None,
+        reduce_results: bool,
+    ) -> None:
+        super().__init__()
+        self.gate_up_proj = linear(
+            hidden_size, 2 * intermediate_size, comm_group=comm_group, shard=COLUMN, merged=2)
+        self.down_proj = linear(
+            intermediate_size, hidden_size, comm_group=comm_group, shard=ROW, reduce_results=reduce_results)
+        self.intermediate_size_per_partition = self.gate_up_proj.out_features // 2
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self.gate_up_proj(x, glu=True))
+
+
+class Fp8ParallelGatedMLP(_GatedMLP):
+    """``ParallelGatedMLP`` over `Fp8Linear`s, the SwiGLU in the gate/up kernel's launch."""
 
     def __init__(
         self,
@@ -178,14 +312,21 @@ class Fp8ParallelGatedMLP(nn.Module):
         reduce_results: bool = True,
         reference: bool = False,
     ) -> None:
-        super().__init__()
-        self.gate_up_proj = Fp8Linear(
-            hidden_size, 2 * intermediate_size, block_size, comm_group, shard=COLUMN, merged=2,
-            reference=reference)
-        self.down_proj = Fp8Linear(
-            intermediate_size, hidden_size, block_size, comm_group, shard=ROW,
-            reduce_results=reduce_results, reference=reference)
-        self.intermediate_size_per_partition = self.gate_up_proj.out_features // 2
+        super().__init__(
+            partial(Fp8Linear, block_size=block_size, reference=reference), hidden_size, intermediate_size,
+            comm_group, reduce_results)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(self.gate_up_proj(x, glu=True))
+
+class Mxfp8ParallelGatedMLP(_GatedMLP):
+    """``ParallelGatedMLP`` over `Mxfp8Linear`s."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        comm_group: CommGroup | None = None,
+        reduce_results: bool = True,
+        reference: bool = False,
+    ) -> None:
+        super().__init__(
+            partial(Mxfp8Linear, reference=reference), hidden_size, intermediate_size, comm_group, reduce_results)

@@ -3,8 +3,9 @@
 ``config`` carries the MLA dims: ``hidden_size``, ``num_attention_heads``, ``q_lora_rank``,
 ``kv_lora_rank``, ``qk_nope_head_dim``, ``qk_rope_head_dim``, ``qk_head_dim``, ``v_head_dim``,
 ``padded_head_dim``, ``rms_norm_eps``, ``softmax_scale``, ``mla_absorb`` (the backend), and
-optionally the fp8 fields ``dense_fp8_block`` reads and ``kernels`` (``reference``: the fp8
-linears dequantized and the latent prep op by op). The backends:
+optionally the fields ``dense_fp8_layers`` reads, whose ``quantization_config`` picks block fp8 or
+MXFP8, and ``kernels`` (``reference``: the fp8 linears dequantized and the latent prep op by op).
+The backends:
 
 * absorbed: once the weights load, ``kv_b_proj`` folds into the query (``w_kc``) and the output
   (``w_vc``), and the two down projections into one GEMM. Attention reads the array's compressed
@@ -16,8 +17,9 @@ adds, reads and rotates through it at its own layer id. The decoupled RoPE is th
 positions the caller passes. ``mla_use_nope`` (optional) drops the decoupled dims
 (``qk_rope_head_dim`` 0), and an entry is then the latent alone. The absorbed path's fused prep is
 the state op `mla_prep_attend`. A model's sparse attention plugs in by overriding ``_select``
-(absorbed), whose picks go to the read as ``selected``, or ``_attend_naive`` (naive); the keyword
-arguments ``forward`` takes beyond its own reach them unchanged.
+(absorbed), whose picks go to the read as ``selected``, or ``_attend_naive`` (naive), and a read of
+more than the one cache by overriding ``_attend_latent``; the keyword arguments ``forward`` takes
+beyond its own reach them unchanged.
 """
 from __future__ import annotations
 
@@ -30,16 +32,10 @@ from torch import nn
 from mstar.distributed.communication import CommGroup
 from mstar.engine.state import KVFormatName, PagedLatent, add_read, rope, state_op
 from mstar.model.components.distributed import ColumnParallelLinear, RowParallelLinear
-from mstar.model.components.fp8_linear import (
-    COLUMN,
-    ROW,
-    Fp8Linear,
-    dense_fp8_block,
-    fp8_block_linear,
-    fp8_reference,
-)
+from mstar.model.components.fp8_linear import COLUMN, ROW, Fp8Linear, dense_fp8_layers
+from mstar.model.components.mrope import apply_interleaved_mrope
 from mstar.model.components.norm import RMSNorm, rms_norm
-from mstar.utils import mla_prep
+from mstar.utils import low_row_gemm, mla_prep
 from mstar.utils.mla_latent_norm import mla_latent_norm, mla_latent_norm_available
 
 
@@ -70,6 +66,43 @@ def mla_prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids, *
         target.slot_of_token,
     )
     return kv.read(layer, q_nope, q_pe=q_pe)
+
+
+def _prep_add(kv, layer, fused, q, kv_norm_weight, eps, table, rows, *, keep=None):
+    rank, rope_dim = kv_norm_weight.shape[0], table.shape[-1]
+    kv_a, k_pe = fused[:, fused.shape[1] - rank - rope_dim:].split([rank, rope_dim], dim=-1)
+    # a clone, as in `_prep_attend`: FlashInfer's RMSNorm needs aligned input
+    kv_c = rms_norm(kv_a.clone(memory_format=torch.contiguous_format), kv_norm_weight, eps)
+    cos, sin = table[rows[:fused.shape[0]].long()].chunk(2, dim=-1)
+    kv.add(layer, ckv=kv_c, kpe=apply_interleaved_mrope(k_pe.unsqueeze(1), cos, sin).squeeze(1), keep=keep)
+    return apply_interleaved_mrope(q[..., -rope_dim:], cos, sin)
+
+
+@state_op(
+    adds=("kv",), reference=_prep_add,
+    formats=(PagedLatent(kv_formats={KVFormatName.BFLOAT16, KVFormatName.FP8_E4M3FN}, devices={"cuda"}),),
+)
+def mla_prep_add(kv, layer, fused, q, kv_norm_weight, eps, table, rows, *, target):
+    """`mla_prep_attend` without its read, for a layer that picks what it attends or reads a second array, and with
+    the caller's rotation: ``table`` is fp32 rows of ``rope_dim / 2`` cosines and then as many sines, and ``rows`` each
+    token's row of it. Returns the rotated ``(T, H, rope_dim)`` queries."""
+    return mla_prep.kv_write_q_rope(
+        fused, kv_norm_weight, eps, table, rows, q, target.cache, target.page_of_token, target.slot_of_token)
+
+
+class StackedLinear(nn.Module):
+    """Bf16 projections of one input as one product. ``weight``, their rows stacked, is derived, so no checkpoint names
+    the buffer."""
+
+    # whether a few-row step takes `low_row_gemm`'s kernels, which `low_row_gemm.take` turns on
+    takes_low_rows = False
+
+    def __init__(self, weight: torch.Tensor) -> None:
+        super().__init__()
+        self.register_buffer("weight", weight, persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return low_row_gemm.linear(x, self.weight, low_row=self.takes_low_rows)
 
 
 class MLAAttention(nn.Module):
@@ -104,25 +137,23 @@ class MLAAttention(nn.Module):
         if not self.use_rope and self.qk_rope_head_dim:
             raise ValueError("mla_use_nope means no decoupled dims: qk_rope_head_dim must be 0")
 
-        # dense_fp8: the checkpoint's fp8 weights and block scales, except kv_b_proj, which
+        # dense_fp8: the checkpoint's fp8 weights and their scales, except kv_b_proj, which
         # the absorbed path folds into bf16 w_kc / w_vc.
-        self.fp8_block = fp8 = dense_fp8_block(config)
-        self.fp8_reference = ref = fp8_reference(config)
+        self._fp8 = fp8 = dense_fp8_layers(config)
         kv_a_out = config.kv_lora_rank + config.qk_rope_head_dim
 
         self.q_a_proj = (
             nn.Linear(config.hidden_size, config.q_lora_rank, bias=False) if fp8 is None
-            else Fp8Linear(config.hidden_size, config.q_lora_rank, fp8, reference=ref))
+            else fp8.linear(config.hidden_size, config.q_lora_rank))
         self.q_a_layernorm = RMSNorm(config.q_lora_rank, eps=config.rms_norm_eps)
         self.q_b_proj = (
             ColumnParallelLinear(comm_group, config.q_lora_rank, h * self.qk_head_dim, bias=False)
             if fp8 is None
-            else Fp8Linear(config.q_lora_rank, h * self.qk_head_dim, fp8, comm_group,
-                           shard=COLUMN, reference=ref))
+            else fp8.linear(config.q_lora_rank, h * self.qk_head_dim, comm_group=comm_group, shard=COLUMN))
 
         self.kv_a_proj_with_mqa = (
             nn.Linear(config.hidden_size, kv_a_out, bias=False) if fp8 is None
-            else Fp8Linear(config.hidden_size, kv_a_out, fp8, reference=ref))
+            else fp8.linear(config.hidden_size, kv_a_out))
         self.kv_a_layernorm = RMSNorm(config.kv_lora_rank, eps=config.rms_norm_eps)
         self.kv_b_proj = ColumnParallelLinear(
             comm_group, config.kv_lora_rank,
@@ -132,8 +163,8 @@ class MLAAttention(nn.Module):
             RowParallelLinear(
                 comm_group, h * config.v_head_dim, config.hidden_size,
                 bias=False, input_is_parallel=True, reduce_results=True) if fp8 is None
-            else Fp8Linear(h * config.v_head_dim, config.hidden_size, fp8, comm_group,
-                           shard=ROW, reduce_results=True, reference=ref))
+            else fp8.linear(h * config.v_head_dim, config.hidden_size, comm_group=comm_group,
+                            shard=ROW, reduce_results=True))
 
         self.layer_idx = layer_idx
         # run_attention uses 1/sqrt(padded_head_dim); fold the intended
@@ -146,13 +177,12 @@ class MLAAttention(nn.Module):
         # has its ops' bits alone, but a captured MTP step writes different bits into each
         # request's last live cache rows with them, so the reference keeps the ops
         self.mla_fused_prep = (
-            not ref and self.mla_absorb and self.use_rope
+            getattr(config, "kernels", "auto") != "reference" and self.mla_absorb and self.use_rope
             and mla_prep.supports(config.q_lora_rank, config.kv_lora_rank, self.qk_rope_head_dim))
         if self.mla_absorb:
             self.register_buffer("w_kc", None, persistent=False)  # (H_local, Dnope, L)
             self.register_buffer("w_vc", None, persistent=False)  # (H_local, Dv,    L)
-            self.register_buffer("fused_qkv_a_proj_weight", None, persistent=False)  # (q_lora+L+Drope, hidden)
-            self.register_buffer("fused_qkv_a_proj_scale_inv", None, persistent=False)  # dense_fp8
+            self.register_module("fused_qkv_a_proj", None)  # (q_lora+L+Drope, hidden), an fp8 linear with dense_fp8
             self.lora_unservable = dict.fromkeys(
                 self._ABSORBED_SOURCE_PROJS, "folded into the absorbed MLA weights at load (mla_absorb)")
         self._kv_key = kv_key
@@ -244,22 +274,17 @@ class MLAAttention(nn.Module):
                 "mla_absorb forward requires process_weights_after_loading() to "
                 "have built w_kc/w_vc from kv_b_proj first"
             )
-        if self.fused_qkv_a_proj_weight is None:
-            raise RuntimeError(
-                "mla_absorb forward requires process_weights_after_loading() to "
-                "have built fused_qkv_a_proj_weight first"
-            )
-        num_tokens = hidden_states.shape[0]
-        h = self.num_heads
-
-        if self.fp8_block is None:
-            fused = F.linear(hidden_states, self.fused_qkv_a_proj_weight)
-        else:
-            fused = fp8_block_linear(hidden_states, self.fused_qkv_a_proj_weight,
-                                     self.fused_qkv_a_proj_scale_inv, self.fp8_block,
-                                     use_reference=self.fp8_reference)
+        fused = self._qkv_a(hidden_states)
         attn_latent = self._attend_state(fused, hidden_states, position_ids, **sparse)
         return self.o_proj(self._out(attn_latent))
+
+    def _qkv_a(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The two down projections in one GEMM: ``(T, q_lora + L + Drope)``."""
+        return self.fused_qkv_a_proj(hidden_states)
+
+    @property
+    def fused_qkv_a_proj_weight(self) -> torch.Tensor | None:
+        return None if self.fused_qkv_a_proj is None else self.fused_qkv_a_proj.weight
 
     def _attend_state(self, fused, hidden_states, position_ids, **sparse) -> torch.Tensor:
         """The absorbed path on the latent array's handle: `mla_prep_attend` on a layer that picks no positions, whose
@@ -298,12 +323,7 @@ class MLAAttention(nn.Module):
         n, h = hidden_states.shape[0], self.num_heads
         if not self.mla_absorb:
             return self._block_row_naive(hidden_states, position_ids, row, block, rows)
-        if self.fp8_block is None:
-            fused = F.linear(hidden_states, self.fused_qkv_a_proj_weight)
-        else:
-            fused = fp8_block_linear(hidden_states, self.fused_qkv_a_proj_weight,
-                                     self.fused_qkv_a_proj_scale_inv, self.fp8_block,
-                                     use_reference=self.fp8_reference)
+        fused = self._qkv_a(hidden_states)
         if self.qk_rope_head_dim == 0:
             q_c, latent = self._latent_rows(fused)
             q_nope = self.q_b_proj(q_c).view(n, h, self.qk_head_dim)
@@ -311,7 +331,8 @@ class MLAAttention(nn.Module):
         else:
             q_c, kv_a, k_pe = fused.split(
                 [self.q_a_proj.out_features, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-            q = self.q_b_proj(self.q_a_layernorm(q_c.contiguous())).view(n, h, self.qk_head_dim)
+            q_c = self.q_a_layernorm(q_c.contiguous())
+            q = self.q_b_proj(q_c).view(n, h, self.qk_head_dim)
             q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
             kv_c = self.kv_a_layernorm(kv_a.clone(memory_format=torch.contiguous_format))
             q_pe, k_pe = self._rope(position_ids, q_pe, k_pe.reshape(n, 1, self.qk_rope_head_dim))
@@ -320,11 +341,12 @@ class MLAAttention(nn.Module):
             q_pe_all[:, row] = q_pe
         latents = rows.setdefault("latent", latent.new_zeros(n, block, latent.shape[-1]))
         latents[:, row] = latent
+        selection = self._select_block_row(hidden_states, q_c, position_ids, row, block, rows)
         q_nope_all = q_nope.new_zeros(n, block, h, self.kv_lora_rank)
         q_nope_all[:, row] = torch.einsum("thd,hdl->thl", q_nope, self.w_kc)
         attn = self._write_and_attend(
             q_nope_all.view(n * block, h, -1), latents.view(n * block, -1), None,
-            q_pe=None if q_pe_all is None else q_pe_all.view(n * block, h, -1), keep=False)
+            q_pe=None if q_pe_all is None else q_pe_all.view(n * block, h, -1), keep=False, selected=selection)
         out = self._out(attn.view(n, block, h, -1)[:, row])
         return self.o_proj(out)
 
@@ -392,6 +414,12 @@ class MLAAttention(nn.Module):
 
         if latent is None:
             latent = torch.cat([kv_c, k_pe], dim=-1).squeeze(1)  # the cache rows (T, L + Drope)
+        return self._attend_latent(q_nope, latent, q_pe, selection, **sparse)
+
+    def _attend_latent(self, q_nope, latent, q_pe, selection, **sparse) -> torch.Tensor:
+        """Add the step's cache rows ``latent`` and attend the absorbed query over ``selection``'s rows of the cache
+        (every row where None)."""
+        del sparse
         return self._write_and_attend(q_nope, latent, None, q_pe=q_pe, selected=selection)
 
     def _latent_rows(self, fused: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -418,7 +446,16 @@ class MLAAttention(nn.Module):
         del hidden_states, q_c, position_ids, sparse
         return None
 
-    # The absorbed forward reads only w_kc / w_vc / fused_qkv_a_proj_weight;
+    def _select_block_row(
+        self, hidden_states, q_c, position_ids, row: int, block: int, rows: dict,
+    ) -> torch.Tensor | None:
+        """``_select`` for ``forward_block_row``: the picks of all the step's ``block`` rows a request, of which only
+        ``row``'s query is there, or None for every cached row (the default). ``rows`` is the pass's, for whatever else
+        the layer keeps beside a latent."""
+        del hidden_states, q_c, position_ids, row, block, rows
+        return None
+
+    # The absorbed forward reads only w_kc / w_vc / fused_qkv_a_proj;
     # these source projections would otherwise stay resident for the process
     # lifetime (~2.8 GB per rank on GLM-5.2's TP8 full model — KV pages lost).
     _ABSORBED_SOURCE_PROJS = ("q_a_proj", "kv_a_proj_with_mqa", "kv_b_proj")
@@ -442,16 +479,31 @@ class MLAAttention(nn.Module):
         # already contiguous views, and a view would pin the storage we free
         self.w_kc = w_kc.clone(memory_format=torch.contiguous_format)  # (H_local, Dnope, L)
         self.w_vc = w_vc.clone(memory_format=torch.contiguous_format)  # (H_local, Dv,    L)
+        self._balance_latent()
 
-        self.fused_qkv_a_proj_weight = torch.cat(
-            [self.q_a_proj.weight, self.kv_a_proj_with_mqa.weight], dim=0).contiguous()
-        if self.fp8_block is not None:
-            # q_a's rows end on a scale block boundary, so kv_a's blocks stack right after
-            assert self.q_a_proj.out_features % self.fp8_block[0] == 0
-            self.fused_qkv_a_proj_scale_inv = torch.cat(
-                [self.q_a_proj.weight_scale_inv, self.kv_a_proj_with_mqa.weight_scale_inv],
-                dim=0).contiguous()
+        q_a, kv_a = self.q_a_proj, self.kv_a_proj_with_mqa
+        if self._fp8 is None:
+            self.fused_qkv_a_proj = StackedLinear(torch.cat([q_a.weight, kv_a.weight], dim=0).detach().contiguous())
+        else:
+            # Stacked in the checkpoint's row-major scales, before the linear puts them in its kernel's
+            # layout: a tile of MXFP8's swizzled ones spans 128 rows.
+            with torch.device("meta"):
+                fused = self._fp8.linear(q_a.in_features, q_a.out_features + kv_a.out_features)
+            fused.stack_rows(q_a, kv_a)
+            fused.process_weights_after_loading(q_a.weight.device)
+            self.fused_qkv_a_proj = fused
         self._release_absorbed_sources()
+
+    def _balance_latent(self) -> None:
+        """Move each latent channel's power of two from the norm that writes it to the two projections that read it.
+        That changes no product, so no output's bits, and every entry is then near 1. GLM-5.4's norms are 0.002 in its
+        first layers and 0.9 in its last, and fp8 (e4m3) pages, which hold an entry at a scale of 1, end at 0.002."""
+        norm = self.kv_a_layernorm.weight.detach()
+        size = norm.float().abs()
+        power = torch.exp2(torch.where(size > 0, size, 1.0).log2().round())
+        norm.copy_(norm.float() / power)
+        for weight in (self.w_kc, self.w_vc):
+            weight.copy_(weight.float() * power)
 
     @property
     def absorbed_sources_released(self) -> bool:

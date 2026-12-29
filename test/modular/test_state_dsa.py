@@ -20,11 +20,13 @@ import pytest
 import torch
 from test_state_declaration_checks import _StubModel
 
+from mstar.engine.resources.attn.config import AttentionStep
+from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAManager
 from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSAStep
 from mstar.engine.resources.dsa.manager import DSAManager
-from mstar.engine.resources.kv.config import AuxPlanes
+from mstar.engine.resources.kv.config import AuxPlanes, KVLayout, PagedKVConfig
 from mstar.engine.resources.kv.plan import PagedIndptrs, SequenceView
-from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
+from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext, SubmoduleStep
 from mstar.engine.state import (
     Array,
     ArrayStep,
@@ -105,14 +107,14 @@ class _StubMLA:
     def __init__(self):
         self.runs = 0
 
-    def run(self, q, label=None, kv_cache_layer=None, q_pe=None):
+    def run(self, q, label=None, kv_cache_layer=None, q_pe=None, return_lse=False):
         self.runs += 1
         return torch.zeros_like(q)
 
 
 def _dsa(pages: _Pages) -> DSAManager:
     kv = SimpleNamespace(tokens_per_page=PAGE, max_seq_len=SLOTS, num_qo_heads=HEADS, kv_lora_rank=RANK,
-                         qk_rope_head_dim=ROPE)
+                         qk_rope_head_dim=ROPE, quant=None)
     dsa = DSAManager(DSAConfig(kv_cache="kv", topk=COUNT, sm_scale=SCALE, dense_below_topk=True, index_head_dim=DIM),
                      kv, torch.device("cpu"))
     dsa.bind_dependencies({"kv": pages})
@@ -268,6 +270,83 @@ def test_a_selected_read_attends_the_picks_through_the_resource_at_its_scale():
     q, q_pe = torch.randn(9, HEADS, RANK), torch.randn(9, HEADS, ROPE)
     expected = dsa.attend(picks, q, q_pe, pages.layer_view(0), SCALE)
     assert torch.equal(latent.read(0, q, q_pe=q_pe, selected=picks), expected)
+    out, lse = latent.read(0, q, q_pe=q_pe, selected=picks, return_lse=True)
+    rows = pages.layer_view(0).reshape(-1, RANK + ROPE)
+    scores = [torch.cat([q[t], q_pe[t]], -1) @ rows[picks[t][picks[t] >= 0].long()].T * SCALE for t in range(9)]
+    assert torch.equal(out, expected)
+    assert torch.allclose(lse, torch.stack([s.logsumexp(-1) for s in scores]), atol=1e-5)
+
+
+class _CountedPlan:
+    _qo_indptr_buf, _kv_len_buf = torch.tensor([0, 1]), torch.tensor([9])
+
+    def __init__(self, mla):
+        self._mla = mla
+
+    def plan(self, *args, **kwargs):
+        self._mla.plans += 1
+
+    def run(self, q, *args, **kwargs):
+        return torch.zeros_like(q)
+
+
+class _CapturedMLA(FlashInferMLAManager):
+    """The MLA resource, whose captured wrapper counts its plans and runs no kernel."""
+
+    def __init__(self):
+        super().__init__("kv", torch.device("cpu"), torch.float32, PagedKVConfig(
+            num_layers=LAYERS, num_kv_heads=1, head_dim=RANK + ROPE, max_seq_len=SLOTS, page_size=PAGE,
+            max_num_pages=PAGES, num_qo_heads=HEADS, layout=KVLayout.MLA, kv_lora_rank=RANK, qk_rope_head_dim=ROPE,
+        ), sm_scale=SCALE)
+        self.plans = 0
+        self.wrapper = _CountedPlan(self)
+
+    def _cg_wrapper(self, lease, label, num_rows):
+        return self.wrapper
+
+    def step(self, capture: bool) -> None:
+        indptrs = PagedIndptrs(
+            qo_indptr=torch.tensor([0, 1]), paged_kv_indptr=torch.tensor([0, 3]),
+            paged_kv_indices=torch.tensor([1, 2, 3]), paged_kv_last_page_len=torch.tensor([1]))
+        self.plan(AttentionStep(), StepContext(
+            request_ids=(1,), graph_walk="any", slot=0, capture=capture,
+            slot_lease=SlotLease(slot=0, bucket=BucketKey("any", 1, 1)),
+            plan_results={"kv": {"main": SimpleNamespace(cpu_indptrs=indptrs)}}))
+
+
+@pytest.mark.parametrize("takes, planned", [
+    ("the picks", False), ("the picks, and one layer every entry", True), ("the picks, and the rows' offsets", True),
+    ("the picks, and the rows' lengths", True),
+])
+def test_a_replay_plans_the_dense_read_only_where_its_capture_took_it(takes, planned):
+    """A captured step's `Selected` reads leave the dense plan unread when each passes picks, and its replays then make
+    none. One layer that passes none reads it in the graph, as a draft pass does (`MLAAttention.forward_block_row`), and
+    so does a forward that takes a buffer the plan fills, so the plan depends on neither the walk nor the mask alone."""
+    pages, mla = _Pages(), _CapturedMLA()
+    dsa = _dsa(pages)
+    _plan(dsa, pages, [1, 2, 3], 8, 9)
+    latent, _ = _handles(dsa, pages, 1, mla=mla)
+    q, q_pe, picks = torch.randn(1, HEADS, RANK), torch.randn(1, HEADS, ROPE), torch.tensor([[4, 5, 6, 8]])
+    for _ in range(2):  # the warm-up's plan, then the capture's
+        mla.step(capture=True)
+        latent.read(0, q, q_pe=q_pe, selected=picks)
+        if "every entry" in takes:
+            latent.read(1, q, q_pe=q_pe)
+        elif "offsets" in takes:
+            mla.qo_indptr_buf("main")
+        elif "lengths" in takes:
+            mla.kv_len_buf("main")
+    assert mla.plans == 2
+    mla.step(capture=False)
+    mla.step(capture=False)
+    assert mla.plans == (4 if planned else 2)
+    if not planned:
+        # nothing can attend the plan the step left out
+        with pytest.raises(KeyError):
+            mla.run(q, "main", q_pe=q_pe)
+        # another capture on the wrapper plans it again
+        mla.step(capture=True)
+        assert mla.plans == 3
 
 
 def test_a_topk_array_takes_no_prior():
@@ -315,3 +394,37 @@ def test_the_debug_check_of_the_picks_reads_no_host_value_in_a_capture(monkeypat
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     latent.read(1, q, q_pe=q_pe, selected=picks)
     assert len(checked) == 1, "a capture would sync on the check's host read"
+
+
+def test_a_read_asks_cuda_nothing_for_a_debug_check_that_is_off(monkeypatch):
+    from mstar.engine.state import adapters
+
+    def asked():
+        raise AssertionError("a served read asked CUDA whether it is capturing")
+
+    monkeypatch.setattr(torch.cuda, "is_available", asked)
+    query, picks = torch.zeros(2, 1, 4), torch.tensor([[3, 1], [2, -1]], dtype=torch.int32)
+    for on, host in ((False, object()), (True, None)):
+        monkeypatch.setattr(adapters, "_DEBUG_ASSERTS", on)
+        dsa = SimpleNamespace(current=lambda label, host=host: SimpleNamespace(host=host),
+                              attend=lambda selected, *args, **kwargs: selected)
+        read = adapters._SelectedRead(SimpleNamespace(name="kv"), None, dsa, 1.0)
+        assert read.run(query, label="main", kv_cache_layer=query, q_pe=query, selected=picks) is picks
+
+
+def test_the_debug_check_of_a_steps_picks_leaves_a_captures_stand_in_rows_alone(monkeypatch):
+    """They sit on the pool's sink page, over and over, so one past a page names a slot twice."""
+    from mstar.engine.state import adapters
+
+    monkeypatch.setattr(adapters, "_DEBUG_ASSERTS", True)
+    twice, query = torch.tensor([[3, 1, 3], [2, -1, -1]], dtype=torch.int32), torch.zeros(2, 1, 4)
+    for host, refused in ((object(), True), (None, False)):
+        dsa = SimpleNamespace(current=lambda label, host=host: SimpleNamespace(host=host),
+                              attend=lambda selected, *args, **kwargs: selected)
+        read = adapters._SelectedRead(SimpleNamespace(name="kv"), None, dsa, 1.0)
+        args = {"label": "main", "kv_cache_layer": query, "q_pe": query}
+        if refused:
+            with pytest.raises(ValueError, match="selected names a position twice in row 0"):
+                read.run(query, selected=twice, **args)
+        else:
+            assert read.run(query, selected=twice, **args) is twice

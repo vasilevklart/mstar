@@ -542,9 +542,11 @@ def test_shipped_tables_are_well_formed(path):
                 assert set(down) == {"bn", "bc", "warps"}
             assert set(tuning.router or ()) == ({"bk", "splits", "warps"} if fp8 else set())
         if op.name == "fp8_linear":
-            for _, choice in entry.rows:
+            for tokens, choice in entry.rows:
                 if choice.impl == "w8a16" and choice.config is not None:
                     assert {"DOT", "BN", "BK", "SPLIT", "STAGES", "num_warps"} <= set(choice.config)
+                    # the FMA tile keeps an accumulator per token, up to 4
+                    assert choice.config["DOT"] or tokens in range(1, 5)
 
 
 @pytest.mark.parametrize("path", sorted(TABLE_DIR.glob("moe_decode/*.json")), ids=lambda p: p.name)
@@ -565,6 +567,41 @@ def test_every_fp8_moe_decode_entry_was_swept_under_the_clamp_its_models_run(pat
         assert models, f"no model in benchmark.kernels.moe_decode.MODELS has experts of {shape}"
         assert "swiglu_limit" in entry.provenance, f"{shape}: the provenance records no swiglu_limit"
         assert set(models.values()) == {entry.provenance["swiglu_limit"]}, (shape, models)
+
+
+@pytest.mark.parametrize("n, k, glu", [(2624, 6144, False), (6144, 256, False), (256, 6144, True)])
+def test_the_fp8_linear_sweep_times_only_tiles_the_kernel_takes(n, k, glu):
+    """Every candidate launches as written: ``_w8a16``'s asserts pass, and no split is dropped."""
+    pytest.importorskip("triton")
+    from benchmark.kernels.fp8_linear import DEFAULT_BUCKETS, candidates
+    from mstar.utils.dense_fp8 import _MAX_TILES
+
+    for m in DEFAULT_BUCKETS:
+        tiles = list(candidates(m, n, k, glu))
+        assert tiles and len({json.dumps(t) for t in tiles}) == len(tiles)
+        for t in tiles:
+            assert k % (t["SPLIT"] * t["BK"]) == 0 and 128 % t["BN"] == 0 and not (glu and n % t["BN"])
+            assert t["DOT"] or m <= 4
+            assert t["SPLIT"] == 1 or -(-n // t["BN"]) * -(-m // t.get("TB", 4)) <= _MAX_TILES
+
+
+def test_the_fp8_linear_sweep_refuses_rows_the_kernel_would_refuse():
+    pytest.importorskip("triton")
+    from benchmark.kernels.fp8_linear import Fp8LinearSweep
+    from mstar.kernels.table import TableEntry
+
+    sweeper = object.__new__(Fp8LinearSweep)
+    sweeper.unavailable = {"cublas": "SM90 only"}
+    fma, dot = ({"DOT": d, "BN": 8, "BK": 128, "SPLIT": 1, "STAGES": 3, "num_warps": 4} for d in (False, True))
+
+    def check(*rows):
+        sweeper.check(TableEntry("fp8_linear", "float8_e4m3fn", (), rows, {}, "t"))
+
+    check((4, Choice("w8a16", fma)), (None, Choice("w8a16", dot)))
+    with pytest.raises(ValueError, match="FMA tile"):
+        check((4, Choice("w8a16", dot)), (None, Choice("w8a16", fma)))
+    with pytest.raises(ValueError, match="can't run here"):
+        check((None, Choice("cublas")))
 
 
 def test_every_model_that_runs_the_moe_decode_kernels_is_one_the_sweep_knows():

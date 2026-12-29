@@ -151,8 +151,10 @@ def _reference(model: Glm5NextModel) -> list:
     if VISION_ATTN in by_key:
         by_key[VISION_ATTN].labels = frozenset({"main"})
     by_key[KV_CACHE].config.max_seq_len = cfg.context_limit * (k + 1)
+    by_key[ATTN].config.verify_span = k + 1  # the row a resident step would lay out
     if cfg.dsa_long_context:
         by_key["dsa"].resource_key = INDEX_KEYS
+        by_key[ATTN].config.picked = True  # every latent read names its entries, so it plans no attention
         if k:
             # rewound latents: no rope slot marking holes, the context's rows, and the MTP layer's index plane
             kv = by_key[KV_CACHE].config

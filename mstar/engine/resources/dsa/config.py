@@ -11,6 +11,8 @@ from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.kv.config import PagedKVConfig
+    from mstar.engine.resources.kv.format import KVFormatName
 
 # the MLA cache's aux planes (``PagedKVConfig.aux_planes``) that hold the index keys
 INDEX_PLANES = "dsa_index"
@@ -59,8 +61,8 @@ class DSAConfig:
     index_head_dim: int | None = None
     # the indexer's query heads, every one scoring every key
     index_heads: int | None = None
-    # bytes of fp32 scores an eager prefill's selection holds per launch: a chunk of rows is
-    # as wide as its last row's pools
+    # bytes of fp32 scores a selection holds per launch: an eager prefill's chunk of rows is as
+    # wide as its last row's pools, a captured step's as the pools it was captured for
     prefill_score_bytes: int = 256 << 20
     # under TP, each rank selects a block of a long prefill's rows and the blocks are
     # all-gathered, instead of every rank selecting every row
@@ -82,6 +84,12 @@ class DSASpec(NodeResourceSpec):
 
     def depends_on(self) -> set[str]:
         return {self.config.kv_cache}
+
+    def kv_formats(self, key: str, pool: "PagedKVConfig") -> frozenset["KVFormatName"]:
+        # TRT-LLM's kernel attends fp8 latents too; the manager refuses them where it can't run
+        from mstar.engine.resources.kv.format import PLAIN_FORMATS, KVFormatName
+
+        return frozenset({*PLAIN_FORMATS, KVFormatName.FP8_E4M3FN})
 
     @property
     def resource_class(self) -> "type[Resource]":

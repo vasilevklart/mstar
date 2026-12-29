@@ -122,7 +122,7 @@ class Inkling2Experts(nn.Module):
         self.expert_bounds.copy_(torch.tensor([0, self.num_experts], dtype=torch.int32))
         self._arch = current_platform.cuda_capability(device)[0]
         if self._arch == 10:
-            # registers torch.ops.mstar.inkling2_moe
+            # registers torch.ops.mstar.block_scaled_moe
             from mstar.model.inkling2.ops.experts.experts import NUM_COUNTERS, load_kernels
 
             self._set_buffer("counters", torch.zeros(NUM_COUNTERS, dtype=torch.int32, device=device))
@@ -139,7 +139,7 @@ class Inkling2Experts(nn.Module):
             self._repack_for_humming()
 
     def _repack_for_humming(self) -> None:
-        # registers torch.ops.mstar.inkling2_moe_sm90
+        # registers torch.ops.mstar.block_scaled_moe_sm90
         from mstar.model.inkling2.ops.experts.experts import HummingExperts, register_humming
 
         nvfp4 = self.weight_format == "nvfp4"
@@ -163,11 +163,11 @@ class Inkling2Experts(nn.Module):
         if self._arch is None:
             raise RuntimeError("Inkling2Experts.finalize must run after the weights load, before the first forward")
         if self._arch == 9:
-            return torch.ops.mstar.inkling2_moe_sm90(
+            return torch.ops.mstar.block_scaled_moe_sm90(
                 hidden_states, padding, self.gate_weight, self.gate_bias, self.expert_bounds, self._humming_key,
                 self.top_k, self.route_scale, *self.softcaps,
             )
-        return torch.ops.mstar.inkling2_moe(
+        return torch.ops.mstar.block_scaled_moe(
             hidden_states, padding, self.gate_weight, self.gate_bias, self.counters, self.counts,
             self.expert_bounds, self.ones, self.gate_up_proj, self.gate_up_scale, self.down_proj, self.down_scale,
             *self._scales("gate_up"), *self._scales("down"), self.top_k, self.route_scale, *self.softcaps,

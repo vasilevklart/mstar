@@ -6,6 +6,7 @@ from mstar.distributed.utils import divide, kv_head_replicas, kv_heads_of_rank, 
 from mstar.engine.resources.lora.config import LoraTarget
 from mstar.model.components.lora.capable import LoraBound, LoraCapable, apply_lora
 from mstar.model.components.quant_linear import QuantCapability, QuantWeight
+from mstar.utils import low_row_gemm
 
 
 class _ColumnLora(LoraBound):
@@ -50,6 +51,9 @@ class ColumnParallelLinear(nn.Module, LoraCapable):
 
     lora_twin = _ColumnLora
     quant_twin = QuantWeight
+
+    # whether a few-row step takes `low_row_gemm`'s kernels, which `low_row_gemm.take` turns on
+    takes_low_rows = False
 
     def __init__(
         self,
@@ -158,7 +162,7 @@ class ColumnParallelLinear(nn.Module, LoraCapable):
 
     def _gemm(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
         """``x`` times this rank's weight, plus ``bias`` when given: the step a format's twin replaces."""
-        return torch.nn.functional.linear(x, self.weight, bias)
+        return low_row_gemm.linear(x, self.weight, bias, low_row=self.takes_low_rows)
 
     def _gather(self, output_parallel: torch.Tensor) -> torch.Tensor:
         if self.gather_output and self.tp_size > 1:
@@ -414,6 +418,9 @@ class RowParallelLinear(nn.Module, LoraCapable):
     lora_twin = _RowLora
     quant_twin = QuantWeight
 
+    # whether a few-row step takes `low_row_gemm`'s kernels, which `low_row_gemm.take` turns on
+    takes_low_rows = False
+
     def __init__(
         self,
         comm_group: CommGroup,
@@ -528,7 +535,7 @@ class RowParallelLinear(nn.Module, LoraCapable):
 
     def _gemm(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
         """``x`` times this rank's weight, plus ``bias`` when given: the step a format's twin replaces."""
-        return torch.nn.functional.linear(x, self.weight, bias)
+        return low_row_gemm.linear(x, self.weight, bias, low_row=self.takes_low_rows)
 
     def _reduce(self, output_parallel: torch.Tensor) -> torch.Tensor:
         if self.reduce_results and self.tp_size > 1:

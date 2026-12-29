@@ -94,10 +94,23 @@ class Glm5NextMLAAttention(MLAAttention):
         q, weights = self.indexer.query_and_weights(q_c, hidden_states)
         return self.keys.read(self.layer, q, weights=weights)
 
-    def forward_block_row(
-        self, hidden_states: torch.Tensor, row: int, latents: torch.Tensor,
-    ) -> torch.Tensor:
-        """``MLAAttention.forward_block_row`` over ``latents (N, block, L)``, the step's
-        cache rows so far, which the MTP step allocates."""
-        return super().forward_block_row(
-            hidden_states, None, row, latents.shape[1], {"latent": latents})
+    def _select_block_row(self, hidden_states, q_c, position_ids, row, block, rows):
+        """Under dsa_long_context a draft picks its pools as every other row does. The block's index keys so far go in
+        first, over what the last step's rejected rows left there. So no read of the latents plans dense attention,
+        which costs the host a millisecond of each verify step."""
+        if self.keys is None:
+            return None
+        n, d, heads = hidden_states.shape[0], self.indexer.head_dim, self.indexer.n_heads
+        k, gate = self.indexer.keys_and_gate(hidden_states)
+        keys = rows.setdefault("keys", k.new_zeros(n, block, 2 * d))
+        keys[:, row] = torch.cat([k, gate], dim=-1)
+        k, gate = keys.view(n * block, 2 * d).split(d, dim=-1)
+        self.keys.add(self.layer, k=k, gate=gate, prior=self.indexer.index_kpool_compress_ape, keep=False)
+        q, weights = self.indexer.query_and_weights(q_c, hidden_states)
+        queries, scales = q.new_zeros(n, block, heads, d), weights.new_zeros(n, block, heads)
+        queries[:, row], scales[:, row] = q, weights
+        return self.keys.read(self.layer, queries.view(n * block, heads, d), weights=scales.view(n * block, heads))
+
+    def forward_block_row(self, hidden_states: torch.Tensor, row: int, rows: dict[str, torch.Tensor]) -> torch.Tensor:
+        """``MLAAttention.forward_block_row`` over ``rows``, whose ``latent (N, block, L)`` the MTP step allocates."""
+        return super().forward_block_row(hidden_states, None, row, rows["latent"].shape[1], rows)

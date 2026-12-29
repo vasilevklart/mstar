@@ -114,9 +114,9 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     model declares the array's ``verify_span`` of ``k + 1`` and ``Sampler(verify=k)``. A decode row reads its token
     routed, the last of the run the engine's token cut emitted (`TokenStop.verify_walk`), and no step mixes a prompt
     into decode. ``asynchronous`` instead reads it off the sampler's slot master, where the verify put it, so the
-    engine can plan a step while the one before it runs; the run is still routed, for the cut. With ``fallback`` too,
-    the engine plans each step once the last one is cut where it can't plan ahead, instead of refusing to start; the
-    rows still read their anchors on the device. The drafter is a module with:
+    engine can plan a step while the one before it runs; the run, once cut, goes to the client as values. With
+    ``fallback`` too, the engine plans each step once the last one is cut where it can't plan ahead, instead of
+    refusing to start; the rows still read their anchors on the device. The drafter is a module with:
 
     - ``k``, the drafts a step, and ``taps``, the decoder layers whose entering streams it reads;
     - ``carries``, the names of the arrays it carries between steps beside its layers' entries in ``KV_CACHE`` (a
@@ -255,16 +255,12 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         # decode alone: the walk ``enable_repeats`` vouches for
         return self._repeat_walks & {self.DECODE_WALK}
 
-    def device_loopback_signals(self, graph_walk: str) -> frozenset[str]:
-        # a verify step routes its run, which the engine's token cut ends, and only its next token stays on the device
-        if self._drafts and graph_walk == self.DECODE_WALK:
-            return frozenset()
-        return super().device_loopback_signals(graph_walk)
-
     def inline_signals(self, graph_walk: str) -> dict[str, str]:
+        signals = super().inline_signals(graph_walk)
         if self._drafts and graph_walk == self.DECODE_WALK:
-            return {}
-        return super().inline_signals(graph_walk)
+            # a verify row's whole run, which the engine's token cut ends
+            return dict.fromkeys(signals, VERIFY_TOKENS)
+        return signals
 
     def uniform_row_inputs(self, graph_walk: str, has_loopback: bool = False) -> ARNodeInputs | None:
         if self._drafts and graph_walk == self.DECODE_WALK:
@@ -340,24 +336,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
                 input_ids=torch.zeros(n, dtype=torch.long, device=device), input_seq_len=n,
             )
 
-        def media(n: int) -> ARNodeInputs:
-            # the prompt-ordered media of every encoder and its mask, `n` rows
-            # each; the mask on the host, as `_media_inputs` builds it, since a
-            # replay pads real rows with these. A row advances the position
-            # counter by its own length, so a replay's padding row (n = 0)
-            # moves nothing beside real rows that place their own positions.
-            return ARNodeInputs(
-                input_seq_len=n,
-                resource_step_info=n,
-                input_ids=torch.zeros(n, dtype=torch.long, device=device),
-                tensor_inputs={
-                    MEDIA_EMBEDS: torch.zeros(
-                        (n, self.config.hidden_size), device=device, dtype=self.model.embed_dtype,
-                    ),
-                    MEDIA_MASK: torch.zeros(n, dtype=torch.bool),
-                },
-            )
-
+        media = functools.partial(self._media_capture_row, device)
         configs: list[AcceleratorGraphConfig] = [
             BatchedAcceleratorGraphConfig(
                 capture_graph_walk=self.DECODE_WALK,
@@ -402,6 +381,21 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         if self._drafts:
             return [config for config in configs if config.capture_graph_walk != MIXED]
         return configs
+
+    def _media_capture_row(self, device: torch.device, n: int) -> ARNodeInputs:
+        """A media capture's row of ``n`` tokens: the prompt-ordered media of every encoder and its mask, ``n`` rows
+        each; the mask on the host, as `_media_inputs` builds it, since a replay pads real rows with these. A row
+        advances the position counter by its own length, so a replay's padding row (n = 0) moves nothing beside real
+        rows that place their own positions."""
+        return ARNodeInputs(
+            input_seq_len=n,
+            resource_step_info=n,
+            input_ids=torch.zeros(n, dtype=torch.long, device=device),
+            tensor_inputs={
+                MEDIA_EMBEDS: torch.zeros((n, self.config.hidden_size), device=device, dtype=self.model.embed_dtype),
+                MEDIA_MASK: torch.zeros(n, dtype=torch.bool),
+            },
+        )
 
     def _decode_capture_row(self, device: torch.device) -> ARNodeInputs:
         """The decode capture's row: one token, and a verify row's drafts after it, whose propose, target, verify and

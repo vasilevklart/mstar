@@ -2,17 +2,37 @@
 
 Each refusal comes from the owner of the decision: the state adapter for which pools a state-contract Array declares,
 the pool's layout for what its pages store on the node's SP ranks, and every resource over the pool for what it
-reads. A pool off the contract can be written or read from a model's forward, where no format is asked. Until a
-reader lists fp8, every fp8 deployment is refused by its reader, and none fails later on a worker.
+reads. A pool off the contract can be written or read from a model's forward, where no format is asked. DSA's picks
+are the one read that lists fp8, so every other fp8 deployment is refused by its reader, and none fails later on a
+worker.
 """
 
+import dataclasses
+
 import pytest
+import torch
 import yaml
 from test_startup_graph_validation import ROOT, _qwen3_asr
 from test_state_build_specs import _gdn
-from test_validate_deployment import _cfg, _mla_llm, _Model, _paged_llm, _problems, _refused, _shard
+from test_validate_deployment import _cfg, _Model, _paged_llm, _problems, _refused, _shard, _validate
 
-from mstar.engine.state import Array, Attend, Bidirectional, Causal, KVEntry, KVFormatName, PagedNHD, Read, Window
+from mstar.engine.state import (
+    Array,
+    Attend,
+    Bidirectional,
+    Causal,
+    Entry,
+    KPoolTopK,
+    KVEntry,
+    KVFormatName,
+    LatentAttend,
+    LatentEntry,
+    PagedNHD,
+    Read,
+    Selected,
+    TensorType,
+    Window,
+)
 from mstar.model.base import KVLabel
 
 FP8 = {"kv": {"quant": {"format": "fp8_e4m3fn"}}}
@@ -40,10 +60,18 @@ def test_a_hand_written_pool_is_refused_since_its_writes_and_reads_skip_the_cont
              r"be quantized")
 
 
-def test_an_mla_pool_is_refused_by_its_layout(tmp_path):
-    problems = _problems(_mla_llm(), _cfg(tmp_path, resources=FP8))
-    assert "resources.kv: quant stores the pool in fp8_e4m3fn, which its MLA pages don't store. They store bfloat16, " \
-           "float16, float32, float64" in problems, problems
+def test_an_mla_pool_is_refused_by_the_dense_read_of_its_latents(tmp_path):
+    """FlashInfer's dense MLA reads bf16. The kernel of a read through DSA's picks reads fp8 too."""
+    latent = Array("kv", nodes={"llm"}, layers={0, 1}, entry=LatentEntry(rank=8, rope_dim=0, dtype=torch.bfloat16),
+                   max_len=64, reads={"attn": Read(mask=Causal(), op=LatentAttend(4, scale=0.1))})
+    asks = r"resources\.kv: quant stores the pool in fp8_e4m3fn, and resource 'attn' \(AttentionSpec\) reads it in"
+    _refused(_Declaring(latent), _cfg(tmp_path, resources=FP8), asks)
+
+    keys = Array("keys", nodes={"llm"}, layers={0, 1}, max_len=64, entry=Entry(tensors={
+        "k": TensorType((16,), dtype=None), "gate": TensorType((16,), dtype=None)}),
+        reads={"topk": Read(mask=Causal(), op=KPoolTopK(32, heads=16, pool=4))})
+    picked = dataclasses.replace(latent, reads={"attn": Read(mask=Selected("keys"), op=LatentAttend(4, scale=0.1))})
+    _validate(_Declaring(picked, keys), _cfg(tmp_path, resources=FP8))
 
 
 def test_a_pool_of_full_and_sliding_layers_is_left_to_its_readers(tmp_path):

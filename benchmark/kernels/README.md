@@ -37,7 +37,9 @@ gets faster on a GPU without a change to model code.
    (see `.claude/skills/benchmarking`). Then `--write` puts the entry into the package's table,
    with the GPU, date, versions, commit and command it came from, to commit with the numbers.
 
-`--list` prints every op and the shapes each table file covers.
+`--list` prints every op and the shapes each table file covers. To sweep several shapes at once,
+give each GPU its own `--out`, then put the entries into one file with
+`mstar.kernels.table.write_entry`, as the sweep does.
 
 ## How a config is found
 
@@ -104,5 +106,7 @@ gets faster on a GPU without a change to model code.
   numeric last row and a `"*"` row naming `flashinfer`, the resource's default; a sweep writes
   its last bucket's winner as `"*"`, so bound such an entry by hand.
 - `fp8_linear`: the block-fp8 dense linear's kernel by token count (`mstar.utils.dense_fp8`:
-  `w8a16`, `flashinfer` or `cublas`; `--shape N=...,K=...,glu=0|1`, N per half with glu). Tables
-  only for now: its sweep is not ported.
+  `w8a16`; `flashinfer` and `cublas` on SM90; `flashinfer_cutlass` and `flashinfer_trtllm` on SM100
+  and SM103; `--dtype float8_e4m3fn --shape N=...,K=...,glu=0|1`, N per half with glu). Each call's
+  time includes the activation quantization and the SwiGLU. Without flashinfer-jit-cache, the first
+  run on SM100 or SM103 compiles FlashInfer's CUTLASS module, which takes minutes and over 32 GB.

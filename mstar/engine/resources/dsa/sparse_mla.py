@@ -3,17 +3,23 @@
 A DSA indexer picks, per query row, which tokens of the paged MLA cache the row attends.
 FlashInfer's MLA kernel runs over them as one-token pages, the slot list being the page table:
 under a CUDA graph a ``SparseGraphPlan`` re-planned outside the graph every step, otherwise an
-``EagerSparsePlan`` built once per forward. ``reference`` is the same math in torch.
+``EagerSparsePlan`` built once per forward. ``reference`` is the same math in torch. With
+``return_lse`` each also returns the natural log-sum-exp of a row's scores, ``[rows, heads]``
+fp32, by which two banks' partials merge into one softmax (``mstar.utils.mla_banks``). On
+Blackwell a resource takes ``trtllm_mla``'s plans in place of these, where that kernel runs.
 """
 from __future__ import annotations
 
 from collections.abc import Callable
 from typing import NamedTuple
 
+import numpy as np
 import torch
 
 from mstar.engine.resources.attn.workspace import Workspace
+from mstar.utils.fp8_block import FP8_DTYPE
 from mstar.utils.h2d import PinnedStager
+from mstar.utils.quant_fp8 import to_e4m3
 
 # FlashInfer's kernel over one-token pages faults past ~16k rows, so an eager plan attends in
 # chunks of this many rows.
@@ -25,7 +31,7 @@ def uses_kernel(q_nope: torch.Tensor, latent: torch.Tensor) -> bool:
 
     # the kernel reads out of bounds outside its latent shape (a reduced test model's)
     rank = q_nope.shape[-1]
-    return (q_nope.is_cuda and latent.dtype == torch.bfloat16
+    return (q_nope.is_cuda and latent.dtype in (torch.bfloat16, FP8_DTYPE)
             and flashinfer_mla_supports(rank, latent.shape[-1] - rank))
 
 
@@ -82,8 +88,13 @@ class SparseGraphPlan:
     """A CUDA-graph wrapper for ``rows`` query rows of up to ``width`` slots: owned length
     buffers and a view of the capture slot's index buffer (``rows * width + 1`` entries, the
     last a spare for ``_pack``), planned outside the graph every step and read by the replay.
-    ``planned_slots``, pinned int32 zeros of at least ``rows * width``, is what each plan hands
-    FlashInfer for slots; nothing writes it, so every plan can share one."""
+    ``planned_slots``, pinned int32 zeros of at least ``rows * width``, is what a DSA plan hands
+    FlashInfer for slots; nothing writes it, so every plan can share one. With ``packed`` slots
+    passed to ``plan`` (a window's, ``attn/window_mla.py``), ``plan`` queues their copy into
+    ``indices`` on the current stream, and ``attend`` takes ``slots=None``."""
+
+    # a window's slots go to ``plan`` end to end
+    packs = True
 
     def __init__(self, rows: int, width: int, workspace: Workspace,
                  indices: torch.Tensor | None = None, planned_slots: torch.Tensor | None = None):
@@ -103,29 +114,51 @@ class SparseGraphPlan:
         self.wrapper = flashinfer.mla.BatchMLAPagedAttentionWrapper(
             workspace.tensor, use_cuda_graph=True, qo_indptr=self._qo, kv_indptr=self._kv,
             kv_indices=self.indices, kv_len_arr=self._lens, backend="auto")
-        # the slots a plan gives FlashInfer, which reads them on the host, where it needn't wait
+        # the slots a DSA plan gives FlashInfer, which reads them on the host, where it needn't wait
         # for the GPU, and copies them into ``indices``; the replay's _pack overwrites them, and
-        # zeros are slots of any cache
-        self._planned_slots = (torch.zeros(size - 1, dtype=torch.int32, pin_memory=True)
-                               if planned_slots is None else planned_slots[:size - 1])
+        # zeros are slots of any cache (allocated lazily when a plan has no ``packed`` slots)
+        self._planned_slots = None if planned_slots is None else planned_slots[:size - 1]
         self._planned: torch.cuda.Event | None = None
+        # what the plan in the wrapper's buffers was made of, where only the slots may differ
+        self._planned_for: tuple | None = None
 
     def plan(self, lens: list[int], heads: int, kv_lora_rank: int, kpe: int,
-             sm_scale: float) -> None:
+             sm_scale: float, packed: np.ndarray | None = None) -> None:
+        """``packed``: the rows' slots end to end, int32, no row past ``width``. From pinned
+        memory the copy doesn't block, so they must hold until it is done (`PinnedStager.lend`)."""
         assert len(lens) == self.rows
+        if packed is None:
+            lens = _lens(lens, self.width)
+        planned_for = (tuple(lens), heads, kv_lora_rank, kpe, sm_scale)
+        if planned_for == self._planned_for:
+            # FlashInfer's fa2 and fa3 plans don't depend on the slots, so the last one stands. Its copies may sit on
+            # another stream: a step planned ahead and dropped left them on the plan stream.
+            self._planned.wait()
+            if packed is not None:
+                self.indices[:len(packed)].copy_(torch.from_numpy(packed), non_blocking=True)
+            return
+        self._planned_for = None
         if self._planned is not None:
             # the last plan's copy out of the wrapper's pinned buffer may still be queued
             self._planned.synchronize()
-        lens = _lens(lens, self.width)
-        _plan(self._workspace, self.wrapper, self._planned_slots[:sum(lens)], lens, heads,
-              kv_lora_rank, kpe, sm_scale)
+        if packed is not None:
+            slots = torch.from_numpy(packed)
+        else:
+            if self._planned_slots is None:
+                self._planned_slots = torch.zeros(self.rows * self.width, dtype=torch.int32, pin_memory=True)
+            slots = self._planned_slots[:sum(lens)]
+        _plan(self._workspace, self.wrapper, slots, lens, heads, kv_lora_rank, kpe, sm_scale)
         self._planned = torch.cuda.Event()
         self._planned.record()
+        if self.wrapper._backend in ("fa2", "fa3"):
+            self._planned_for = planned_for
 
-    def attend(self, q_nope, q_pe, latent, slots) -> torch.Tensor:
-        # the plan's offsets and lengths are in the wrapper's device buffers by now
-        _pack(self.indices, slots, self._kv, self._lens)
-        return self.wrapper.run(*_split(q_nope, q_pe, latent))
+    def attend(self, q_nope, q_pe, latent, slots=None, return_lse: bool = False):
+        if slots is not None:
+            # the plan's offsets and lengths are in the wrapper's device buffers by now
+            _pack(self.indices, slots, self._kv, self._lens)
+        return self.wrapper.run(*_split(q_nope, q_pe, latent), return_lse=return_lse,
+                                return_lse_base_on_e=return_lse)
 
 
 class SparseChunk(NamedTuple):
@@ -143,21 +176,29 @@ class SparseChunk(NamedTuple):
 class EagerSparsePlan:
     """An eager forward's plan (``EagerSparsePlans.plan``): a wrapper per ``MAX_ROWS`` rows,
     which run in turn. Every layer attends with the same lengths, so it is planned once.
-    ``ran`` is recorded after each layer's runs, which the set's next plan waits for."""
+    ``ran`` is recorded after each layer's runs, which the set's next plan waits for.
+    ``attend`` takes no ``slots`` where the plan was made with ``packed`` ones."""
 
     def __init__(self, chunks: list[SparseChunk], ran: torch.cuda.Event):
         self.chunks = chunks
         self._ran = ran
 
-    def attend(self, q_nope, q_pe, latent, slots) -> torch.Tensor:
+    def attend(self, q_nope, q_pe, latent, slots=None, return_lse: bool = False):
         q_nope, q_pe, ckv, kpe = _split(q_nope, q_pe, latent)
         out = q_nope.new_empty(q_nope.shape)
+        lse = q_nope.new_empty(q_nope.shape[:2], dtype=torch.float32) if return_lse else None
         for chunk in self.chunks:
             rows = slice(chunk.r0, chunk.r1)
-            _pack(chunk.indices, slots[rows], chunk.indptr, chunk.lens)
-            out[rows] = chunk.wrapper.run(q_nope[rows], q_pe[rows], ckv, kpe)
+            if slots is not None:
+                _pack(chunk.indices, slots[rows], chunk.indptr, chunk.lens)
+            part = chunk.wrapper.run(q_nope[rows], q_pe[rows], ckv, kpe, return_lse=return_lse,
+                                     return_lse_base_on_e=return_lse)
+            if return_lse:
+                out[rows], lse[rows] = part
+            else:
+                out[rows] = part
         self._ran.record()
-        return out
+        return (out, lse) if return_lse else out
 
 
 class EagerSparsePlans:
@@ -175,6 +216,8 @@ class EagerSparsePlans:
     set's next plan replaces it, so it is reused only by plans queued after the runs that
     read it."""
 
+    packs = True
+
     def __init__(self, workspace: Workspace):
         self._workspace = workspace
         # per set: (wrapper, index buffer) per chunk of MAX_ROWS rows
@@ -185,7 +228,10 @@ class EagerSparsePlans:
         self._stager = PinnedStager(torch.int32)
 
     def plan(self, lens: list[int], width: int, heads: int, kv_lora_rank: int, kpe: int,
-             sm_scale: float) -> EagerSparsePlan:
+             sm_scale: float, packed: np.ndarray | None = None) -> EagerSparsePlan:
+        """``packed``: the rows' slots end to end, int32, no row past ``width``, where every layer
+        attends the same. From pinned memory their copies don't block, and are done once the
+        forward's stream is past this call."""
         import flashinfer
 
         turn, self._turn = self._turn, 1 - self._turn
@@ -196,7 +242,8 @@ class EagerSparsePlans:
             self._ran = (torch.cuda.Event(), torch.cuda.Event())
         self._stream.wait_event(self._ran[turn])  # a no-op until the set has run
         wrappers = self._sets[turn]
-        lens = _lens(lens, width)
+        if packed is None:
+            lens = _lens(lens, width)
         chunks = []
         for i, r0 in enumerate(range(0, len(lens), MAX_ROWS)):
             r1 = min(r0 + MAX_ROWS, len(lens))
@@ -209,10 +256,16 @@ class EagerSparsePlans:
                     wrappers.append((flashinfer.mla.BatchMLAPagedAttentionWrapper(
                         workspace.tensor, backend="auto"), None))
                 wrapper, indices = wrappers[i]
-                if indices is None or indices.numel() < need:  # new, or a wider plan than its first
-                    indices = torch.zeros(MAX_ROWS * width + 1, dtype=torch.int32, device=device)
-                    wrappers[i] = (wrapper, indices)
-                _plan(workspace, wrapper, indices[:need], lens[r0:r1], heads, kv_lora_rank, kpe,
+                if packed is not None:
+                    taken = int(indptr[-1])
+                    slots_arg = torch.from_numpy(packed[:taken])
+                    packed = packed[taken:]
+                else:
+                    if indices is None or indices.numel() < need:  # new, or a wider plan than its first
+                        indices = torch.zeros(MAX_ROWS * width + 1, dtype=torch.int32, device=device)
+                        wrappers[i] = (wrapper, indices)
+                    slots_arg = indices[:need]
+                _plan(workspace, wrapper, slots_arg, lens[r0:r1], heads, kv_lora_rank, kpe,
                       sm_scale)
             # the plan's offsets, then its lengths: one pinned copy
             staged = torch.empty(indptr.numel() + chunk.numel(), dtype=torch.int32, device=device)
@@ -225,20 +278,29 @@ class EagerSparsePlans:
 
 
 def reference(q_nope: torch.Tensor, q_pe: torch.Tensor, latent: torch.Tensor,
-              slots: torch.Tensor, lens: list[int], sm_scale: float) -> torch.Tensor:
+              slots: torch.Tensor, lens: list[int], sm_scale: float, return_lse: bool = False):
     """``[rows, heads, kv_lora_rank]``: row r attends ``slots[r, :lens[r]]``, slots of
-    ``latent`` (``[pages, page_size, kv_lora_rank + kpe]``) as ``page * page_size + offset``."""
+    ``latent`` (``[pages, page_size, kv_lora_rank + kpe]``) as ``page * page_size + offset``.
+    With ``return_lse``, also the rows' ``[rows, heads]`` log-sum-exp, -inf for one of no slots.
+    Over fp8 latents the query is rounded to fp8 too, as TRT-LLM's kernel takes it, and unlike
+    there the softmax's weights are not."""
     rank = q_nope.shape[-1]
     flat = latent.view(-1, latent.shape[-1])
-    query = torch.cat([q_nope, q_pe], dim=-1).float()
+    query, fp8 = torch.cat([q_nope, q_pe], dim=-1), latent.dtype == FP8_DTYPE
+    if fp8:
+        query, flat = to_e4m3(query), flat.view(torch.uint8)  # e4m3 has no indexing, and its bytes do
+    query = query.float()
     out = torch.empty_like(q_nope)
+    lse = q_nope.new_empty(q_nope.shape[:2], dtype=torch.float32) if return_lse else None
     with torch.autocast(q_nope.device.type, enabled=False):  # fp32 under the engine's autocast too
         for r, n in enumerate(lens):
-            picked = flat[slots[r, :n].long()].float()
-            attn = (torch.einsum("hd,kd->hk", query[r], picked[:, :query.shape[-1]])
-                    * sm_scale).softmax(-1)
-            out[r] = torch.einsum("hk,kd->hd", attn, picked[:, :rank]).to(out.dtype)
-    return out
+            picked = flat[slots[r, :n].long()]
+            picked = (picked.view(FP8_DTYPE) if fp8 else picked).float()
+            scores = torch.einsum("hd,kd->hk", query[r], picked[:, :query.shape[-1]]) * sm_scale
+            out[r] = torch.einsum("hk,kd->hd", scores.softmax(-1), picked[:, :rank]).to(out.dtype)
+            if return_lse:
+                lse[r] = scores.logsumexp(-1)
+    return (out, lse) if return_lse else out
 
 
 class RequestPages(NamedTuple):

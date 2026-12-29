@@ -8,7 +8,7 @@ from mstar.model.components.distributed import (
     ParallelGatedMLP,
     VocabParallelEmbedding,
 )
-from mstar.model.components.fp8_linear import Fp8ParallelGatedMLP, dense_fp8_block, fp8_reference
+from mstar.model.components.fp8_linear import Fp8ParallelGatedMLP, Mxfp8ParallelGatedMLP, dense_fp8_layers
 from mstar.model.glm52.components.moe import Glm52SparseMoeBlock
 from mstar.model.glm52.config import Glm52ModelConfig
 
@@ -43,12 +43,11 @@ def build_rmsnorm(config: Glm52ModelConfig) -> RMSNorm:
 def build_dense_mlp(
     config: Glm52ModelConfig, comm_group: CommGroup | None = None,
     reduce_results: bool = True,
-) -> ParallelGatedMLP | Fp8ParallelGatedMLP:
-    block = dense_fp8_block(config)
-    if block is not None:
-        return Fp8ParallelGatedMLP(
-            config.hidden_size, config.intermediate_size, block, comm_group=comm_group,
-            reduce_results=reduce_results, reference=fp8_reference(config))
+) -> ParallelGatedMLP | Fp8ParallelGatedMLP | Mxfp8ParallelGatedMLP:
+    fp8 = dense_fp8_layers(config)
+    if fp8 is not None:
+        return fp8.gated_mlp(
+            config.hidden_size, config.intermediate_size, comm_group=comm_group, reduce_results=reduce_results)
     return ParallelGatedMLP(
         hidden_size=config.hidden_size,
         intermediate_size=config.intermediate_size,

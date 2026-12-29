@@ -1,6 +1,5 @@
-"""Inkling 2's routed experts with NVFP4 or MXFP8 weights, computed the way the checkpoint requires, in PyTorch: the
-oracle the GPU path (`mstar.model.inkling2.ops.experts`) is tested against. The recipe is in
-`mstar.model.inkling2.ops.nvfp4_mxfp8`'s docstring.
+"""Routed experts with NVFP4 or MXFP8 weights, computed the way the checkpoint requires, in PyTorch: the oracle the GPU
+path (`mstar.utils.block_scaled_moe`) is tested against. The recipe is in its `nvfp4_mxfp8`'s docstring.
 
 Weights here are in the checkpoint's layout: ``w13`` rows interleave gate and up (row ``2 * i`` is gate row ``i``),
 block scales are row-major. `checkpoint_layout` undoes `nvfp4_mxfp8.expert_layout`.
@@ -126,10 +125,13 @@ def softcapped_swiglu_reference(
     gate_up: torch.Tensor, gamma: torch.Tensor, softcaps: tuple[float, float],
 ) -> torch.Tensor:
     """bf16 ``cap(g) * sigmoid(g) * cap(u) * gamma`` from bf16 gate/up columns interleaved as the checkpoint's
-    ``w13`` rows are (gate in the even columns), in fp32."""
+    ``w13`` rows are (gate in the even columns), in fp32. A cap of 0 caps nothing."""
     g, u = gate_up[:, 0::2].float(), gate_up[:, 1::2].float()
-    cg, cu = softcaps
-    act = ((cg * torch.tanh(g / cg)) * torch.sigmoid(g)) * (cu * torch.tanh(u / cu))
+
+    def capped(x: torch.Tensor, cap: float) -> torch.Tensor:
+        return cap * torch.tanh(x / cap) if cap else x
+
+    act = (capped(g, softcaps[0]) * torch.sigmoid(g)) * capped(u, softcaps[1])
     return (act * gamma.float()[:, None]).to(torch.bfloat16)
 
 

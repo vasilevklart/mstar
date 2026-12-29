@@ -194,6 +194,9 @@ class PagedKVConfig(KVConfig):
     # walk -> the most tokens a step writes of one row of it, for each walk the deployment cuts into chunks
     # (`model.base.bound_window_chunks`): a window group then holds its window and a chunk, not a whole prompt
     max_chunk_tokens: dict[str, int] = field(default_factory=dict, init=False, repr=False, compare=False)
+    # What every request's layout keeps of its stream (`LabelLayout.retention`), where the pool's one read is a window:
+    # the resident tables size a row's ring of pages by it. None: a stream keeps its pages, or layouts differ.
+    stream_retention: "RetentionPolicy | None" = field(default=None, init=False, repr=False, compare=False)
     # set from ``resources.<key>.quant``. None stores the pool in ``dtype``.
     quant: KVQuant | None = field(default=None, init=False)
 
@@ -480,25 +483,32 @@ class PagedKVConfig(KVConfig):
                 pass
         return placed
 
-    # the formats NHD pages store: every one
-    _NHD_FORMATS = frozenset({*PLAIN_FORMATS, *KV_FORMATS})
+    # the formats NHD and MLA pages store: every one
+    _QUANTIZABLE_FORMATS = frozenset({*PLAIN_FORMATS, *KV_FORMATS})
 
     def storable_formats(self, sp: int) -> frozenset[KVFormatName]:
         """The formats this pool's pages can store on a node of ``sp`` SP ranks.
 
-        A quantized format needs NHD pages, the only ones its scatter kernel writes, whose KV heads split over TP
-        alone, since each rank takes its TP rank's scale rows. They do on a node of one SP rank, or on a pool that
-        places positions over the SP ranks (``context_parallel``). Aux planes are written in the stored dtype with no
-        scale, so a pool with them stores plain formats only.
+        A quantized format needs NHD or MLA pages, the only ones its scatter kernels write. NHD pages' KV heads split
+        over TP alone, since each rank takes its TP rank's scale rows: they do on a node of one SP rank, or on a pool
+        that places positions over the SP ranks (``context_parallel``). Aux planes stay in the pool's ``dtype``, and
+        with keys and values no quantized pool has them.
         """
+        if self.layout == KVLayout.MLA:
+            return self._QUANTIZABLE_FORMATS
         if self.layout == KVLayout.NHD and not self.aux_planes and (sp == 1 or self.context_parallel):
-            return self._NHD_FORMATS
+            return self._QUANTIZABLE_FORMATS
         return frozenset(PLAIN_FORMATS)
 
     def unstorable(self, sp: int) -> str | None:
         """Why this pool's pages can't store its ``quant`` format on a node of ``sp`` SP ranks, or None when they
         can. Validation and the build both ask it."""
-        if self.quant is None or self.quant.format in (storable := self.storable_formats(sp)):
+        if self.quant is None:
+            return None
+        if self.quant.format in (storable := self.storable_formats(sp)):
+            if self.layout is KVLayout.MLA and self.quant.scales != "unit":
+                return ("quant.scales names a file of K and V scales, and MLA pages hold latents, which are normed: "
+                        "leave scales at unit")
             return None
         pages = f"{self.layout.value} pages" + (" with aux planes" if self.aux_planes else "")
         if sp > 1:

@@ -138,10 +138,10 @@ def build_glm52_stacked_params(
 
 
 def restore_fp32_params(module: nn.Module) -> None:
-    """Re-widen params the checkpoint stores fp32 before loading into them."""
+    """Re-widen params the checkpoint stores fp32 before loading into them (MXFP8's scales are bytes)."""
     for name, param in module.named_parameters():
         if name.endswith("e_score_correction_bias") or name.endswith("_scale_inv"):
-            if param.dtype != torch.float32:
+            if param.is_floating_point() and param.dtype != torch.float32:
                 param.data = param.data.float()
 
 

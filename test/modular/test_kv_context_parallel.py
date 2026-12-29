@@ -325,8 +325,10 @@ def test_an_sp_placed_node_shards_heads_over_tp_and_refuses_a_dependent_without_
          kv_cache="kv", backend=AttnBackend.FLASHINFER,
      )), "FlashInferBlockCausalManager"),
 ], ids=["mla", "block_causal"])
-def test_attention_over_a_placed_pool_that_cant_plan_it_is_refused_at_load(kv, attn_spec, manager):
+def test_attention_over_a_placed_pool_that_cant_plan_it_is_refused_at_load(kv, attn_spec, manager, monkeypatch):
     groups = _sp_groups(NODE)
+    # the ranks of a pool of latents vote as they build it, and no process group is up here
+    monkeypatch.setattr(JointGroups, "agree", lambda self, values, op=None: values)
     specs = [
         KVSpec(resource_key="kv", nodes={NODE}, config=PagedKVConfig(
             num_layers=1, num_kv_heads=1, max_seq_len=256, num_qo_heads=4, max_num_pages=8, page_size=PAGE_SIZE,

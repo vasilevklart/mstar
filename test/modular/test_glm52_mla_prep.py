@@ -127,6 +127,24 @@ def test_kv_write_q_rope_is_the_unfused_path_bit_for_bit(T):
 
 
 @gpu
+@pytest.mark.parametrize("T", TOKENS)
+def test_an_fp8_cache_takes_the_bf16_write_s_entries_rounded(T):
+    """The bytes the unfused path stores: the entries a bf16 cache takes, clamped to e4m3's largest and cast."""
+    from mstar.utils.quant_fp8 import to_e4m3
+
+    fused, w = _fused_rows(T, 100 + T), _norm_weight(L, 2)
+    q, table, pos = _rope_inputs(T, 200 + T)
+    num_pages = -(-T // PAGE) + 3
+    pages, offsets = _slots(T, num_pages, 300 + T)
+    plain = torch.zeros(num_pages, PAGE, L + R, device="cuda", dtype=torch.bfloat16)
+    fp8 = torch.zeros_like(plain, dtype=torch.float8_e4m3fn)
+    outs = [mla_prep.kv_write_q_rope(fused, w, EPS, table, pos, q, cache, pages, offsets) for cache in (plain, fp8)]
+    assert T < 32 or plain.abs().max() > 448, "no entry to clamp"
+    assert torch.equal(fp8.view(torch.uint8), to_e4m3(plain).view(torch.uint8))
+    assert torch.equal(_bits(outs[0]), _bits(outs[1]))
+
+
+@gpu
 def test_kv_write_stops_at_the_planned_tokens():
     """Rows past ``len(pages)`` (the plan's token count) get q_pe but no cache write."""
     T, n = 8, 5

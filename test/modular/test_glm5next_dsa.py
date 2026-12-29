@@ -88,8 +88,8 @@ def _model(long_context: bool, kda_max_requests: int = 4) -> Glm5NextModel:
     return model
 
 
-def _engine(long_context: bool, seed: int = 0, pages: int | None = None, kda_max_requests: int = 4):
-    """``pages``: a pool of that many 8-token pages (the sink among them)."""
+def _engine(long_context: bool, seed: int = 0, pages: int | None = None, kda_max_requests: int = 4, pool=None):
+    """``pages``: a pool of that many 8-token pages (the sink among them). ``pool``: more of its settings."""
     torch.manual_seed(seed)
     model = _model(long_context, kda_max_requests)
     cfg = model.config
@@ -100,7 +100,8 @@ def _engine(long_context: bool, seed: int = 0, pages: int | None = None, kda_max
     process_weights_after_loading(lm, torch.device("cpu"))
     lm.eval()
     sub = Glm5NextLLMSubmodule(lm, cfg)
-    config = {} if pages is None else {"resources": {KV_CACHE: {"page_size": 8, "max_num_pages": pages}}}
+    pool = {**(pool or {}), **({} if pages is None else {"page_size": 8, "max_num_pages": pages})}
+    config = {"resources": {KV_CACHE: pool}} if pool else {}
     engine = Engine(None)
     engine.load_model(
         {"LLM": sub}, serving_resources(model, config),
@@ -325,6 +326,24 @@ def test_a_long_prefill_equals_stepwise_decode_and_chunked_prefill():
     stepwise = _greedy(_engine(long_context=True)[0], "a", prompt, 12, prefill_cut=200)
     chunked = _greedy(_engine(long_context=True)[0], "a", prompt, 12, chunk=37)
     assert whole == stepwise == chunked
+
+
+def test_an_fp8_latent_pool_serves_the_long_context_path():
+    """`resources.kv_cache.quant` stores the latents in e4m3 and leaves the index keys beside them as they were. The
+    kernels round a query as they do a latent, so a prompt prefilled whole, in chunks or a token a step still gives one
+    reply."""
+    torch.manual_seed(5)
+    prompt, quant = torch.randint(0, 250, (300,)), {"quant": {"format": "fp8_e4m3fn"}}
+
+    def reply(**how):
+        engine, _, _ = _engine(long_context=True, pool=quant)
+        cache = engine._resources[KV_CACHE].kv_cache
+        assert (cache.tensor.dtype, cache.aux[INDEX_PLANES].dtype) == (torch.float8_e4m3fn, torch.float32)
+        out = _greedy(engine, "a", prompt, 12, **how)
+        assert cache.tensor.view(torch.uint8).any()
+        return out
+
+    assert reply() == reply(chunk=37) == reply(prefill_cut=200)
 
 
 @pytest.mark.parametrize("chunk", [None, 64])

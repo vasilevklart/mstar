@@ -1013,13 +1013,15 @@ class PagedFormat:
     """A page layout a state op's kernel can address, for pools in the KV formats ``kv_formats`` names and on the
     devices ``devices`` names."""
 
+    # whether a quantized pool of these pages stores each entry divided by a scale, which a state op's target lacks
+    scaled: ClassVar[bool] = True
     kv_formats: frozenset[KVFormatName] = frozenset(PLAIN_FORMATS)
     devices: frozenset[str] | None = None    # None: any
 
     def __post_init__(self):
         where = f"{type(self).__name__}.kv_formats"
         object.__setattr__(self, "kv_formats", require_formats(self.kv_formats, where))
-        if quantized := self.kv_formats - PLAIN_FORMATS.keys():
+        if self.scaled and (quantized := self.kv_formats - PLAIN_FORMATS.keys()):
             raise ValueError(f"{where} names {sorted(map(str, quantized))}, and a state op's target carries no scales "
                              "to write them with")
         if self.devices is not None:
@@ -1036,8 +1038,9 @@ class PagedNHD(PagedFormat):
 
 @dataclass(frozen=True, kw_only=True)
 class PagedLatent(PagedFormat):
-    """Pages of MLA latents, (tokens, rank + rope_dim)."""
+    """Pages of MLA latents, (tokens, rank + rope_dim), which a quantized pool stores at a scale of 1."""
 
+    scaled: ClassVar[bool] = False
     rope_table: bool = False    # the kernel rotates with the table of the array's `Rope`, which must declare one
 
 

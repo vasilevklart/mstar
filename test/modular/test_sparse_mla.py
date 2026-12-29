@@ -1,5 +1,9 @@
 """sparse_mla on CPU: the torch reference against a masked dense softmax, a sharded row
 selection against the unsharded one, the plan's packed layout and its workspace."""
+import sys
+import types
+
+import numpy as np
 import pytest
 import torch
 
@@ -125,6 +129,81 @@ def test_pack_lays_the_slots_out_as_the_plan_describes():
     # since an op on them would be kernels more per DSA layer in every decode step's graph
     assert dst[:9].tolist() == [10, 11, 20, 21, 22, 30, -7, -7, -7]
     assert dst[9].item() in (12, 22, 31, 32)
+
+
+@pytest.fixture
+def planned(monkeypatch):
+    """The lengths of each plan FlashInfer makes, with its wrapper and CUDA's events faked. An event's waits are
+    counted in ``planned.waits``."""
+
+    class Planned(list):
+        waits = 0
+
+    planned = Planned()
+
+    class Wrapper:
+        _backend = "fa2"
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def plan(self, qo, kv, indices, lens, *args):
+            planned.append(lens.tolist())
+
+    class Event:
+        def record(self):
+            pass
+
+        synchronize = record
+
+        def wait(self):
+            planned.waits += 1
+
+    fake = types.ModuleType("flashinfer")
+    fake.mla = types.SimpleNamespace(BatchMLAPagedAttentionWrapper=Wrapper)
+    monkeypatch.setitem(sys.modules, "flashinfer", fake)
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    return planned
+
+
+def test_a_graph_plan_is_kept_only_for_the_lengths_it_was_made_with(planned):
+    """A window's plan stands while its rows' lengths do, whether the caller hands over a new list of them or changes
+    the last one in place."""
+    plan = sparse_mla.SparseGraphPlan(2, 4, _workspace())
+    lens = [1, 3]
+
+    def step(slots):
+        plan.plan(lens, 4, 512, 64, 0.1, packed=np.array(slots, dtype=np.int32))
+        return plan.indices[:4].tolist()
+
+    step([5, 6, 7, 8])
+    assert step([9, 6, 7, 8]) == [9, 6, 7, 8] and planned == [[1, 3]]
+    lens[:] = [2, 2]
+    step([5, 6, 7, 8])
+    assert planned == [[1, 3], [2, 2]]
+
+
+def test_a_dsa_step_whose_rows_attend_as_many_picks_as_the_last_one_keeps_its_plan(planned):
+    """A row past the picks attends all of them at every length, so its decode steps share one plan. A row still short
+    of them changes the plan each step. The kept plan's copies may be on the stream a step was planned ahead on, so the
+    step that keeps it waits for them."""
+    zeros = torch.zeros(8, dtype=torch.int32)
+    plan = sparse_mla.SparseGraphPlan(2, 4, _workspace(), planned_slots=zeros)
+
+    def step(*lens):
+        plan.plan(list(lens), 4, 512, 64, 0.1)
+
+    step(4, 9)
+    step(5, 10)
+    step(700, 4)
+    assert planned == [[4, 4]] and planned.waits == 2
+    step(3, 10)
+    assert planned == [[4, 4], [3, 4]]
+    step(4, 11)
+    assert planned == [[4, 4], [3, 4], [4, 4]] and planned.waits == 2
+    # another scale is another plan
+    plan.plan([4, 4], 4, 512, 64, 0.2)
+    assert len(planned) == 4
 
 
 def test_a_plan_short_of_workspace_grows_it_until_it_is_sealed():

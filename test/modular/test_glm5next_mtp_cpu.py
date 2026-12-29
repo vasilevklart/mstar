@@ -629,6 +629,44 @@ def test_mtp_past_index_topk_equals_greedy_without_mtp(long_reference, k, drafts
     assert _generate(engine, dict(LONG_PROMPTS), MAX_TOKENS) == long_reference
 
 
+def test_a_draft_past_index_topk_attends_what_its_row_of_the_block_does(monkeypatch):
+    """A draft pass runs the MTP layer at one row of the block. It picks its pools over the keys of the rows before it
+    in the block and of the steps before, as the pass over the whole block picks them, so both give that row the same
+    output. No draft or verify row attends densely, which would have every captured step plan that too."""
+    from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAManager
+    from mstar.engine.state import settle
+
+    engine, sub, cfg = _build_engine(3, long_context=True)
+    lm, gaps, dense = sub.language_model, [], []
+    run = FlashInferMLAManager.run
+    monkeypatch.setattr(FlashInferMLAManager, "run", lambda self, *a, **kw: dense.append(1) or run(self, *a, **kw))
+
+    def decode(engine_inputs):
+        seed = sub.seed.read(0).fields
+        n, block = seed["token"].shape[0], 4
+        ids = torch.randint(3, 200, (n, block))
+        ids[:, 0] = seed["token"]
+        hidden = lm.model(ids.view(-1), decode=True)
+        rows = {"latent": hidden.new_zeros(n, block, cfg.kv_lora_rank)}
+        embeds = lm.model.embed_tokens(ids.roll(1, 1).view(-1))
+        drafts = [lm.mtp(embeds.view(n, block, -1)[:, row], hidden.view(n, block, -1)[:, row], row=row, rows=rows)
+                  for row in range(block)]
+        target, each = sub._argmax(hidden).view(n, block), torch.arange(n)
+        accepted = (ids[:, 1:] == target[:, :-1]).long().cumprod(1).sum(1)
+        settle(sub.kda, accepted + 1)
+        sent, budget = sub._mtp_sent(seed["budget"], target, accepted)
+        whole = lm.mtp(embeds, hidden).view(n, block, -1)
+        gaps.append((torch.stack(drafts, 1) - whole).abs().max().item() / whole.abs().max().item())
+        sub._mtp_seed(whole[each, accepted], target[each, accepted], budget)
+        settle(sub.kv, accepted + 1)
+        return target, sent, budget
+
+    monkeypatch.setattr(sub, "_mtp_decode", decode)
+    _generate(engine, dict(LONG_PROMPTS), MAX_TOKENS)
+    assert len(gaps) > 3 and max(gaps) < 1e-5, gaps
+    assert not dense
+
+
 def test_a_chunked_mtp_prefill_seeds_as_a_whole_one(long_reference):
     """A chunk short of its prompt's end pairs its last MTP row with the next chunk's first token, which its split
     carries, and keeps position 0's zeroed embedding to the prompt's first chunk: chunked, both prompts seed and emit

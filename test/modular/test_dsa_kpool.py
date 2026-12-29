@@ -228,7 +228,8 @@ def test_shard_prefill_splits_the_selection_over_the_node_s_tp_group():
     """The model's switch sets the resource's group, which a prefill's selection all-gathers over; off, or with no
     group, every rank selects every row."""
     tp = types.SimpleNamespace(world_size=1, rank=0)
-    groups = types.SimpleNamespace(tp_group=tp, sp_group=types.SimpleNamespace(world_size=1), world_size=1)
+    groups = types.SimpleNamespace(tp_group=tp, sp_group=types.SimpleNamespace(world_size=1), world_size=1,
+                                   agree=lambda values: values)
     assert _resource(shard_prefill=True, groups=groups)._shard_group is tp
     assert _resource(groups=groups)._shard_group is None
     assert _resource(shard_prefill=True)._shard_group is None
@@ -238,7 +239,8 @@ def test_the_resource_shards_the_pool_s_heads_as_the_kv_resource_does():
     """Under CFG parallel a node's instance holds more ranks than split its heads: TP 2 x CFG 2 shards them two ways,
     as the KV resource has already sharded the pool's config, and a four-way shard would refuse the pool."""
     groups = types.SimpleNamespace(tp_group=types.SimpleNamespace(world_size=2, rank=0),
-                                   sp_group=types.SimpleNamespace(world_size=1), world_size=4)
+                                   sp_group=types.SimpleNamespace(world_size=1), world_size=4,
+                                   agree=lambda values: values)
     from mstar.engine.resources.base import EngineResourceInfo, build_resource
     from mstar.engine.resources.dsa.config import DSAConfig, DSASpec
 

@@ -1,15 +1,17 @@
-"""Inkling 2's NVFP4 and MXFP8 routed experts as the checkpoint requires them: the PyTorch reference of the activation
-quantization against an independent per-block oracle, the GEMMs' weight layout, the router, the devices the experts
-run on, the align op's skipped slots, and the ported vLLM expert path: on Blackwell vLLM's bits, within quantization
-noise of the reference, the same bits for a token alone and in any batch; on Hopper within noise of the reference on
-bf16 activations; on both padding tokens skipped, the dtypes the precision check finds after `finalize`, and under
-torch.compile and CUDA graphs. The loader and its recipe checks are `mstar/model/inkling2/tests/test_weight_loader.py`.
+"""The NVFP4 and MXFP8 routed experts of `mstar.utils.block_scaled_moe` as their checkpoints require them: the PyTorch
+reference of the activation quantization against an independent per-block oracle, the GEMMs' weight layout, the router,
+the devices the experts run on, the align op's skipped slots, and the ported vLLM expert path: on Blackwell vLLM's
+bits, within quantization noise of the reference, the same bits for a token alone and in any batch; on Hopper within
+noise of the reference on bf16 activations; on both padding tokens skipped, the dtypes the precision check finds after
+`finalize`, and under torch.compile and CUDA graphs. Inkling 2 Mini's shapes and, on Blackwell, GLM-5.4's. The loader
+and its recipe checks are `mstar/model/inkling2/tests/test_weight_loader.py`.
 """
 from __future__ import annotations
 
 import hashlib
 import importlib.util
 import math
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -42,24 +44,25 @@ def _real_triton() -> None:
         pytest.skip("needs the real triton package (conftest stubs it where it is not installed)")
 
 
-def _checkpoint_experts(weight_format: str, E: int, H: int, I: int, device="cpu", seed: int = 0):
+def _checkpoint_experts(weight_format: str, E: int, H: int, I: int, device="cpu", seed: int = 0, draw_on="cpu"):
     """Random experts in the checkpoint's layout: ``(w13, s13, a13, d13, w2, s2, a2, d2)`` (a/d None for
-    MXFP8)."""
-    g = torch.Generator(device="cpu").manual_seed(seed)
+    MXFP8), drawn on ``draw_on``."""
+    g = torch.Generator(device=draw_on).manual_seed(seed)
+    draw = dict(generator=g, device=draw_on)
     if weight_format == "nvfp4":
-        w13 = torch.randint(0, 256, (E, 2 * I, H // 2), dtype=torch.uint8, generator=g)
-        s13 = (torch.rand((E, 2 * I, H // 16), generator=g) * 1.5 + 0.25).to(torch.float8_e4m3fn)
-        w2 = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8, generator=g)
-        s2 = (torch.rand((E, H, I // 16), generator=g) * 1.5 + 0.25).to(torch.float8_e4m3fn)
-        d = torch.full((1,), 2688.0)
-        a13 = (torch.rand((E,), generator=g) * 0.5 + 0.5) / math.sqrt(H) * 0.2 * d
-        a2 = (torch.rand((E,), generator=g) * 0.5 + 0.5) / math.sqrt(I) * 0.2 * d
+        w13 = torch.randint(0, 256, (E, 2 * I, H // 2), dtype=torch.uint8, **draw)
+        s13 = (torch.rand((E, 2 * I, H // 16), **draw) * 1.5 + 0.25).to(torch.float8_e4m3fn)
+        w2 = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8, **draw)
+        s2 = (torch.rand((E, H, I // 16), **draw) * 1.5 + 0.25).to(torch.float8_e4m3fn)
+        d = torch.full((1,), 2688.0, device=draw_on)
+        a13 = (torch.rand((E,), **draw) * 0.5 + 0.5) / math.sqrt(H) * 0.2 * d
+        a2 = (torch.rand((E,), **draw) * 0.5 + 0.5) / math.sqrt(I) * 0.2 * d
         out = (w13, s13, a13, d, w2, s2, a2, d.clone())
     else:
-        w13 = (torch.randn((E, 2 * I, H), generator=g) * 0.5).to(torch.float8_e4m3fn)
-        s13 = torch.randint(118, 123, (E, 2 * I, H // 32), dtype=torch.uint8, generator=g)
-        w2 = (torch.randn((E, H, I), generator=g) * 0.5).to(torch.float8_e4m3fn)
-        s2 = torch.randint(118, 123, (E, H, I // 32), dtype=torch.uint8, generator=g)
+        w13 = (torch.randn((E, 2 * I, H), **draw) * 0.5).to(torch.float8_e4m3fn)
+        s13 = torch.randint(118, 123, (E, 2 * I, H // 32), dtype=torch.uint8, **draw)
+        w2 = (torch.randn((E, H, I), **draw) * 0.5).to(torch.float8_e4m3fn)
+        s2 = torch.randint(118, 123, (E, H, I // 32), dtype=torch.uint8, **draw)
         out = (w13, s13, None, None, w2, s2, None, None)
     return tuple(None if t is None else t.to(device) for t in out)
 
@@ -72,13 +75,14 @@ def _gate(E: int, H: int, device="cpu", seed: int = 1) -> tuple[torch.Tensor, to
     return weight.to(device), bias.to(device)
 
 
-def _module(weight_format: str, E: int, H: int, I: int, K: int, device="cpu", seed: int = 0):
+def _module(weight_format: str, E: int, H: int, I: int, K: int, device="cpu", seed: int = 0, draw_on="cpu",
+            route_scale: float = ROUTE_SCALE, softcaps: tuple[float, float] = SOFTCAPS):
     """An `Inkling2Experts` filled as the loader fills it, from random checkpoint experts and router weights, and
     finalized; and the checkpoint experts and router weights."""
-    ckpt = _checkpoint_experts(weight_format, E, H, I, device, seed)
+    ckpt = _checkpoint_experts(weight_format, E, H, I, device, seed, draw_on)
     gate = _gate(E, H, device, seed + 1)
-    experts = Inkling2Experts(num_experts=E, hidden_size=H, intermediate_size=I, top_k=K, route_scale=ROUTE_SCALE,
-                              softcaps=SOFTCAPS, weight_format=weight_format).to(device)
+    experts = Inkling2Experts(num_experts=E, hidden_size=H, intermediate_size=I, top_k=K, route_scale=route_scale,
+                              softcaps=softcaps, weight_format=weight_format).to(device)
     w13, s13, a13, d13, w2, s2, a2, d2 = ckpt
     with torch.no_grad():
         experts.gate_weight.copy_(gate[0])
@@ -93,9 +97,10 @@ def _module(weight_format: str, E: int, H: int, I: int, K: int, device="cpu", se
     return experts, ckpt, gate
 
 
-def _reference(x, weight_format, ckpt, gate, K, quantize_activations=True):
-    ids, weights = route_reference(x, *gate, K, ROUTE_SCALE)
-    return fused_experts_quantized_reference(x, weight_format, *ckpt, weights, ids, SOFTCAPS,
+def _reference(x, weight_format, ckpt, gate, K, quantize_activations=True, route_scale=ROUTE_SCALE,
+               softcaps=SOFTCAPS):
+    ids, weights = route_reference(x, *gate, K, route_scale)
+    return fused_experts_quantized_reference(x, weight_format, *ckpt, weights, ids, softcaps,
                                              quantize_activations=quantize_activations)
 
 
@@ -212,9 +217,29 @@ def test_expert_layout():
     assert torch.equal(cw, w) and torch.equal(cs, s)
 
 
+def test_the_layout_and_the_module_load_without_triton():
+    """A loader and a CPU-only install import them; the kernels' packages come with the kernels."""
+    code = ("import sys; sys.modules['triton'] = sys.modules['flashinfer'] = None; "
+            "import mstar.utils.block_scaled_moe.nvfp4_mxfp8, mstar.model.inkling2.components.experts")
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_the_old_module_paths_are_the_shared_modules():
+    """A patch through either path reaches the code."""
+    _real_triton()
+    from mstar.model.inkling2.ops.experts import experts as old_experts
+    from mstar.model.inkling2.ops.experts import trtllm_bmm as old_bmm
+    from mstar.utils.block_scaled_moe import experts, trtllm_bmm
+
+    assert old_experts is experts and old_bmm is trtllm_bmm
+
+
 def test_expert_shapes():
     check_expert_shapes("nvfp4", 2304, 1152)  # Inkling 2 Mini: 2048 + 256 and 1024 + 128
     check_expert_shapes("mxfp8", 256, 128)
+    for inter in (256, 512):  # GLM-5.4 at TP 8 and TP 4
+        check_expert_shapes("nvfp4", 6144, inter)
+        check_expert_shapes("mxfp8", 6144, inter)
     # 896 = 512 + 384 and 1408 = 1024 + 384 are not two pieces; the combine takes hidden sizes in blocks of 256
     for hidden, inter in ((208, 128), (256, 80), (256, 896), (1408, 128), (384, 128)):
         with pytest.raises(ValueError):
@@ -443,4 +468,58 @@ def test_gpu_experts_under_compile_and_cuda_graphs(mini):
     assert experts(x2.t().contiguous().t()).is_contiguous()  # as the fake promises
     if ARCH == 10:
         # the routing kernels leave their counters zeroed for the next call
+        assert not experts.counters.any() and not experts.counts.any()
+
+
+# ---------------------------------------------------------------------------
+# GLM-5.4's shapes: 256 experts of 2048 at TP 8 and TP 4, an uncapped SwiGLU
+# ---------------------------------------------------------------------------
+
+GLM = dict(route_scale=2.5, softcaps=(0.0, 0.0))
+
+
+@pytest.fixture(scope="module", params=[("nvfp4", 256), ("nvfp4", 512), ("mxfp8", 256), ("mxfp8", 512)],
+                ids=lambda p: f"{p[0]}-tp{2048 // p[1]}")
+def glm(request):
+    if ARCH != 10:
+        pytest.skip("needs a Blackwell (sm_100 family) GPU")
+    weight_format, inter = request.param
+    experts, ckpt, gate = _module(weight_format, 256, 6144, inter, 8, device="cuda", seed=7, draw_on="cuda", **GLM)
+    yield weight_format, experts, ckpt, gate
+    del experts, ckpt
+    torch.cuda.empty_cache()
+
+
+def _tokens(T: int, seed: int) -> torch.Tensor:
+    g = torch.Generator("cuda").manual_seed(seed)
+    return (torch.randn(T, 6144, generator=g, device="cuda") * 2).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("T", [1, 8, 257, 2048])
+def test_gpu_glm_shapes_match_the_reference(glm, T):
+    weight_format, experts, ckpt, gate = glm
+    x = _tokens(T, T)
+    got, want = experts(x), _reference(x, weight_format, ckpt, gate, 8, **GLM)
+    per_token = (got.float() - want.float()).norm(dim=1) / want.float().norm(dim=1)
+    close = (per_token < 2e-2).float().mean().item()
+    assert close >= (1.0 if T <= 64 else 0.98), (close, per_token.max().item())
+    assert _bitwise(got, want) > 0.8, _bitwise(got, want)
+    # a cap would show: the same experts with Inkling 2's caps are far from these
+    capped = _reference(x, weight_format, ckpt, gate, 8, route_scale=2.5)
+    assert ((got.float() - capped.float()).norm() / want.float().norm()).item() > 5e-2
+
+
+def test_gpu_glm_shapes_replay_changed_inputs(glm):
+    _, experts, _, _ = glm
+    for T in (1, 16, 64, 1024):  # the fused routing and the split one
+        static, pad = _tokens(T, 100 + T), torch.zeros(T, dtype=torch.bool, device="cuda")
+        experts(static, pad)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = experts(static, pad)
+        for seed in (1, 2):
+            x = _tokens(T, seed)
+            static.copy_(x)
+            graph.replay()
+            assert torch.equal(out, experts(x)), (T, seed)
         assert not experts.counters.any() and not experts.counts.any()

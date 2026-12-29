@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from mstar.platforms import current_platform
+from mstar.utils.fp8_block import FP8_DTYPE
 
 _PDL: dict[torch.device, bool] = {}
 
@@ -83,10 +84,11 @@ def _kv_write_q_rope_kernel(
     x, stride_x, w, eps, table, stride_tab, pos, cache, stride_cp, stride_ct, pages, offsets,
     n_write, q, stride_qt, stride_qh, q_pe,
     Q: tl.constexpr, L: tl.constexpr, LP: tl.constexpr, R: tl.constexpr, NOPE: tl.constexpr,
-    H: tl.constexpr, HP: tl.constexpr, PDL: tl.constexpr,
+    H: tl.constexpr, HP: tl.constexpr, PDL: tl.constexpr, FP8: tl.constexpr, BOUND: tl.constexpr,
 ):
     """Program (t, 0) stores token t's latent in its cache slot when t < n_write; (t, 1)
-    rotates token t's q_pe for every head."""
+    rotates token t's q_pe for every head. A cache of ``FP8``, whose largest value is ``BOUND``,
+    takes entries rounded to the activations' dtype first, as the unfused path's are."""
     t = tl.program_id(0).to(tl.int64)
     if PDL:
         tl.extra.cuda.gdc_wait()
@@ -103,6 +105,11 @@ def _kv_write_q_rope_kernel(
             k_pe = _rope(row + L, d, c, s, d < R)
             slot = cache + tl.load(pages + t) * stride_cp + tl.load(offsets + t) * stride_ct
             e = tl.arange(0, LP)
+            if FP8:
+                kv = tl.clamp(
+                    kv.to(x.dtype.element_ty).to(tl.float32), -BOUND, BOUND, propagate_nan=tl.PropagateNan.ALL)
+                k_pe = tl.clamp(
+                    k_pe.to(x.dtype.element_ty).to(tl.float32), -BOUND, BOUND, propagate_nan=tl.PropagateNan.ALL)
             tl.store(slot + e, kv.to(cache.dtype.element_ty), mask=e < L)
             tl.store(slot + L + d, k_pe.to(cache.dtype.element_ty))
     else:
@@ -147,14 +154,15 @@ def kv_write_q_rope(
     ``fused`` is ``(T, Q + L + R)`` rows of ``[q_a | kv_a | k_pe]``, L = ``weight``'s width;
     ``table`` the fp32 ``(max_seq_len, R)`` cos/sin table and ``positions`` each token's row in
     it; ``q`` q_b's ``(T, H, nope + R)``;
-    ``cache`` one layer's ``(pages, page_size, L + R)`` latents. Returns ``(T, H, R)``.
+    ``cache`` one layer's ``(pages, page_size, L + R)`` latents, in ``fused``'s dtype or fp8 (e4m3),
+    which clamps them to its largest value. Returns ``(T, H, R)``.
     """
     T, H = q.shape[0], q.shape[1]
     L, R = weight.shape[0], table.shape[-1]
     n_write = pages.shape[0]
     assert fused.stride(1) == 1 and q.stride(2) == 1 and cache.stride(2) == 1
     assert table.stride(-1) == 1 and table.dtype == torch.float32 and positions.shape[0] >= T
-    assert cache.shape[-1] == L + R and cache.dtype == fused.dtype and n_write <= T
+    assert cache.shape[-1] == L + R and cache.dtype in (fused.dtype, FP8_DTYPE) and n_write <= T
     q_pe = q.new_empty(T, H, R)
     if T:
         pdl = _pdl(fused.device)
@@ -163,6 +171,7 @@ def kv_write_q_rope(
             cache, cache.stride(0), cache.stride(1), pages, offsets, n_write,
             q, q.stride(0), q.stride(1), q_pe,
             Q=fused.shape[1] - L - R, L=L, LP=triton.next_power_of_2(L), R=R,
-            NOPE=q.shape[2] - R, H=H, HP=triton.next_power_of_2(H), PDL=pdl, num_warps=1,
+            NOPE=q.shape[2] - R, H=H, HP=triton.next_power_of_2(H), PDL=pdl,
+            FP8=cache.dtype == FP8_DTYPE, BOUND=torch.finfo(FP8_DTYPE).max, num_warps=1,
             launch_pdl=pdl)
     return q_pe

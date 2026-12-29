@@ -574,7 +574,6 @@ def test_mtp_block_row_query_matches_the_causal_block():
     whole block."""
     h = _Harness(seed=18, mtp_num_draft_tokens=3)
     layer = h.lm.mtp.transformer_layer
-    attn = layer.self_attn
     hidden = h.cfg.hidden_size
     h.ingest("r0")
     step, _ = h.open_step("prefill", ["r0"], [torch.arange(2, 7)])
@@ -583,9 +582,9 @@ def test_mtp_block_row_query_matches_the_causal_block():
     block = 4
     x = torch.randn(block, hidden)
     step, _ = h.open_step("prefill", ["r0"], [torch.zeros(block, dtype=torch.long)])
-    latents = x.new_zeros(1, block, attn.kv_lora_rank)
+    cached = {"latent": x.new_zeros(1, block, h.cfg.kv_lora_rank)}
     # the draft passes' adds are scratch, so they come before the step's kept add, as in a verify step
-    rows = [layer(x[row:row + 1], row=row, latents=latents)[0] for row in range(block)]
+    rows = [layer(x[row:row + 1], row=row, rows=cached)[0] for row in range(block)]
     whole = layer(x)
     for row in range(block):
         torch.testing.assert_close(rows[row], whole[row], rtol=1e-4, atol=1e-5)

@@ -604,10 +604,9 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         seed = self.seed.read(0).fields
         last, h, drafts = seed["token"], seed["hidden"], [seed["draft"]]
         n = last.shape[0]
-        attn = lm.mtp.transformer_layer.self_attn
-        latents = h.new_zeros(n, block, attn.kv_lora_rank)
+        rows = {"latent": h.new_zeros(n, block, self.config.kv_lora_rank)}  # the block's cache rows so far
         for row in range(k - 1):
-            h = lm.mtp(lm.model.embed_tokens(drafts[-1]), h, row=row, latents=latents)
+            h = lm.mtp(lm.model.embed_tokens(drafts[-1]), h, row=row, rows=rows)
             drafts.append(self._draft_tokens(h, drafts[-1]))
         drafts = self._broadcast(torch.stack(drafts, 1))
 

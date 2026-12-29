@@ -9,8 +9,9 @@ from torch import nn
 
 from mstar.distributed.communication import CommGroup
 from mstar.distributed.utils import divide
+from mstar.model.components import moe as moe_components
 from mstar.model.components.distributed import ParallelGatedMLP
-from mstar.model.components.fp8_linear import Fp8ParallelGatedMLP, dense_fp8_block, fp8_reference
+from mstar.model.components.fp8_linear import dense_fp8_layers
 from mstar.model.components.moe import (
     NoAuxTcRouter,
     _dispatch,
@@ -21,7 +22,7 @@ from mstar.model.components.moe import (
     dispatch_experts_fused,
 )
 from mstar.model.glm52.config import KERNELS, Glm52ModelConfig
-from mstar.utils.fp8_block import dequantize_fp8_block_weight
+from mstar.utils.fp8_block import Fp8BlockQuantConfig, dequantize_fp8_block_weight
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,19 @@ def _ceil_div(a: int, b: int) -> int:
     return -(-a // b)
 
 
+def build_shared_expert(
+    config: Glm52ModelConfig, comm_group: CommGroup | None = None, reduce_results: bool = True,
+) -> nn.Module:
+    """A MoE layer's shared expert, in the checkpoint's fp8 format under ``fp8_shared_expert``."""
+    inter = config.moe_intermediate_size * config.n_shared_experts
+    fp8 = dense_fp8_layers(config)
+    if fp8 is not None and config.fp8_shared_expert:
+        return fp8.gated_mlp(config.hidden_size, inter, comm_group=comm_group, reduce_results=reduce_results)
+    return ParallelGatedMLP(
+        hidden_size=config.hidden_size, intermediate_size=inter, comm_group=comm_group,
+        activation=config.hidden_act, bias=False, reduce_results=reduce_results)
+
+
 class Glm52SparseMoeBlock(nn.Module):
     """Routed experts + ungated shared expert (DeepSeek-V3 block shape)."""
 
@@ -72,7 +86,7 @@ class Glm52SparseMoeBlock(nn.Module):
         shard_inter = divide(config.moe_intermediate_size, self.tp_size)
 
         self.fp8_experts = (
-            config.quantization_config is not None and config.moe_fp8_resident
+            isinstance(config.quantization_config, Fp8BlockQuantConfig) and config.moe_fp8_resident
         )
         self.kernels = config.kernels
         if self.kernels not in KERNELS:
@@ -83,6 +97,9 @@ class Glm52SparseMoeBlock(nn.Module):
         # Resolved on the real device by process_weights_after_loading;
         # blocks used without the load hook (CPU tests) stay on reference.
         self._use_fused = False
+        # bf16 experts take the fused bf16 kernels on CUDA, but under TP the reference keeps the loop, as does every
+        # block where those kernels didn't import (process_weights_after_loading)
+        self._fused_bf16 = tuned or self.tp_size == 1
         # the decode chain (w8a16, fp32 routing weights) and the router kernel (ids can differ
         # at exact ties, weights by an ulp) change numerics, so only kernels: auto takes them;
         # the prefill kernels keep the runner's bits, so every fused block does
@@ -149,21 +166,8 @@ class Glm52SparseMoeBlock(nn.Module):
         self._fused_allreduce = self.tp_size > 1 and tuned
         # the two partials are summed before any reduce: one here, or none
         self._sum_partials = self.tp_size > 1 and (self._fused_allreduce or not reduce_results)
-        shared_inter = config.moe_intermediate_size * config.n_shared_experts
-        dense_block = dense_fp8_block(config)
-        if dense_block is not None and config.fp8_shared_expert:
-            self.shared_expert = Fp8ParallelGatedMLP(
-                config.hidden_size, shared_inter, dense_block, comm_group=comm_group,
-                reduce_results=not self._sum_partials, reference=fp8_reference(config))
-        else:
-            self.shared_expert = ParallelGatedMLP(
-                hidden_size=config.hidden_size,
-                intermediate_size=shared_inter,
-                comm_group=comm_group,
-                activation=config.hidden_act,
-                bias=False,
-                reduce_results=not self._sum_partials,
-            )
+        self.shared_expert = build_shared_expert(
+            config, comm_group=comm_group, reduce_results=not self._sum_partials)
 
     def _attach_expert_weight_loaders(self) -> None:
         """Reattach per-shard loaders after ``_apply`` rebuilds parameters."""
@@ -233,17 +237,9 @@ class Glm52SparseMoeBlock(nn.Module):
                 routed = self._dispatch_fp8_reference(
                     flat, topk_weights, topk_ids,
                     reduce=not self._sum_partials)
-        elif self.tp_size == 1:
-            routed = _dispatch(
-                flat,
-                self.experts.gate_up_proj,
-                self.experts.down_proj,
-                self.num_experts,
-                topk_ids,
-                topk_weights,
-            )
         else:
-            routed = dispatch_experts_fused(
+            dispatch = _dispatch if self._fused_bf16 else dispatch_experts_fused
+            routed = dispatch(
                 flat,
                 self.experts.gate_up_proj,
                 self.experts.down_proj,
@@ -251,13 +247,19 @@ class Glm52SparseMoeBlock(nn.Module):
                 topk_ids,
                 topk_weights,
             )
-            if not self._sum_partials:
+            if self.tp_size > 1 and not self._sum_partials:
                 routed = self.comm_group.all_reduce(routed)
         shared = self.shared_expert(flat)
         out = routed + shared
         if self._sum_partials and self.reduce_results:
             out = self.comm_group.all_reduce(out)
         return out.view(input_shape)
+
+    @property
+    def capturable(self) -> bool:
+        """Whether a CUDA graph can capture the forward (`FusedMoeNode` asks): not the per-expert
+        loops, which read the experts a step hit back to the host."""
+        return self._use_fused if self.fp8_experts else self._fused_bf16
 
     def _use_decode(self, flat: torch.Tensor) -> bool:
         """Small batches take the decode kernels on the fused path under kernels: auto; they
@@ -368,6 +370,7 @@ class Glm52SparseMoeBlock(nn.Module):
                            and fused_fp8_available(dev, self.block_size))
         self.gate.finalize_weights(topk_kernel=self._use_fused and self._router_kernel)
         if not self.fp8_experts:
+            self._fused_bf16 = self._fused_bf16 and moe_components._HAS_FUSED
             return
         global _BACKEND_LOGGED
         if not _BACKEND_LOGGED:

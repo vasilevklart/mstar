@@ -1,0 +1,380 @@
+{
+  "format": 2,
+  "op": "fp8_linear",
+  "entries": [
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 256, "N": 6144, "glu": 0},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-27", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=6144,K=256,glu=0", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 shared expert down at TP8; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 256, "SPLIT": 1, "STAGES": 2, "num_warps": 2}},
+        "4": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 256, "SPLIT": 1, "STAGES": 3, "num_warps": 2, "TB": 16}},
+        "8": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 256, "SPLIT": 1, "STAGES": 4, "num_warps": 2, "TB": 16}},
+        "16": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 128, "SPLIT": 1, "STAGES": 4, "num_warps": 2, "TB": 16}},
+        "32": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 128, "SPLIT": 1, "STAGES": 5, "num_warps": 2, "TB": 16}},
+        "64": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 128, "SPLIT": 1, "STAGES": 3, "num_warps": 4, "TB": 32}},
+        "128": {"impl": "w8a16", "config": {"DOT": true, "BN": 128, "BK": 256, "SPLIT": 1, "STAGES": 2, "num_warps": 8, "TB": 64}},
+        "256": {"impl": "w8a16", "config": {"DOT": true, "BN": 64, "BK": 128, "SPLIT": 1, "STAGES": 2, "num_warps": 4, "TB": 64}},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 2.51, "default_us": 2.51, "w8a16_us": 2.52, "flashinfer_trtllm_us": 5.74, "flashinfer_cutlass_us": 7.62},
+        "2": {"us": 2.7, "default_us": 2.76, "w8a16_us": 2.7, "flashinfer_trtllm_us": 5.77, "flashinfer_cutlass_us": 7.48},
+        "4": {"us": 3.11, "default_us": 3.46, "w8a16_us": 3.11, "flashinfer_trtllm_us": 5.8, "flashinfer_cutlass_us": 7.5},
+        "8": {"us": 3.14, "default_us": 3.51, "w8a16_us": 3.15, "flashinfer_trtllm_us": 5.86, "flashinfer_cutlass_us": 7.65},
+        "16": {"us": 3.26, "default_us": 3.26, "w8a16_us": 3.23, "flashinfer_trtllm_us": 6.01, "flashinfer_cutlass_us": 7.92},
+        "32": {"us": 3.59, "default_us": 4.64, "w8a16_us": 3.6, "flashinfer_trtllm_us": 6.07, "flashinfer_cutlass_us": 8.16},
+        "64": {"us": 4.43, "default_us": 5.28, "w8a16_us": 4.43, "flashinfer_trtllm_us": 7.86, "flashinfer_cutlass_us": 8.14},
+        "128": {"us": 5.9, "default_us": 6.26, "w8a16_us": 5.9, "flashinfer_cutlass_us": 8.19, "flashinfer_trtllm_us": 9.82},
+        "256": {"us": 7.21, "default_us": 8.37, "w8a16_us": 7.23, "flashinfer_cutlass_us": 8.45, "flashinfer_trtllm_us": 14.86},
+        "512": {"us": 9.82, "default_us": 9.78, "flashinfer_cutlass_us": 9.83, "w8a16_us": 11.15, "flashinfer_trtllm_us": 23.94},
+        "1024": {"us": 11.59, "default_us": 11.57, "flashinfer_cutlass_us": 11.55, "w8a16_us": 18.6, "flashinfer_trtllm_us": 43.31},
+        "2048": {"us": 16.85, "default_us": 16.87, "flashinfer_cutlass_us": 16.89, "w8a16_us": 33.72, "flashinfer_trtllm_us": 81.25},
+        "4096": {"us": 26.08, "default_us": 26.07, "flashinfer_cutlass_us": 26.11, "w8a16_us": 62.16, "flashinfer_trtllm_us": 157.68},
+        "8192": {"us": 46.4, "default_us": 46.41, "flashinfer_cutlass_us": 46.23, "w8a16_us": 119.38, "flashinfer_trtllm_us": 315.95}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 512, "N": 6144, "glu": 0},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-27", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=6144,K=512,glu=0", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 shared expert down at TP4; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 3, "num_warps": 2}},
+        "4": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 2, "num_warps": 2}},
+        "16": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 256, "SPLIT": 1, "STAGES": 4, "num_warps": 2, "TB": 16}},
+        "32": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 128, "SPLIT": 1, "STAGES": 3, "num_warps": 2, "TB": 16}},
+        "64": {"impl": "w8a16", "config": {"DOT": true, "BN": 16, "BK": 256, "SPLIT": 1, "STAGES": 3, "num_warps": 2, "TB": 64}},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 2.94, "default_us": 3.79, "w8a16_us": 2.96, "flashinfer_trtllm_us": 6.1, "flashinfer_cutlass_us": 7.8},
+        "2": {"us": 3.39, "default_us": 4.71, "w8a16_us": 3.39, "flashinfer_trtllm_us": 6.09, "flashinfer_cutlass_us": 7.75},
+        "4": {"us": 4.22, "default_us": 4.8, "w8a16_us": 4.21, "flashinfer_trtllm_us": 6.13, "flashinfer_cutlass_us": 7.8},
+        "8": {"us": 4.66, "default_us": 4.83, "w8a16_us": 4.66, "flashinfer_trtllm_us": 6.28, "flashinfer_cutlass_us": 7.92},
+        "16": {"us": 4.32, "default_us": 4.84, "w8a16_us": 4.34, "flashinfer_trtllm_us": 6.35, "flashinfer_cutlass_us": 7.96},
+        "32": {"us": 4.93, "default_us": 5.25, "w8a16_us": 4.94, "flashinfer_trtllm_us": 6.39, "flashinfer_cutlass_us": 8.09},
+        "64": {"us": 6.49, "default_us": 8.13, "w8a16_us": 6.49, "flashinfer_cutlass_us": 8.16, "flashinfer_trtllm_us": 8.48},
+        "128": {"us": 8.35, "default_us": 8.36, "w8a16_us": 8.25, "flashinfer_cutlass_us": 8.36, "flashinfer_trtllm_us": 10.95},
+        "256": {"us": 8.65, "default_us": 8.69, "flashinfer_cutlass_us": 8.7, "w8a16_us": 10.8, "flashinfer_trtllm_us": 17.15},
+        "512": {"us": 10.73, "default_us": 10.79, "flashinfer_cutlass_us": 10.72, "w8a16_us": 19.3, "flashinfer_trtllm_us": 28.07},
+        "1024": {"us": 13.36, "default_us": 13.36, "flashinfer_cutlass_us": 13.43, "w8a16_us": 30.72, "flashinfer_trtllm_us": 51.35},
+        "2048": {"us": 20.46, "default_us": 20.47, "flashinfer_cutlass_us": 20.47, "w8a16_us": 56.64, "flashinfer_trtllm_us": 96.53},
+        "4096": {"us": 32.58, "default_us": 32.65, "flashinfer_cutlass_us": 32.6, "w8a16_us": 105.37, "flashinfer_trtllm_us": 187.89},
+        "8192": {"us": 58.14, "default_us": 58.13, "flashinfer_cutlass_us": 58.19, "w8a16_us": 205.97, "flashinfer_trtllm_us": 376.72}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 1536, "N": 6144, "glu": 0},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-27", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=6144,K=1536,glu=0", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 dense-layer down at TP8; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "1": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 3, "num_warps": 2}},
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 256, "SPLIT": 1, "STAGES": 5, "num_warps": 2}},
+        "64": {"impl": "flashinfer_trtllm"},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 4.58, "default_us": 4.6, "w8a16_us": 4.62, "flashinfer_trtllm_us": 7.48, "flashinfer_cutlass_us": 10.11},
+        "2": {"us": 5.66, "default_us": 5.83, "w8a16_us": 5.7, "flashinfer_trtllm_us": 7.63, "flashinfer_cutlass_us": 10.23},
+        "4": {"us": 7.66, "default_us": 10.42, "flashinfer_trtllm_us": 7.69, "w8a16_us": 8.54, "flashinfer_cutlass_us": 10.34},
+        "8": {"us": 7.73, "default_us": 10.41, "flashinfer_trtllm_us": 7.76, "w8a16_us": 8.91, "flashinfer_cutlass_us": 10.42},
+        "16": {"us": 7.81, "default_us": 9.71, "flashinfer_trtllm_us": 7.85, "w8a16_us": 8.18, "flashinfer_cutlass_us": 10.5},
+        "32": {"us": 7.93, "default_us": 10.88, "flashinfer_trtllm_us": 7.94, "w8a16_us": 10.03, "flashinfer_cutlass_us": 10.56},
+        "64": {"us": 10.33, "default_us": 10.58, "flashinfer_cutlass_us": 10.57, "flashinfer_trtllm_us": 11.23, "w8a16_us": 13.23},
+        "128": {"us": 10.64, "default_us": 10.67, "flashinfer_cutlass_us": 10.71, "flashinfer_trtllm_us": 14.84, "w8a16_us": 17.08},
+        "256": {"us": 10.8, "default_us": 10.67, "flashinfer_cutlass_us": 10.98, "w8a16_us": 24.74, "flashinfer_trtllm_us": 25.38},
+        "512": {"us": 15.83, "default_us": 15.82, "flashinfer_cutlass_us": 15.89, "flashinfer_trtllm_us": 43.58, "w8a16_us": 46.69},
+        "1024": {"us": 20.86, "default_us": 21.05, "flashinfer_cutlass_us": 21.11, "w8a16_us": 76.71, "flashinfer_trtllm_us": 81.28},
+        "2048": {"us": 34.1, "default_us": 34.24, "flashinfer_cutlass_us": 34.28, "w8a16_us": 145.16, "flashinfer_trtllm_us": 155.12},
+        "4096": {"us": 58.1, "default_us": 58.14, "flashinfer_cutlass_us": 58.25, "w8a16_us": 271.09, "flashinfer_trtllm_us": 305.23},
+        "8192": {"us": 106.81, "default_us": 106.83, "flashinfer_cutlass_us": 106.92, "w8a16_us": 525.48, "flashinfer_trtllm_us": 609.48}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 2048, "N": 2048, "glu": 0},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-27", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=2048,K=2048,glu=0", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 q_b at TP8; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 4, "num_warps": 2}},
+        "4": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 256, "SPLIT": 1, "STAGES": 4, "num_warps": 2}},
+        "8": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 256, "SPLIT": 8, "STAGES": 2, "num_warps": 2, "TB": 16}},
+        "16": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 256, "SPLIT": 8, "STAGES": 3, "num_warps": 2, "TB": 16}},
+        "32": {"impl": "w8a16", "config": {"DOT": true, "BN": 16, "BK": 128, "SPLIT": 8, "STAGES": 3, "num_warps": 2, "TB": 32}},
+        "256": {"impl": "flashinfer_trtllm"},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 3.49, "default_us": 3.49, "w8a16_us": 3.5, "flashinfer_trtllm_us": 8.22, "flashinfer_cutlass_us": 10.8},
+        "2": {"us": 3.79, "default_us": 3.79, "w8a16_us": 3.81, "flashinfer_trtllm_us": 8.31, "flashinfer_cutlass_us": 10.88},
+        "4": {"us": 4.93, "default_us": 4.93, "w8a16_us": 4.89, "flashinfer_trtllm_us": 7.31, "flashinfer_cutlass_us": 10.97},
+        "8": {"us": 7.4, "default_us": 7.85, "w8a16_us": 7.41, "flashinfer_trtllm_us": 8.38, "flashinfer_cutlass_us": 11.2},
+        "16": {"us": 6.59, "default_us": 6.8, "w8a16_us": 6.61, "flashinfer_trtllm_us": 8.41, "flashinfer_cutlass_us": 11.21},
+        "32": {"us": 7.75, "default_us": 9.27, "w8a16_us": 7.75, "flashinfer_trtllm_us": 8.47, "flashinfer_cutlass_us": 11.21},
+        "64": {"us": 8.49, "default_us": 11.25, "flashinfer_trtllm_us": 8.52, "w8a16_us": 8.94, "flashinfer_cutlass_us": 11.25},
+        "128": {"us": 7.53, "default_us": 11.36, "flashinfer_trtllm_us": 7.54, "flashinfer_cutlass_us": 11.38, "w8a16_us": 12.45},
+        "256": {"us": 8.59, "default_us": 11.03, "flashinfer_trtllm_us": 8.57, "flashinfer_cutlass_us": 11.02, "w8a16_us": 17.23},
+        "512": {"us": 11.9, "default_us": 11.83, "flashinfer_cutlass_us": 11.96, "flashinfer_trtllm_us": 13.06, "w8a16_us": 23.82},
+        "1024": {"us": 12.57, "default_us": 12.64, "flashinfer_cutlass_us": 12.67, "flashinfer_trtllm_us": 22.09, "w8a16_us": 35.09},
+        "2048": {"us": 18.77, "default_us": 18.71, "flashinfer_cutlass_us": 18.85, "flashinfer_trtllm_us": 36.35, "w8a16_us": 67.56},
+        "4096": {"us": 31.24, "default_us": 31.25, "flashinfer_cutlass_us": 31.25, "flashinfer_trtllm_us": 68.26, "w8a16_us": 130.18},
+        "8192": {"us": 51.67, "default_us": 51.7, "flashinfer_cutlass_us": 51.75, "flashinfer_trtllm_us": 133.55, "w8a16_us": 231.25}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 2048, "N": 4096, "glu": 0},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-27", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=4096,K=2048,glu=0", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 q_b at TP4; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 4, "num_warps": 2}},
+        "4": {"impl": "w8a16", "config": {"DOT": false, "BN": 16, "BK": 256, "SPLIT": 1, "STAGES": 4, "num_warps": 4}},
+        "8": {"impl": "flashinfer_trtllm"},
+        "16": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 128, "SPLIT": 4, "STAGES": 3, "num_warps": 2, "TB": 16}},
+        "128": {"impl": "flashinfer_trtllm"},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 4.36, "default_us": 10.33, "w8a16_us": 4.39, "flashinfer_trtllm_us": 8.26, "flashinfer_cutlass_us": 11.02},
+        "2": {"us": 5.12, "default_us": 14.93, "w8a16_us": 5.14, "flashinfer_trtllm_us": 8.38, "flashinfer_cutlass_us": 11.13},
+        "4": {"us": 7.12, "default_us": 10.87, "w8a16_us": 7.16, "flashinfer_trtllm_us": 7.59, "flashinfer_cutlass_us": 11.23},
+        "8": {"us": 8.49, "default_us": 10.91, "flashinfer_trtllm_us": 8.51, "w8a16_us": 8.54, "flashinfer_cutlass_us": 11.41},
+        "16": {"us": 7.85, "default_us": 10.96, "w8a16_us": 7.88, "flashinfer_trtllm_us": 8.6, "flashinfer_cutlass_us": 11.42},
+        "32": {"us": 8.6, "default_us": 11.37, "flashinfer_trtllm_us": 8.65, "w8a16_us": 9.8, "flashinfer_cutlass_us": 11.43},
+        "64": {"us": 8.69, "default_us": 11.51, "flashinfer_trtllm_us": 8.68, "flashinfer_cutlass_us": 11.56, "w8a16_us": 12.49},
+        "128": {"us": 8.73, "default_us": 11.64, "flashinfer_trtllm_us": 8.73, "flashinfer_cutlass_us": 11.66, "w8a16_us": 17.01},
+        "256": {"us": 11.37, "default_us": 11.41, "flashinfer_cutlass_us": 11.72, "flashinfer_trtllm_us": 13.01, "w8a16_us": 24.0},
+        "512": {"us": 12.76, "default_us": 12.61, "flashinfer_cutlass_us": 13.05, "flashinfer_trtllm_us": 21.98, "w8a16_us": 35.47},
+        "1024": {"us": 18.63, "default_us": 18.39, "flashinfer_cutlass_us": 18.75, "flashinfer_trtllm_us": 36.38, "w8a16_us": 67.97},
+        "2048": {"us": 29.91, "default_us": 29.82, "flashinfer_cutlass_us": 29.94, "flashinfer_trtllm_us": 67.5, "w8a16_us": 130.47},
+        "4096": {"us": 48.51, "default_us": 48.48, "flashinfer_cutlass_us": 48.63, "flashinfer_trtllm_us": 130.41, "w8a16_us": 230.77},
+        "8192": {"us": 92.28, "default_us": 92.08, "flashinfer_cutlass_us": 92.13, "flashinfer_trtllm_us": 257.34, "w8a16_us": 455.96}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 2048, "N": 6144, "glu": 0},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-26", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=6144,K=2048,glu=0", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 o_proj at TP8; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "1": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 3, "num_warps": 2}},
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 256, "SPLIT": 1, "STAGES": 4, "num_warps": 2}},
+        "32": {"impl": "flashinfer_trtllm"},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 5.42, "default_us": 5.43, "w8a16_us": 5.43, "flashinfer_trtllm_us": 8.5, "flashinfer_cutlass_us": 11.42},
+        "2": {"us": 6.96, "default_us": 6.94, "w8a16_us": 6.87, "flashinfer_trtllm_us": 8.65, "flashinfer_cutlass_us": 11.46},
+        "4": {"us": 8.71, "default_us": 11.56, "flashinfer_trtllm_us": 7.87, "w8a16_us": 9.68, "flashinfer_cutlass_us": 11.57},
+        "8": {"us": 8.79, "default_us": 11.3, "flashinfer_trtllm_us": 8.82, "w8a16_us": 9.74, "flashinfer_cutlass_us": 11.72},
+        "16": {"us": 8.87, "default_us": 10.02, "flashinfer_trtllm_us": 8.89, "w8a16_us": 9.42, "flashinfer_cutlass_us": 11.67},
+        "32": {"us": 8.98, "default_us": 12.35, "flashinfer_trtllm_us": 8.98, "w8a16_us": 11.55, "flashinfer_cutlass_us": 11.7},
+        "64": {"us": 11.7, "default_us": 11.73, "flashinfer_cutlass_us": 11.75, "flashinfer_trtllm_us": 12.77, "w8a16_us": 14.89},
+        "128": {"us": 11.83, "default_us": 11.83, "flashinfer_cutlass_us": 11.86, "flashinfer_trtllm_us": 17.18, "w8a16_us": 20.25},
+        "256": {"us": 11.28, "default_us": 11.55, "flashinfer_cutlass_us": 11.87, "flashinfer_trtllm_us": 29.52, "w8a16_us": 32.08},
+        "512": {"us": 18.05, "default_us": 17.72, "flashinfer_cutlass_us": 18.04, "flashinfer_trtllm_us": 51.25, "w8a16_us": 59.67},
+        "1024": {"us": 24.48, "default_us": 24.7, "flashinfer_cutlass_us": 24.68, "flashinfer_trtllm_us": 95.54, "w8a16_us": 98.8},
+        "2048": {"us": 40.76, "default_us": 40.86, "flashinfer_cutlass_us": 40.85, "flashinfer_trtllm_us": 184.11, "w8a16_us": 188.81},
+        "4096": {"us": 70.03, "default_us": 69.98, "flashinfer_cutlass_us": 69.87, "w8a16_us": 349.39, "flashinfer_trtllm_us": 361.53},
+        "8192": {"us": 131.13, "default_us": 130.91, "flashinfer_cutlass_us": 131.21, "w8a16_us": 678.49, "flashinfer_trtllm_us": 723.34}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 3072, "N": 6144, "glu": 0},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-27", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=6144,K=3072,glu=0", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 dense-layer down at TP4; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 4, "num_warps": 2}},
+        "64": {"impl": "flashinfer_trtllm"},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 6.5, "default_us": 13.66, "w8a16_us": 6.56, "flashinfer_trtllm_us": 9.25, "flashinfer_cutlass_us": 13.8},
+        "2": {"us": 8.36, "default_us": 22.16, "w8a16_us": 8.41, "flashinfer_trtllm_us": 10.23, "flashinfer_cutlass_us": 13.81},
+        "4": {"us": 10.21, "default_us": 17.85, "flashinfer_trtllm_us": 10.22, "w8a16_us": 11.85, "flashinfer_cutlass_us": 14.0},
+        "8": {"us": 10.31, "default_us": 17.9, "flashinfer_trtllm_us": 10.36, "w8a16_us": 11.88, "flashinfer_cutlass_us": 14.03},
+        "16": {"us": 10.44, "default_us": 17.54, "flashinfer_trtllm_us": 10.46, "w8a16_us": 11.64, "flashinfer_cutlass_us": 14.07},
+        "32": {"us": 10.55, "default_us": 20.19, "flashinfer_trtllm_us": 10.64, "flashinfer_cutlass_us": 14.08, "w8a16_us": 14.9},
+        "64": {"us": 9.81, "default_us": 13.86, "flashinfer_trtllm_us": 10.71, "flashinfer_cutlass_us": 13.91, "w8a16_us": 18.17},
+        "128": {"us": 13.96, "default_us": 13.96, "flashinfer_cutlass_us": 13.99, "flashinfer_trtllm_us": 15.94, "w8a16_us": 26.58},
+        "256": {"us": 13.79, "default_us": 13.8, "flashinfer_cutlass_us": 14.54, "flashinfer_trtllm_us": 21.61, "w8a16_us": 44.96},
+        "512": {"us": 22.58, "default_us": 22.42, "flashinfer_cutlass_us": 23.03, "flashinfer_trtllm_us": 39.42, "w8a16_us": 85.86},
+        "1024": {"us": 31.65, "default_us": 32.17, "flashinfer_cutlass_us": 32.4, "flashinfer_trtllm_us": 68.93, "w8a16_us": 143.31},
+        "2048": {"us": 55.39, "default_us": 55.47, "flashinfer_cutlass_us": 55.64, "flashinfer_trtllm_us": 130.37, "w8a16_us": 277.31},
+        "4096": {"us": 97.24, "default_us": 97.15, "flashinfer_cutlass_us": 97.79, "flashinfer_trtllm_us": 254.13, "w8a16_us": 514.92},
+        "8192": {"us": 180.98, "default_us": 181.03, "flashinfer_cutlass_us": 181.47, "flashinfer_trtllm_us": 496.92, "w8a16_us": 998.64}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 4096, "N": 6144, "glu": 0},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-27", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=6144,K=4096,glu=0", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 o_proj at TP4; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 4, "num_warps": 2}},
+        "64": {"impl": "flashinfer_trtllm"},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 7.8, "default_us": 17.38, "w8a16_us": 7.74, "flashinfer_trtllm_us": 11.65, "flashinfer_cutlass_us": 15.43},
+        "2": {"us": 9.98, "default_us": 29.1, "w8a16_us": 9.99, "flashinfer_trtllm_us": 11.76, "flashinfer_cutlass_us": 15.48},
+        "4": {"us": 11.83, "default_us": 22.92, "flashinfer_trtllm_us": 11.91, "w8a16_us": 13.79, "flashinfer_cutlass_us": 15.59},
+        "8": {"us": 11.96, "default_us": 22.91, "flashinfer_trtllm_us": 11.99, "w8a16_us": 13.86, "flashinfer_cutlass_us": 15.6},
+        "16": {"us": 12.18, "default_us": 22.57, "flashinfer_trtllm_us": 12.21, "w8a16_us": 13.33, "flashinfer_cutlass_us": 15.82},
+        "32": {"us": 12.35, "default_us": 25.43, "flashinfer_trtllm_us": 12.36, "flashinfer_cutlass_us": 15.86, "w8a16_us": 17.87},
+        "64": {"us": 12.46, "default_us": 15.96, "flashinfer_trtllm_us": 12.48, "flashinfer_cutlass_us": 16.05, "w8a16_us": 21.35},
+        "128": {"us": 16.18, "default_us": 16.12, "flashinfer_cutlass_us": 16.16, "flashinfer_trtllm_us": 19.04, "w8a16_us": 32.96},
+        "256": {"us": 17.5, "default_us": 17.58, "flashinfer_cutlass_us": 17.29, "flashinfer_trtllm_us": 26.26, "w8a16_us": 58.81},
+        "512": {"us": 27.92, "default_us": 27.82, "flashinfer_cutlass_us": 28.38, "flashinfer_trtllm_us": 47.0, "w8a16_us": 111.22},
+        "1024": {"us": 38.59, "default_us": 38.83, "flashinfer_cutlass_us": 39.55, "flashinfer_trtllm_us": 83.66, "w8a16_us": 187.4},
+        "2048": {"us": 69.73, "default_us": 69.65, "flashinfer_cutlass_us": 70.39, "flashinfer_trtllm_us": 159.52, "w8a16_us": 365.76},
+        "4096": {"us": 123.73, "default_us": 123.5, "flashinfer_cutlass_us": 123.42, "flashinfer_trtllm_us": 312.84, "w8a16_us": 680.64},
+        "8192": {"us": 233.16, "default_us": 232.46, "flashinfer_cutlass_us": 233.13, "flashinfer_trtllm_us": 611.13, "w8a16_us": 1309.28}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 6144, "N": 256, "glu": 1},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-27", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=256,K=6144,glu=1", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 shared expert gate and up at TP8; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 4, "STAGES": 4, "num_warps": 4}},
+        "4": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 256, "SPLIT": 8, "STAGES": 5, "num_warps": 4}},
+        "8": {"impl": "w8a16", "config": {"DOT": true, "BN": 16, "BK": 128, "SPLIT": 16, "STAGES": 3, "num_warps": 4, "TB": 16}},
+        "16": {"impl": "w8a16", "config": {"DOT": true, "BN": 16, "BK": 128, "SPLIT": 16, "STAGES": 4, "num_warps": 2, "TB": 16}},
+        "32": {"impl": "w8a16", "config": {"DOT": true, "BN": 16, "BK": 128, "SPLIT": 8, "STAGES": 4, "num_warps": 2, "TB": 16}},
+        "64": {"impl": "w8a16", "config": {"DOT": true, "BN": 16, "BK": 128, "SPLIT": 8, "STAGES": 3, "num_warps": 4, "TB": 32}},
+        "128": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 128, "SPLIT": 8, "STAGES": 3, "num_warps": 2, "TB": 32}},
+        "1024": {"impl": "flashinfer_trtllm"},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 5.22, "default_us": 5.54, "w8a16_us": 5.23, "flashinfer_trtllm_us": 14.88, "flashinfer_cutlass_us": 19.91},
+        "2": {"us": 5.52, "default_us": 5.7, "w8a16_us": 5.54, "flashinfer_trtllm_us": 14.92, "flashinfer_cutlass_us": 20.05},
+        "4": {"us": 6.64, "default_us": 8.73, "w8a16_us": 6.65, "flashinfer_trtllm_us": 13.55, "flashinfer_cutlass_us": 20.21},
+        "8": {"us": 7.75, "default_us": 7.76, "w8a16_us": 7.76, "flashinfer_trtllm_us": 15.06, "flashinfer_cutlass_us": 20.26},
+        "16": {"us": 7.0, "default_us": 7.22, "w8a16_us": 7.01, "flashinfer_trtllm_us": 15.32, "flashinfer_cutlass_us": 20.51},
+        "32": {"us": 7.84, "default_us": 8.02, "w8a16_us": 7.84, "flashinfer_trtllm_us": 15.38, "flashinfer_cutlass_us": 20.5},
+        "64": {"us": 9.46, "default_us": 10.95, "w8a16_us": 9.46, "flashinfer_trtllm_us": 15.34, "flashinfer_cutlass_us": 20.63},
+        "128": {"us": 11.88, "default_us": 13.71, "w8a16_us": 11.89, "flashinfer_trtllm_us": 15.4, "flashinfer_cutlass_us": 20.83},
+        "256": {"us": 15.44, "default_us": 20.52, "flashinfer_trtllm_us": 15.43, "w8a16_us": 16.28, "flashinfer_cutlass_us": 20.58},
+        "512": {"us": 16.3, "default_us": 21.83, "flashinfer_trtllm_us": 16.28, "flashinfer_cutlass_us": 21.82, "w8a16_us": 22.25},
+        "1024": {"us": 17.86, "default_us": 23.01, "flashinfer_trtllm_us": 17.92, "flashinfer_cutlass_us": 23.1, "w8a16_us": 32.95},
+        "2048": {"us": 26.04, "default_us": 26.05, "flashinfer_cutlass_us": 26.12, "flashinfer_trtllm_us": 30.52, "w8a16_us": 56.64},
+        "4096": {"us": 33.41, "default_us": 33.47, "flashinfer_cutlass_us": 33.55, "flashinfer_trtllm_us": 56.52, "w8a16_us": 99.84},
+        "8192": {"us": 64.94, "default_us": 64.89, "flashinfer_cutlass_us": 64.96, "flashinfer_trtllm_us": 104.68, "w8a16_us": 192.86}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 6144, "N": 512, "glu": 1},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-27", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=512,K=6144,glu=1", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 shared expert gate and up at TP4; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "1": {"impl": "w8a16", "config": {"DOT": false, "BN": 16, "BK": 512, "SPLIT": 4, "STAGES": 3, "num_warps": 4}},
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 4, "STAGES": 3, "num_warps": 4}},
+        "4": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 256, "SPLIT": 4, "STAGES": 4, "num_warps": 4}},
+        "16": {"impl": "w8a16", "config": {"DOT": true, "BN": 16, "BK": 256, "SPLIT": 8, "STAGES": 3, "num_warps": 2, "TB": 16}},
+        "32": {"impl": "w8a16", "config": {"DOT": true, "BN": 16, "BK": 128, "SPLIT": 8, "STAGES": 3, "num_warps": 4, "TB": 32}},
+        "64": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 128, "SPLIT": 8, "STAGES": 3, "num_warps": 2, "TB": 32}},
+        "512": {"impl": "flashinfer_trtllm"},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 6.03, "default_us": 20.5, "w8a16_us": 6.02, "flashinfer_trtllm_us": 15.16, "flashinfer_cutlass_us": 20.16},
+        "2": {"us": 6.57, "default_us": 27.08, "w8a16_us": 6.58, "flashinfer_trtllm_us": 15.31, "flashinfer_cutlass_us": 20.2},
+        "4": {"us": 8.41, "default_us": 11.5, "w8a16_us": 8.44, "flashinfer_trtllm_us": 14.0, "flashinfer_cutlass_us": 20.56},
+        "8": {"us": 8.98, "default_us": 11.37, "w8a16_us": 8.99, "flashinfer_trtllm_us": 15.49, "flashinfer_cutlass_us": 20.59},
+        "16": {"us": 7.81, "default_us": 10.48, "w8a16_us": 7.83, "flashinfer_trtllm_us": 15.48, "flashinfer_cutlass_us": 20.58},
+        "32": {"us": 9.58, "default_us": 11.44, "w8a16_us": 9.6, "flashinfer_trtllm_us": 15.55, "flashinfer_cutlass_us": 20.65},
+        "64": {"us": 12.05, "default_us": 20.75, "w8a16_us": 12.06, "flashinfer_trtllm_us": 15.56, "flashinfer_cutlass_us": 20.77},
+        "128": {"us": 15.48, "default_us": 20.93, "flashinfer_trtllm_us": 15.51, "w8a16_us": 16.5, "flashinfer_cutlass_us": 20.95},
+        "256": {"us": 15.41, "default_us": 20.32, "flashinfer_trtllm_us": 15.32, "flashinfer_cutlass_us": 20.47, "w8a16_us": 22.61},
+        "512": {"us": 16.88, "default_us": 22.16, "flashinfer_trtllm_us": 16.92, "flashinfer_cutlass_us": 22.05, "w8a16_us": 33.45},
+        "1024": {"us": 23.53, "default_us": 23.39, "flashinfer_cutlass_us": 23.7, "flashinfer_trtllm_us": 27.8, "w8a16_us": 56.94},
+        "2048": {"us": 27.26, "default_us": 27.29, "flashinfer_cutlass_us": 27.17, "flashinfer_trtllm_us": 50.32, "w8a16_us": 99.86},
+        "4096": {"us": 49.31, "default_us": 49.3, "flashinfer_cutlass_us": 49.35, "flashinfer_trtllm_us": 88.14, "w8a16_us": 193.0},
+        "8192": {"us": 92.69, "default_us": 92.62, "flashinfer_cutlass_us": 92.85, "flashinfer_trtllm_us": 174.58, "w8a16_us": 368.15}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 6144, "N": 1536, "glu": 1},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-26", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=1536,K=6144,glu=1", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 dense-layer gate and up at TP8; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "1": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 4, "num_warps": 2}},
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 3, "num_warps": 4}},
+        "8": {"impl": "w8a16", "config": {"DOT": true, "BN": 16, "BK": 128, "SPLIT": 8, "STAGES": 3, "num_warps": 2, "TB": 16}},
+        "16": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 128, "SPLIT": 8, "STAGES": 3, "num_warps": 2, "TB": 16}},
+        "32": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 128, "SPLIT": 8, "STAGES": 3, "num_warps": 2, "TB": 32}},
+        "128": {"impl": "flashinfer_trtllm"},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 7.28, "default_us": 7.49, "w8a16_us": 7.38, "flashinfer_trtllm_us": 15.65, "flashinfer_cutlass_us": 20.67},
+        "2": {"us": 9.97, "default_us": 10.55, "w8a16_us": 9.98, "flashinfer_trtllm_us": 15.99, "flashinfer_cutlass_us": 20.76},
+        "4": {"us": 12.55, "default_us": 15.85, "w8a16_us": 12.58, "flashinfer_trtllm_us": 14.86, "flashinfer_cutlass_us": 21.08},
+        "8": {"us": 12.52, "default_us": 15.53, "w8a16_us": 12.53, "flashinfer_trtllm_us": 16.07, "flashinfer_cutlass_us": 21.15},
+        "16": {"us": 13.6, "default_us": 14.35, "w8a16_us": 13.63, "flashinfer_trtllm_us": 16.54, "flashinfer_cutlass_us": 21.38},
+        "32": {"us": 15.18, "default_us": 15.63, "w8a16_us": 15.18, "flashinfer_trtllm_us": 16.63, "flashinfer_cutlass_us": 21.72},
+        "64": {"us": 16.76, "default_us": 21.73, "flashinfer_trtllm_us": 16.76, "w8a16_us": 19.67, "flashinfer_cutlass_us": 21.86},
+        "128": {"us": 17.01, "default_us": 22.05, "flashinfer_trtllm_us": 17.12, "flashinfer_cutlass_us": 22.12, "w8a16_us": 27.64},
+        "256": {"us": 21.97, "default_us": 21.99, "flashinfer_cutlass_us": 22.32, "flashinfer_trtllm_us": 26.37, "w8a16_us": 48.65},
+        "512": {"us": 23.33, "default_us": 23.44, "flashinfer_cutlass_us": 23.71, "flashinfer_trtllm_us": 37.41, "w8a16_us": 83.6},
+        "1024": {"us": 39.13, "default_us": 38.84, "flashinfer_cutlass_us": 40.07, "flashinfer_trtllm_us": 68.13, "w8a16_us": 151.26},
+        "2048": {"us": 58.3, "default_us": 57.68, "flashinfer_cutlass_us": 58.13, "flashinfer_trtllm_us": 121.17, "w8a16_us": 285.94},
+        "4096": {"us": 110.61, "default_us": 110.47, "flashinfer_cutlass_us": 111.65, "flashinfer_trtllm_us": 231.86, "w8a16_us": 531.38},
+        "8192": {"us": 197.59, "default_us": 197.45, "flashinfer_cutlass_us": 197.71, "flashinfer_trtllm_us": 454.79, "w8a16_us": 1013.56}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 6144, "N": 2624, "glu": 0},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-26", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=2624,K=6144,glu=0", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 q_a + kv_a, replicated; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "1": {"impl": "w8a16", "config": {"DOT": false, "BN": 16, "BK": 512, "SPLIT": 1, "STAGES": 4, "num_warps": 2}},
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 4, "num_warps": 2}},
+        "16": {"impl": "w8a16", "config": {"DOT": true, "BN": 32, "BK": 128, "SPLIT": 16, "STAGES": 2, "num_warps": 2, "TB": 16}},
+        "128": {"impl": "flashinfer_trtllm"},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 7.14, "default_us": 7.55, "w8a16_us": 7.17, "flashinfer_trtllm_us": 13.83, "flashinfer_cutlass_us": 19.24},
+        "2": {"us": 8.95, "default_us": 8.96, "w8a16_us": 8.98, "flashinfer_trtllm_us": 13.88, "flashinfer_cutlass_us": 19.27},
+        "4": {"us": 11.35, "default_us": 12.58, "w8a16_us": 11.43, "flashinfer_trtllm_us": 12.99, "flashinfer_cutlass_us": 19.34},
+        "8": {"us": 11.38, "default_us": 17.39, "w8a16_us": 11.39, "flashinfer_trtllm_us": 13.9, "flashinfer_cutlass_us": 19.36},
+        "16": {"us": 10.93, "default_us": 16.79, "w8a16_us": 10.99, "flashinfer_trtllm_us": 14.0, "flashinfer_cutlass_us": 19.38},
+        "32": {"us": 14.08, "default_us": 15.0, "flashinfer_trtllm_us": 14.1, "w8a16_us": 15.01, "flashinfer_cutlass_us": 19.33},
+        "64": {"us": 14.11, "default_us": 19.41, "flashinfer_trtllm_us": 14.11, "w8a16_us": 19.53, "flashinfer_cutlass_us": 19.54},
+        "128": {"us": 13.99, "default_us": 19.65, "flashinfer_trtllm_us": 13.99, "flashinfer_cutlass_us": 19.71, "w8a16_us": 27.1},
+        "256": {"us": 19.54, "default_us": 19.47, "flashinfer_cutlass_us": 19.31, "flashinfer_trtllm_us": 23.91, "w8a16_us": 44.98},
+        "512": {"us": 20.66, "default_us": 21.07, "flashinfer_cutlass_us": 21.36, "flashinfer_trtllm_us": 34.38, "w8a16_us": 75.59},
+        "1024": {"us": 36.43, "default_us": 36.43, "flashinfer_cutlass_us": 36.66, "flashinfer_trtllm_us": 55.24, "w8a16_us": 130.71},
+        "2048": {"us": 52.69, "default_us": 52.41, "flashinfer_cutlass_us": 53.09, "flashinfer_trtllm_us": 104.91, "w8a16_us": 242.56},
+        "4096": {"us": 89.09, "default_us": 88.77, "flashinfer_cutlass_us": 89.16, "flashinfer_trtllm_us": 199.52, "w8a16_us": 453.89},
+        "8192": {"us": 167.52, "default_us": 167.47, "flashinfer_cutlass_us": 167.86, "flashinfer_trtllm_us": 385.76, "w8a16_us": 879.18}
+      }
+    },
+    {
+      "dtype": "float8_e4m3fn",
+      "shape": {"K": 6144, "N": 3072, "glu": 1},
+      "provenance": {"device": "NVIDIA B300 SXM6 AC", "arch": "sm_103", "date": "2026-12-27", "harness": "python -m benchmark.kernels.sweep fp8_linear --dtype float8_e4m3fn --shape N=3072,K=6144,glu=1", "torch": "2.14.1+cu130", "triton": "3.8.0", "mstar": "2a00fb945", "note": "GLM-5.4 and GLM-5.2 dense-layer gate and up at TP4; mstar's commit plus the two groupwise GEMMs", "flashinfer": "0.7.6.post1"},
+      "rows": {
+        "1": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 4, "num_warps": 2}},
+        "2": {"impl": "w8a16", "config": {"DOT": false, "BN": 8, "BK": 512, "SPLIT": 1, "STAGES": 4, "num_warps": 4}},
+        "64": {"impl": "flashinfer_trtllm"},
+        "*": {"impl": "flashinfer_cutlass"}
+      },
+      "measured": {
+        "1": {"us": 11.07, "default_us": 33.36, "w8a16_us": 11.15, "flashinfer_trtllm_us": 18.66, "flashinfer_cutlass_us": 23.25},
+        "2": {"us": 14.4, "default_us": 49.15, "w8a16_us": 14.41, "flashinfer_trtllm_us": 19.01, "flashinfer_cutlass_us": 23.33},
+        "4": {"us": 18.89, "default_us": 30.63, "flashinfer_trtllm_us": 17.76, "w8a16_us": 20.35, "flashinfer_cutlass_us": 23.45},
+        "8": {"us": 19.02, "default_us": 30.61, "flashinfer_trtllm_us": 19.07, "w8a16_us": 20.45, "flashinfer_cutlass_us": 23.51},
+        "16": {"us": 19.08, "default_us": 29.72, "flashinfer_trtllm_us": 19.07, "w8a16_us": 20.6, "flashinfer_cutlass_us": 23.71},
+        "32": {"us": 19.31, "default_us": 30.38, "flashinfer_trtllm_us": 19.26, "w8a16_us": 22.82, "flashinfer_cutlass_us": 23.83},
+        "64": {"us": 19.68, "default_us": 23.99, "flashinfer_trtllm_us": 19.73, "flashinfer_cutlass_us": 24.04, "w8a16_us": 27.79},
+        "128": {"us": 24.47, "default_us": 24.46, "flashinfer_cutlass_us": 24.79, "flashinfer_trtllm_us": 28.9, "w8a16_us": 47.48},
+        "256": {"us": 23.93, "default_us": 24.72, "flashinfer_cutlass_us": 25.34, "flashinfer_trtllm_us": 39.78, "w8a16_us": 83.93},
+        "512": {"us": 40.11, "default_us": 40.12, "flashinfer_cutlass_us": 40.64, "flashinfer_trtllm_us": 70.36, "w8a16_us": 151.39},
+        "1024": {"us": 56.41, "default_us": 56.42, "flashinfer_cutlass_us": 55.91, "flashinfer_trtllm_us": 121.62, "w8a16_us": 286.01},
+        "2048": {"us": 104.04, "default_us": 103.84, "flashinfer_cutlass_us": 104.01, "flashinfer_trtllm_us": 227.13, "w8a16_us": 533.02},
+        "4096": {"us": 185.14, "default_us": 184.64, "flashinfer_cutlass_us": 185.1, "flashinfer_trtllm_us": 442.76, "w8a16_us": 1014.3},
+        "8192": {"us": 345.68, "default_us": 346.23, "flashinfer_cutlass_us": 346.55, "flashinfer_trtllm_us": 864.14, "w8a16_us": 1980.45}
+      }
+    }
+  ]
+}

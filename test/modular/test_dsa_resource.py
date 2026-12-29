@@ -2,11 +2,13 @@
 step plans from the KV plan (``plan``), the plan the layers read (``current``), and a TP group's
 split of a prefill's selection."""
 import sys
+import weakref
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from mstar.engine.accelerator_graph_config import PackedAcceleratorGraphConfig
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
 from mstar.engine.resources.dsa import sparse_mla
@@ -47,7 +49,8 @@ def _manager(world_size: int = 1, kpool: int = 1, topk: int = TOPK, page_size: i
     info = EngineResourceInfo(
         device=torch.device(device), compute_dtype=kv_dtype,
         joint_comm_group=SimpleNamespace(tp_group=SimpleNamespace(world_size=world_size),
-                                         sp_group=SimpleNamespace(world_size=1), world_size=world_size),
+                                         sp_group=SimpleNamespace(world_size=1), world_size=world_size,
+                                         agree=lambda values: values),
         dependencies={KV: _kv_spec(width=d if kpool == 1 else 3 * d, page_size=page_size)})
     return build_resource(_spec(topk=topk, kpool=kpool, sm_scale=0.1, **config), info)
 
@@ -160,6 +163,26 @@ def test_a_flashinfer_without_page_size_is_refused_at_build_on_cuda(monkeypatch,
         flashinfer_mla._flashinfer_at_least.cache_clear()
 
 
+@pytest.mark.parametrize("rank, rope, captures", [
+    (512, 64, True), (512, 0, True),  # GLM-5.2's and GLM-5.4's latents, and GLM-5.3's
+    (32, 16, False), (512, 32, False),  # the torch reference attends these
+])
+def test_only_latents_the_sparse_kernels_take_are_captured(monkeypatch, rank, rope, captures):
+    """The torch reference reads each row's position on the host, which a capture's graph can't hold. A latent array
+    read through its picks alone plans no dense attention, so its own resource takes any latents: the picks' resource
+    keeps such a step eager. The index keys here are ones the score kernels take."""
+    from mstar.engine.accelerator_graph_runner import blocked_capture_resources
+    from mstar.engine.resources.attn import flashinfer_mla
+
+    monkeypatch.setattr(flashinfer_mla, "_flashinfer_at_least", lambda version: version != "0.7.6")
+    kv, device = _kv_spec().config, torch.device("cuda")
+    kv.kv_lora_rank, kv.qk_rope_head_dim = rank, rope
+    dsa = DSAManager(_spec(sm_scale=0.1).config, kv, device, "dsa")
+    attn = flashinfer_mla.FlashInferMLAManager(KV, device, torch.bfloat16, kv, sm_scale=0.1, picked=True)
+    step = SimpleNamespace(steps={"attn": object(), "dsa": DSAStep()})
+    assert blocked_capture_resources(step, {"attn": attn, "dsa": dsa}) == ([] if captures else ["dsa"])
+
+
 # ---------------------------------------------------------------------------
 # plan: the declared step's rows, from the KV plan
 # ---------------------------------------------------------------------------
@@ -264,6 +287,24 @@ def test_plans_under_one_capture_lease_fill_the_same_buffers():
     assert second.host is None and second.decode_rows and second.max_pools == MAX_SEQ_LEN
 
 
+@pytest.mark.parametrize("walk", ["prefill", "prefill_vision"])
+def test_a_captured_prefill_scores_its_buckets_rows_and_takes_whole_prompts(walk):
+    """A prompt's walk, with media or without: scored over the window, a prefill bucket's scores would be its rows times
+    the longest request served. So a step that starts past position 0 runs eager."""
+    from mstar.engine.resources.base import CGSlotSpec
+    from mstar.model.submodule_base import NodeInputs
+
+    dsa = _manager()
+    bucket = BucketKey(walk, bs=1, num_tokens=8)
+    dsa.build_accelerator_graph_buffers([CGSlotSpec(bucket=bucket, slot=0, config=None)], 1, 8)
+    ctx = _stage(dsa, walk, [[1, 2]], lengths=[7], to_compute=[7], lease=SlotLease(slot=0, bucket=bucket))
+    assert ctx.decode_rows and ctx.max_pools == 8 < MAX_SEQ_LEN and ctx.needs_selection
+    whole, later = NodeInputs(input_seq_len=7), NodeInputs(input_seq_len=7)
+    later.chunk_start = 4
+    assert dsa.can_replay_step(walk, [whole]) and not dsa.can_replay_step(walk, [whole, later])
+    assert dsa.can_replay_step("decode", None) and not dsa.can_replay_step(walk, None)
+
+
 def test_needs_selection_is_the_plan_s_answer_below_topk_and_always_without_dense_below_topk():
     dsa = _manager()
     dsa.config.dense_below_topk = True
@@ -343,3 +384,88 @@ def test_a_captured_sparse_plan_takes_the_workspace_the_seal_fixes(monkeypatch):
     manager._graph_plan("prefill", 0, 4, [1] * 4)
     manager.seal_capture_buffers()
     assert built == [manager._workspace] and built[0].sealed, "a graph would read a buffer that can move"
+
+
+def test_a_captured_mixed_step_selects_in_launches_of_bounded_scores(monkeypatch):
+    """Any of its rows may sit anywhere in the serving window, so each scores as wide as the window. They run in
+    launches of at most ``prefill_score_bytes``, and each picks what it picks in one launch of them all."""
+    from mstar.engine.resources.dsa import paged
+
+    torch.manual_seed(3)
+    pages, index = [[2, 0, 7], [5, 1, 3, 6, 4]], torch.randn(8, PAGE, D).bfloat16()
+    q, w = torch.randn(8, INDEX_HEADS, D).bfloat16(), torch.randn(8, INDEX_HEADS)
+    launches, score = [], paged._decode_scores
+
+    def recorded(*args):
+        launches.append(score(*args))
+        return launches[-1]
+
+    monkeypatch.setattr(paged, "_decode_scores", recorded)
+    picks = []
+    for budget in (DSAConfig.prefill_score_bytes, 4 * MAX_SEQ_LEN * 3):
+        # a decode row at 9 beside a prompt's chunk from 12 to 17, padded to 8 tokens
+        ctx = _stage(_manager(), "mixed", pages, [10, 18], [1, 6], SlotLease(0, BucketKey("mixed", bs=2, num_tokens=8)))
+        assert ctx.needs_selection and ctx.max_pools == MAX_SEQ_LEN
+        picks.append(paged.select(q, w, index, ctx, score_bytes=budget))
+    assert [tuple(each.shape) for each in launches] == [(rows, MAX_SEQ_LEN) for rows in (8, 3, 3, 2)]
+    assert torch.equal(*picks) and (picks[0][:7] >= 0).all()
+
+
+@pytest.mark.parametrize("walk", ["mixed graph", "mixed", "prefill"])
+def test_a_selections_launches_hold_one_score_buffer_at_a_time(monkeypatch, walk):
+    """``score_bytes`` bounds what a selection holds, not each of the buffers it holds. An eager mixed step's decode
+    rows keep to it too, and every row picks what it picks in one launch."""
+    from mstar.engine.resources.dsa import paged
+
+    torch.manual_seed(5)
+    lens, computed = ([18], [12]) if walk == "prefill" else ([10, 9, 7, 18], [1, 1, 1, 6])
+    pages = [[5, 1, 3, 6, 4]] if walk == "prefill" else [[2, 0, 7], [8, 9, 10], [11, 12], [5, 1, 3, 6, 4]]
+    rows = sum(computed)
+    index = torch.randn(13, PAGE, D).bfloat16()
+    q, w = torch.randn(rows, INDEX_HEADS, D).bfloat16(), torch.randn(rows, INDEX_HEADS)
+    held, sizes = [], []
+
+    def counted(score):
+        def run(*args):
+            out = score(*args)
+            sizes.append(out.numel() * 4)
+            held.append(1 + sum(ref() is not None for ref in refs))
+            refs.append(weakref.ref(out))
+            return out
+        return run
+
+    for name in ("_decode_scores", "_prefill_scores"):
+        monkeypatch.setattr(paged, name, counted(getattr(paged, name)))
+    lease = SlotLease(0, BucketKey("mixed", bs=4, num_tokens=rows)) if walk == "mixed graph" else None
+    picks = []
+    # two rows at once: the serving window's keys each in a graph, and in an eager step those the row sees
+    for budget in (DSAConfig.prefill_score_bytes, 4 * (MAX_SEQ_LEN if lease else 10) * 2):
+        refs, launches = [], len(held)
+        ctx = _stage(_manager(), walk.split()[0], pages, lens, computed, lease)
+        assert (ctx.host is None) == (lease is not None)
+        picks.append(paged.select(q, w, index, ctx, score_bytes=budget))
+        launches = len(held) - launches
+    assert launches > 2 and max(sizes[-launches:]) <= budget
+    assert set(held[-launches:]) == {1}, "a launch's scores outlived it"
+    assert torch.equal(*picks)
+
+
+def test_a_prefill_step_replays_another_walks_capture_as_that_walk_was_captured():
+    """A later chunk's rows need keys from before the step, which a prefill's own capture doesn't score. On the capture
+    of a walk whose rows may sit anywhere they pick over the serving window, from the buffers that capture reads."""
+    from mstar.engine.resources.base import CGSlotSpec
+
+    dsa, later = _manager(), SimpleNamespace(chunk_start=5)
+    own, other = BucketKey("prefill", bs=1, num_tokens=8), BucketKey("chunk", 1, 8, cg_key_info="chunk")
+    alone = CGSlotSpec(bucket=own, slot=0, config=None)
+    dsa.build_accelerator_graph_buffers([alone], 1, 8)
+    assert not dsa.can_replay_step("prefill", [later])
+    config = PackedAcceleratorGraphConfig("chunk", [8], lambda n: None, replay_graph_walks=["chunk", "prefill"])
+    dsa.build_accelerator_graph_buffers([alone, CGSlotSpec(bucket=other, slot=0, config=config)], 1, 8)
+    assert dsa.can_replay_step("prefill", [later])
+    step = _stage(dsa, "prefill", [[5, 6, 7]], [9], [4], SlotLease(0, other))
+    assert step.pos.data_ptr() == dsa._cg_buffer(other, 0).data_ptr() and step.pos[:4].tolist() == [5, 6, 7, 8]
+    assert step.max_pools == MAX_SEQ_LEN and step.needs_selection
+    # the node's key keeps such a row off the walk's own capture, and a plan on it is refused
+    with pytest.raises(RuntimeError, match="past its 8-token bucket"):
+        _stage(dsa, "prefill", [[5, 6, 7]], [9], [4], SlotLease(0, own))

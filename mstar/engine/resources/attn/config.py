@@ -125,6 +125,12 @@ class AttentionConfig:
     # Each call passes, with its sinks, a gate logit per query and channel: the output is
     # ``out * sigmoid(gate)`` before its one rounding (`Attend.gate`).
     output_gate: bool = False
+    # MLA only: every read of it names the entries it attends, which another resource does (the state contract's
+    # `Selected` mask over a `KPoolTopK` pick), so its steps plan where each row's queries lie and no attention.
+    picked: bool = False
+    # MLA only: the DSA resource whose picks every read of it names, but for a step whose rows reach no more entries
+    # than they pick. Where that resource attends those steps too (`DSAManager.attends_every`), this is ``picked``.
+    picks: str | None = None
 
     def __post_init__(self) -> None:
         if self.output_gate and not self.sinks:
@@ -188,12 +194,20 @@ class AttentionSpec(NodeResourceSpec):
         keys = {self.config.kv_cache}
         if self.shard_key is not None:
             keys.add(self.shard_key)
+        if self.config.picks is not None:
+            keys.add(self.config.picks)
         return keys
 
     def derive(self, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
         from mstar.engine.resources.sequence_shard import take_shard_edge
 
         return take_shard_edge(self, specs)
+
+    def kv_formats(self, key: str, pool: PagedKVConfig) -> frozenset["KVFormatName"] | None:
+        # One whose every read names its entries plans the rows alone. Over a quantized pool the resource of its picks
+        # attends every step, or refuses the pool.
+        rows_alone = self.config.picked or (self.config.picks is not None and pool.quant is not None)
+        return None if rows_alone else super().kv_formats(key, pool)
 
     @property
     def runs_rel_bias(self) -> bool:
@@ -318,13 +332,16 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
     if rel_bias and isinstance(cfg, PagedKVConfig) and cfg.layout is KVLayout.NHD:
         cfg.layout = KVLayout.INTERLEAVED
     paged = isinstance(cfg, PagedKVConfig) and cfg.layout in (KVLayout.NHD, KVLayout.INTERLEAVED)
+    mla = isinstance(cfg, PagedKVConfig) and cfg.layout == KVLayout.MLA
     window_of: dict[int, int] = {}  # layer -> its window
     reads_full = False
     for key, reader in readers.items():
         window = getattr(reader.config, "sliding_window", None)
+        if window is not None and mla and reader.config.backend is AttnBackend.FLASHINFER_MLA:
+            continue  # kept by each request's layout (`LabelLayout.retention`), not by a group
         if window is not None and not paged:
             problems.append(f"attention {key!r} declares a sliding_window, which only a paged pool of keys and "
-                            "values keeps")
+                            f"values keeps, or an MLA pool read by the {AttnBackend.FLASHINFER_MLA.value} backend")
         elif isinstance(reader, AttentionSpec) and (window is None or window >= cfg.max_seq_len):
             reads_full = True
         elif window is not None and reader.config.layers is None:

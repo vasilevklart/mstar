@@ -46,6 +46,7 @@ ROTATIONS = 10
 # forward passes the kernels.
 MODELS = {
     "glm52": "mstar.model.glm52.config:Glm52ModelConfig",
+    "glm_loop": "mstar.model.glm_loop.config:GlmLoopModelConfig",
     "glm5_next": "mstar.model.glm5_next.config:Glm5NextModelConfig",
 }
 # the tensor-parallel degrees a model's experts may be split over, one rank holding I / tp

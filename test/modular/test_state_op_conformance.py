@@ -179,12 +179,21 @@ def _latent_args(handle: ArrayHandle, layer: int, tokens: int) -> tuple:
     )
 
 
+def _latent_add_args(handle: ArrayHandle, layer: int, tokens: int) -> tuple:
+    _, _, fused, q, _, weight, eps, pos_ids = _latent_args(handle, layer, tokens)
+    # the caller's own rotation, its rows in another order than the tokens'
+    angles = pos_ids[:, None] * compute_rope_freqs(ROPE, THETA, device="cuda")
+    rows = torch.arange(tokens - 1, -1, -1, device="cuda")
+    return handle, layer, fused, q, weight, eps, torch.cat([angles.cos(), angles.sin()], -1), rows
+
+
 # How to open a handle for each op, and how to call the op on it.
 ARGUMENTS = {
     omni_attention.qk_norm_rope_table_attend: (lambda lengths: _opened_step(_manager(), lengths), _thinker_args),
     qwen3_lm.qk_norm_rope_attend: (lambda lengths: _opened_step(_manager(), lengths), _plain_rope_args),
     qwen3_lm.qk_norm_rope_add: (lambda lengths: _opened_step(_manager(), lengths), _plain_rope_add_args),
     mla.mla_prep_attend: (_opened_latent_step, _latent_args),
+    mla.mla_prep_add: (_opened_latent_step, _latent_add_args),
 }
 
 

@@ -54,12 +54,12 @@ class Glm5NextMTPModule(nn.Module):
         token_embeds: torch.Tensor,
         prev_hidden: torch.Tensor,
         row: int | None = None,
-        latents: torch.Tensor | None = None,
+        rows: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """The shared-head norm output: the LM head's input, and also the next
         draft step's ``prev_hidden`` (vLLM's Glm5NextMTP recycles the normed
-        state). ``row`` and ``latents`` run one query per request inside the
+        state). ``row`` and ``rows`` run one query per request inside the
         step's block (``Glm5NextPlainDecoderLayer.forward``)."""
         hidden_states = self.fuse(token_embeds, prev_hidden)
-        hidden_states = self.transformer_layer(hidden_states, row=row, latents=latents)
+        hidden_states = self.transformer_layer(hidden_states, row=row, rows=rows)
         return self.shared_head(hidden_states)

@@ -296,20 +296,22 @@ class _StubTransferManager:
 
 def build_cpu_resources(
     config, request_ids: list[str] = (), max_num_pages: int = 64,
-    page_size: int = 8,
+    page_size: int = 8, fp8_kv: bool = False,
 ) -> tuple[dict[str, Resource], StepRunner]:
     """The node's resources on CPU, under the keys the declarations build: a real ``KVManager``
     (MLA latent or NHD, per ``config.mla_absorb``), the matching attention resource (the
     real MLA one on its torch fallback, or the reference K/V one), the positions over the
     cache, a greedy sampler, under ``config.dsa_long_context`` the DSA resource that holds
     the index keys and, under MTP, the seed's pool, plus a ``StepRunner`` over them. Requests
-    in ``request_ids`` are ingested.
+    in ``request_ids`` are ingested. ``fp8_kv``: the latents in fp8 (``resources.kv.quant``),
+    which only the DSA resource's picks read.
     """
     from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAManager
     from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig
     from mstar.engine.resources.dsa.manager import DSAManager
     from mstar.engine.resources.kv import manager as manager_mod
     from mstar.engine.resources.kv.config import AuxPlanes, KVLayout, PagedKVConfig
+    from mstar.engine.resources.kv.format import KVFormatName, KVQuant
     from mstar.engine.resources.kv.manager import KVManager
     from mstar.engine.resources.recurrent.pool import RecurrentStatePool
     from mstar.model.glm52.components.indexer import is_full_indexer_layer
@@ -332,6 +334,8 @@ def build_cpu_resources(
                 layout=KVLayout.MLA, kv_lora_rank=config.kv_lora_rank,
                 qk_rope_head_dim=config.qk_rope_head_dim, aux_planes=aux,
             )
+            if fp8_kv:
+                kv_cfg.quant = KVQuant.unit(KVFormatName.FP8_E4M3FN, num_layers, 1)
             kv = KVManager(
                 cfg=kv_cfg, name=KV, joint_comm_group=None,
                 transfer_engine_info=None, device=device, dtype=torch.float32,
@@ -346,6 +350,7 @@ def build_cpu_resources(
             attn = _ReplannedMLA(
                 kv_cache=KV, device=device, dtype=torch.float32,
                 kv_config=kv_cfg, sm_scale=config.softmax_scale,
+                picks=INDEX_KEYS if config.dsa_long_context else None,
             )
         else:
             kv_cfg = PagedKVConfig(
@@ -372,7 +377,8 @@ def build_cpu_resources(
                       index_heads=config.index_n_heads),
             kv_cfg, device,
         )
-        resources[INDEX_KEYS].bind_dependencies({KV: kv})
+        for key in (INDEX_KEYS, ATTN):
+            resources[key].bind_dependencies(resources)
     if config.mtp_num_draft_tokens > 0:
         resources[MTP_SEED] = RecurrentStatePool(
             device=device, config=_spec(config, MTP_SEED).config, name=MTP_SEED,

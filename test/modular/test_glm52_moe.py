@@ -646,3 +646,135 @@ def test_fused_allreduce_reduces_once_and_keeps_local_math():
                           atol=1e-6, rtol=1e-5)
     # With identity collectives (one rank's view) the outputs agree too.
     assert torch.allclose(out_plain, out_fused, atol=1e-6, rtol=1e-5)
+
+
+# -- bf16 experts under TP: GLM-5.4-NVFP4's MTP layer, or a dequantized deployment -----------
+
+
+def _bf16_expert_weights(cfg, seed=20):
+    """A checkpoint's bf16 MoE tensors: the router's, and each expert's and the shared one's three projections."""
+    g = torch.Generator().manual_seed(seed)
+    hid, inter = cfg.hidden_size, cfg.moe_intermediate_size
+
+    def draw(*shape):
+        return (torch.randn(*shape, generator=g) / hid ** 0.5).bfloat16()
+
+    def mlp():
+        return {"gate": draw(inter, hid), "up": draw(inter, hid), "down": draw(hid, inter)}
+
+    router = draw(cfg.n_routed_experts, hid), torch.randn(cfg.n_routed_experts, generator=g) * 0.05
+    return router, [mlp() for _ in range(cfg.n_routed_experts)], mlp()
+
+
+def _bf16_rank(cfg, weights, group, device, **kwargs):
+    """One rank's block, each tensor through its parameter's own TP loader."""
+    (gate, bias), experts, shared = weights
+    block = Glm52SparseMoeBlock(cfg, comm_group=group, **kwargs).to(torch.bfloat16)
+    restore_fp32_params(block)
+    block.gate.weight.data.copy_(gate)
+    block.gate.e_score_correction_bias.data.copy_(bias)
+    gate_up, down = block.experts.gate_up_proj, block.experts.down_proj
+    for e, mlp in enumerate(experts):
+        for kind in ("gate", "up"):
+            gate_up.weight_loader(gate_up, mlp[kind], f"{kind}:{e}")
+        down.weight_loader(down, mlp["down"], f"down:{e}")
+    shared_gate_up, shared_down = block.shared_expert.gate_up_proj.weight, block.shared_expert.down_proj.weight
+    for shard, kind in enumerate(("gate", "up")):
+        shared_gate_up.weight_loader(shared_gate_up, shared[kind], shard)
+    shared_down.weight_loader(shared_down, shared["down"])
+    block.to(device)
+    block.process_weights_after_loading(device)
+    return block
+
+
+def _spy_on_the_dispatch(monkeypatch):
+    import mstar.model.glm52.components.moe as moe_mod
+
+    ran = []
+    for name in ("_dispatch", "dispatch_experts_fused"):
+        real = getattr(moe_mod, name)
+        monkeypatch.setattr(moe_mod, name, lambda *a, _n=name, _f=real, **k: ran.append(_n) or _f(*a, **k))
+    return ran
+
+
+_CUDA = pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"))
+
+
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
+@pytest.mark.parametrize("kernels", ["auto", "reference"])
+def test_bf16_tp_partials_add_up_to_one_ranks_output(monkeypatch, kernels, device):
+    """Every rank runs its slice of every expert, through the fused kernels (on CUDA) under kernels: auto and the
+    per-expert loop under the reference, and the ranks' partials add up to the TP 1 output. auto reduces the routed
+    and shared partials once, the reference each."""
+    cfg = Glm52ModelConfig.reduced()
+    cfg.kernels, cfg.hidden_size, cfg.moe_intermediate_size = kernels, 256, 256
+    weights = _bf16_expert_weights(cfg)
+    ran = _spy_on_the_dispatch(monkeypatch)
+    for tokens in (3, 70):  # per-pair GEMVs and grouped GEMMs, where the fused kernels run
+        x = torch.randn(tokens, 256, generator=torch.Generator().manual_seed(tokens)).bfloat16().to(device)
+        whole = _bf16_rank(cfg, weights, None, device)(x).double()
+        ran.clear()
+        partials = 0
+        for rank in range(4):
+            group = _RecordingGroup(rank, 4)
+            block = _bf16_rank(cfg, weights, group, device)
+            assert block.capturable == (kernels == "auto")
+            block(x)
+            assert len(group.reduced) == (1 if kernels == "auto" else 2)
+            partials = partials + sum(part.double() for part in group.reduced)
+            # the caller's reduce: the same partial, unreduced
+            deferred = _bf16_rank(cfg, weights, _RecordingGroup(rank, 4), device, reduce_results=False)(x)
+            torch.testing.assert_close(deferred.double(), sum(p.double() for p in group.reduced), rtol=0.02, atol=1e-4)
+        assert set(ran) == {"_dispatch" if kernels == "auto" else "dispatch_experts_fused"}
+        assert ((partials - whole).norm() / whole.norm()).item() < 0.02
+
+
+@pytest.mark.parametrize("device", ["cpu", _CUDA])
+@pytest.mark.parametrize("ranks", [1, 4])
+def test_bf16_experts_are_captured_only_where_the_fused_kernels_import(monkeypatch, ranks, device):
+    """Without them the block runs the per-expert loop, whose ``.nonzero()`` a CUDA graph can't record."""
+    import mstar.model.components.moe as shared_moe
+
+    cfg = Glm52ModelConfig.reduced()
+    weights, x = _bf16_expert_weights(cfg), torch.randn(3, cfg.hidden_size).bfloat16().to(device)
+    ran = _spy_on_the_dispatch(monkeypatch)
+    for imported in (True, False):
+        monkeypatch.setattr(shared_moe, "_HAS_FUSED", imported)
+        block = _bf16_rank(cfg, weights, _RecordingGroup(0, ranks) if ranks > 1 else None, device)
+        assert block.capturable == imported
+        ran.clear()
+        if not imported or device == "cpu":
+            block(x)
+            assert ran == ["_dispatch" if imported else "dispatch_experts_fused"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+def test_bf16_tp_experts_replay_changed_inputs(compiled):
+    """A captured TP block reads its step's tokens and routes them: a replay on other tokens is the eager output bit
+    for bit, on the per-pair path of a few tokens and the grouped GEMMs past it."""
+    cfg = Glm52ModelConfig.reduced()
+    cfg.hidden_size, cfg.moe_intermediate_size, cfg.n_routed_experts, cfg.num_experts_per_tok = 1024, 512, 32, 8
+    block = _bf16_rank(cfg, _bf16_expert_weights(cfg), _RecordingGroup(1, 4), "cuda", reduce_results=False)
+    assert block.capturable
+    forward = torch.compile(block) if compiled else block
+
+    def draw(tokens, seed):
+        g = torch.Generator("cuda").manual_seed(seed)
+        return torch.randn(tokens, 1024, generator=g, device="cuda").bfloat16()
+
+    with torch.inference_mode():
+        for tokens in (1, 8, 256):
+            static = draw(tokens, 0)
+            for _ in range(2):
+                forward(static)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = forward(static)
+            first = out.clone()
+            for seed in (1, 2):
+                x = draw(tokens, seed)
+                static.copy_(x)
+                graph.replay()
+                assert torch.equal(out, forward(x)), (tokens, seed)
+                assert not torch.equal(out, first)

@@ -786,6 +786,7 @@ def rope(
     return _positions(h).apply_qk(q, k, label=h.label, rope_dtype=rope_dtype, pos_ids=at)
 
 
+@torch.compiler.disable
 def selects(h: ArrayHandle) -> bool:
     """Whether this step picks through ``h``'s `TopK` read, on the host. An eager step does where some row reaches more
     entries than the read picks; where none does, each row's pick is its `Causal` reach, and the read can be skipped. A

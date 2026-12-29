@@ -20,6 +20,7 @@ import pytest
 import torch
 from test_state_declaration_checks import _StubModel
 
+from mstar.engine.resources.attn.config import AttentionSpec
 from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSAStep
 from mstar.engine.resources.dsa.manager import DSAManager
 from mstar.engine.resources.kv.config import AuxPlanes
@@ -118,7 +119,7 @@ class _Pages:
 class _StubMLA:
     requires_kv_write = True
 
-    def run(self, q, label=None, kv_cache_layer=None, q_pe=None):
+    def run(self, q, label=None, kv_cache_layer=None, q_pe=None, return_lse=False):
         raise AssertionError("a KPoolTopK step attends its picks, never the dense plan")
 
 
@@ -166,6 +167,27 @@ def _no_layout(pattern: str, arrays) -> None:
 
 
 # The declarations
+
+
+def test_a_latent_read_through_its_picks_alone_plans_no_dense_attention():
+    """Every `KPoolTopK` step picks, so the attention of a latent read through it plans where each row's queries lie,
+    which `at_last_token` takes, and nothing a kernel runs on. A read of every entry beside it still plans its own."""
+    from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAWrapper
+
+    op = LatentAttend(HEADS, scale=SCALE)
+    beside = {"attn": Read(mask=Selected("keys"), op=op, layers={0}), "all": Read(mask=Causal(), op=op, layers={1})}
+    for reads, picked in (({}, {"attn": True}), ({"reads": beside}, {"attn": True, "all": False})):
+        specs = build_specs([_latent(**reads), _keys()])
+        assert {spec.resource_key: spec.config.picked for spec in specs if isinstance(spec, AttentionSpec)} == picked
+
+    wrapper = FlashInferMLAWrapper(
+        workspace_buffer=None, num_qo_heads=HEADS, kv_lora_rank=RANK, qk_rope_head_dim=0, page_size=PAGE,
+        sm_scale=SCALE, device=torch.device("cpu"), picked=True)
+    wrapper.plan(torch.tensor([0, 3, 4]), torch.tensor([0, 2, 3]), torch.tensor([5, 6, 7]), torch.tensor([4, 9]))
+    assert wrapper._qo_indptr_buf.tolist() == [0, 3, 4] and wrapper._kv_len_buf.tolist() == [PAGE + 4, 9]
+    assert wrapper.attn_wrapper is None
+    with pytest.raises(RuntimeError, match="names its entries"):
+        wrapper.run(torch.zeros(4, HEADS, RANK), torch.zeros(4, HEADS, 0), torch.zeros(PAGES, PAGE, RANK))
 
 
 @pytest.mark.parametrize("op, cause", [

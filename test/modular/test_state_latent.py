@@ -24,6 +24,7 @@ from mstar.engine.state import (
     Array,
     ArrayStep,
     Attend,
+    Bidirectional,
     Causal,
     Entry,
     KVEntry,
@@ -36,7 +37,7 @@ from mstar.engine.state import (
     Read,
     Rope,
     TensorType,
-    Window,
+    add_read,
     at_last_token,
     state_op,
 )
@@ -76,9 +77,10 @@ class _StubMLA:
     def __init__(self):
         self.runs = []
 
-    def run(self, q, label=None, kv_cache_layer=None, q_pe=None):
+    def run(self, q, label=None, kv_cache_layer=None, q_pe=None, return_lse=False):
         self.runs.append((label, q_pe.shape))
-        return kv_cache_layer[:q.shape[0], :RANK].unsqueeze(1).expand_as(q)
+        out = kv_cache_layer[:q.shape[0], :RANK].unsqueeze(1).expand_as(q)
+        return (out, torch.zeros(q.shape[:2])) if return_lse else out
 
     def select_last_hidden(self, x, label="main"):
         return x[-1:]
@@ -154,7 +156,7 @@ def test_a_latent_read_takes_causal_rows():
     def read(**fields):
         return lambda: build_specs([_latent(reads={"attn": Read(op=LatentAttend(HEADS, scale=SCALE), **fields)})])
 
-    _refused("mask must be Causal", read(mask=Window(4)))
+    _refused("mask must be Causal, Window or Selected", read(mask=Bidirectional()))
     _refused("walks must be None", read(mask=Causal(), walks={"decode"}))
     _refused("packed=False", read(mask=Causal(), packed=False))
 
@@ -220,6 +222,18 @@ def test_a_latent_read_takes_the_keywords_its_op_defines():
     _refused("a read with q_pe, on a latent of rope_dim 0", lambda: h.read(0, q, q_pe=q_pe))
     h.read(0, q)
     assert attn.runs == [("main", (TOKENS, HEADS, 0))], "a latent with no kpe should hand the kernel an empty q_pe"
+
+
+def test_a_latent_read_returns_the_lse_it_is_asked_for():
+    h = _handle()
+    _begin(h)
+    q, q_pe = torch.randn(TOKENS, HEADS, RANK), torch.randn(TOKENS, HEADS, ROPE)
+    alone = h.read(0, q, q_pe=q_pe)
+    out, lse = h.read(0, q, q_pe=q_pe, return_lse=True)
+    assert torch.equal(out, alone) and lse.shape == (TOKENS, HEADS)
+    out, lse = add_read(h, 1, q, ckv=torch.randn(TOKENS, RANK), kpe=torch.randn(TOKENS, ROPE), q_pe=q_pe,
+                        return_lse=True)
+    assert lse.shape == (TOKENS, HEADS), "add_read should pass return_lse to the read, not to the add"
 
 
 def test_a_latent_step_over_two_labels_has_no_layout_yet():

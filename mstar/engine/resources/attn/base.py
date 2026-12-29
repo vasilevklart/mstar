@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 import torch
 
+from mstar.distributed.agreement import raises_together
 from mstar.engine.resources.attn.config import AttentionSpec, AttnBackend, SpExchange, VerifyBackend
 from mstar.engine.resources.attn.workspace import Workspace, eager_bytes
 from mstar.engine.resources.attn.wrappers import (
@@ -342,12 +343,14 @@ class AttentionManager(AttentionResource):
         reads_scale = (AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.REL_BIAS)
         reads_bias = (AttnBackend.REL_BIAS,)
         for name, set_, readers in (
-            ("sliding_window", spec.config.sliding_window is not None, (AttnBackend.FLASHINFER, AttnBackend.REL_BIAS)),
+            ("sliding_window", spec.config.sliding_window is not None, reads_scale),
             ("sm_scale", spec.config.sm_scale is not None, reads_scale),
             ("hide_last", bool(spec.config.hide_last), (AttnBackend.FLASHINFER,)),
             ("verify_backend", spec.config.verify_backend is not VerifyBackend.AUTO, (AttnBackend.FLASHINFER,)),
             ("position_bias", spec.config.position_bias is not None, reads_bias),
             ("sinks", spec.config.sinks, reads_bias),
+            ("picked", spec.config.picked, (AttnBackend.FLASHINFER_MLA,)),
+            ("picks", spec.config.picks is not None, (AttnBackend.FLASHINFER_MLA,)),
         ):
             if set_ and backend not in readers:
                 raise ValueError(
@@ -399,7 +402,9 @@ class AttentionManager(AttentionResource):
         )
         if spec.config.backend is AttnBackend.AUTO:
             cls._refuse_unread(spec, backend)
-        keeps_window = isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
+        # an MLA pool keeps a window by each request's layout (`LabelLayout.retention`), with no groups
+        keeps_window = (isinstance(kv_config, PagedKVConfig) and kv_config.layout is not KVLayout.MLA
+                        and window is not None and window < kv_config.max_seq_len)
         if keeps_window and not windowed:
             # the pool derives its window from its attentions, which resolving the specs does
             raise ValueError(
@@ -498,15 +503,24 @@ class AttentionManager(AttentionResource):
 
         if backend == AttnBackend.FLASHINFER_MLA:
             from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAManager
+            from mstar.engine.resources.attn.window_mla import WindowedMLAManager
 
-            return FlashInferMLAManager(
+            kwargs = dict(
                 kv_cache=spec.config.kv_cache,
                 device=info.device,
                 dtype=dtype,
                 kv_config=kv_config,
                 backend=spec.config.flashinfer_backend,
                 sm_scale=spec.config.sm_scale,
+                picked=spec.config.picked,
+                picks=spec.config.picks,
+                verify_span=spec.config.verify_span,
             )
+            # A failed allocation must also stop peers before the next resource's kernel vote.
+            with raises_together(info.joint_comm_group):
+                if window is None:
+                    return FlashInferMLAManager(**kwargs)
+                return WindowedMLAManager(sliding_window=window, group=info.joint_comm_group, **kwargs)
         if backend == AttnBackend.FLASHINFER:
             from mstar.engine.resources.attn.flashinfer import FlashInferManager
 

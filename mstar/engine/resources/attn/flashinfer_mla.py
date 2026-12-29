@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import logging
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -26,6 +27,9 @@ from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import KVConfig, KVLayout
 from mstar.engine.resources.kv.plan import KVPlanOutputs
 from mstar.engine.resources.step import SlotLease, StepContext
+
+if TYPE_CHECKING:
+    from mstar.engine.resources.resident import CapturedResidentStep
 
 logger = logging.getLogger(__name__)
 
@@ -63,11 +67,13 @@ class FlashInferMLAWrapper:
         page_size, max_num_pages: cache geometry.
         batch_size: rows (requests) for CUDA-graph mode; fixed for the wrapper's life.
         sm_scale: softmax scale of the original ``qk_head_dim`` (e.g. ``192 ** -0.5``).
+        picked: no read attends through it (`AttentionConfig.picked`), so it holds the rows' offsets and lengths and
+            plans no attention. It takes no workspace.
     """
 
     def __init__(
         self,
-        workspace_buffer: Workspace,
+        workspace_buffer: Workspace | None,
         num_qo_heads: int,
         kv_lora_rank: int,
         qk_rope_head_dim: int,
@@ -78,6 +84,7 @@ class FlashInferMLAWrapper:
         device: torch.device = torch.device("cuda"),
         use_cuda_graph: bool = False,
         backend: str = "auto",
+        picked: bool = False,
     ):
         self.device = device
         self.use_cuda_graph = use_cuda_graph
@@ -96,6 +103,13 @@ class FlashInferMLAWrapper:
         self._captured_tokens: int | None = None
         self._captured_grid: tuple[int, ...] | None = None
         on_gpu = torch.device(device).type == "cuda"
+        self.picked = picked
+        if picked:
+            self.fallback, self.attn_wrapper = False, None
+            if use_cuda_graph:
+                self._qo_indptr_buf = torch.zeros(batch_size + 1, dtype=torch.int32, device=device)
+                self._kv_len_buf = torch.zeros(batch_size, dtype=torch.int32, device=device)
+            return
         self.fallback = not on_gpu or not flashinfer_mla_supports(kv_lora_rank, qk_rope_head_dim)
         if self.fallback:
             logger.warning(
@@ -155,6 +169,10 @@ class FlashInferMLAWrapper:
             self._kv_len_buf[: kv_len_arr.numel()].copy_(kv_len_arr.to(torch.int32), non_blocking=True)
         self.dtype = dtype
         self.kv_dtype = kv_dtype or dtype
+        if self.picked:
+            if self.use_cuda_graph:
+                self._qo_indptr_buf.copy_(qo_indptr.to(torch.int32), non_blocking=True)
+            return
         if self.fallback:
             self._fb = (
                 qo_indptr.tolist(), paged_kv_indptr.tolist(), paged_kv_indices.to(self.device, dtype=torch.long),
@@ -226,6 +244,8 @@ class FlashInferMLAWrapper:
         """``q_nope [T, H, kv_lora_rank]`` (absorbed), ``q_pe [T, H, qk_rope_head_dim]``,
         ``kv_cache_layer [pages, page_size, latent]`` -> ``[T, H, kv_lora_rank]`` (and, with
         ``return_lse``, the natural log-sum-exp of the scores ``[T, H]`` fp32)."""
+        if self.picked:
+            raise RuntimeError("a dense read of a latent array whose every read names its entries, so none was planned")
         ckv = kv_cache_layer[..., : self.kv_lora_rank]
         kpe = kv_cache_layer[..., self.kv_lora_rank :]
         if self.fallback:
@@ -271,6 +291,10 @@ class FlashInferMLAWrapper:
 
 class FlashInferMLAManager(AttentionManager):
     supports_drop = True
+    # whether `resident_gather` lays out what `run` reads, so a resident step may attend through it
+    resident_runs = False
+    # whether a resident step's capture records, whose replays plan nothing here
+    _resident = False
 
     def __init__(
         self,
@@ -280,6 +304,9 @@ class FlashInferMLAManager(AttentionManager):
         kv_config: KVConfig,
         backend: str = "auto",
         sm_scale: float | None = None,
+        picked: bool = False,
+        picks: str | None = None,
+        verify_span: int = 1,
     ):
         assert kv_config.layout == KVLayout.MLA, (
             f"FlashInferMLAManager needs a KVLayout.MLA cache; {kv_cache!r} is {kv_config.layout}"
@@ -295,6 +322,8 @@ class FlashInferMLAManager(AttentionManager):
         self._current_plan_states: dict[str, FlashInferMLAWrapper] = {}
         self._eager_plan_states: dict[EagerSlotKey, FlashInferMLAWrapper] = {}
         self._cg_plan_states: dict[CGSlotKey, FlashInferMLAWrapper] = {}
+        # the wrappers whose plan a forward has taken, to run or to read a buffer of (`_taken`)
+        self._read_plans: set[FlashInferMLAWrapper] = set()
         self._preplan_states: dict[str, FlashInferMLAWrapper] = {}
         self._preplanned = False
         if sm_scale is None:
@@ -312,13 +341,48 @@ class FlashInferMLAManager(AttentionManager):
             device=device,
             backend=backend,
         )
-        self._workspace = Workspace.for_device(device, kv_cache)
+        self._picked, self._picks = picked, picks
+        # Match AttentionSpec.kv_formats. DSA serves every read of quantized latents.
+        rows_only = picked or (picks is not None and kv_config.quant is not None)
+        self._workspace = None if rows_only else Workspace.for_device(device, kv_cache)
+        self._verify_span = verify_span  # the most queries a row of a step holds
+
+    def depends_on(self) -> set[str]:
+        return super().depends_on() | ({self._picks} if self._picks is not None else set())
+
+    def bind_dependencies(self, resources) -> None:
+        super().bind_dependencies(resources)
+        if self._picks is not None:
+            # before any wrapper is built
+            self._picked = resources[self._picks].attends_every
+            if not self._picked and self._workspace is None:
+                raise ValueError(f"{self._picks} must serve every read of quantized latents")
+
+    # Resident planning: a step whose every read names its entries needs nothing of this resource's. The picks'
+    # resource places them, and says whether it can.
+
+    def resident_refusal(self) -> str | None:
+        if self._picked or self._picks is not None:
+            return None
+        return "an MLA read of every entry plans its pages on FlashInfer's host plan"
+
+    def resident_span(self) -> int:
+        return self._verify_span
+
+    def resident_gather(self, step: "CapturedResidentStep") -> None:
+        self._resident = True
+
+    def resident_commit(self, step: "CapturedResidentStep") -> None:
+        self._resident = False
+
+    def resident_abandon(self, step: "CapturedResidentStep") -> None:
+        self._resident = False
 
     @property
     def uses_kernel(self) -> bool:
         """False when the torch fallback serves the plans, which cannot be captured."""
-        return torch.device(self._device).type == "cuda" and flashinfer_mla_supports(
-            self._kv_config.kv_lora_rank, self._kv_config.qk_rope_head_dim)
+        return torch.device(self._device).type == "cuda" and (self._picked or flashinfer_mla_supports(
+            self._kv_config.kv_lora_rank, self._kv_config.qk_rope_head_dim))
 
     def can_capture(self) -> bool:
         return self.uses_kernel
@@ -335,9 +399,9 @@ class FlashInferMLAManager(AttentionManager):
         wrapper = self._cg_plan_states.get(key)
         if wrapper is None:
             kwargs = {**self._wrapper_kwargs, "max_num_pages": captured_page_capacity(
-                num_rows, lease.bucket.num_tokens, self._kv_config)}
+                num_rows, lease.bucket.num_tokens, self._kv_config), "picked": self._picked}
             wrapper = FlashInferMLAWrapper(
-                workspace_buffer=self._workspace,
+                workspace_buffer=None if self._picked else self._workspace,
                 batch_size=num_rows, use_cuda_graph=True, **kwargs,
             )
             self._cg_plan_states[key] = wrapper
@@ -350,7 +414,8 @@ class FlashInferMLAManager(AttentionManager):
         key = EagerSlotKey(label=label, slot=slot)
         wrapper = self._eager_plan_states.get(key)
         if wrapper is None:
-            wrapper = FlashInferMLAWrapper(workspace_buffer=self._workspace, **self._wrapper_kwargs)
+            wrapper = FlashInferMLAWrapper(
+                workspace_buffer=None if self._picked else self._workspace, picked=self._picked, **self._wrapper_kwargs)
             self._eager_plan_states[key] = wrapper
         return wrapper
 
@@ -389,6 +454,11 @@ class FlashInferMLAManager(AttentionManager):
                 )
             if lease is not None:
                 wrapper = self._cg_wrapper(lease, label, indptrs.qo_indptr.shape[0] - 1)
+                if ctx.replays and wrapper not in self._read_plans:
+                    # A replay reads what its capture read, and that forward never took this plan: each of the
+                    # array's reads ran on the picks of its `Selected` mask, which the DSA resource plans. Left out
+                    # of the step's plans, so a call that wants it raises.
+                    continue
             else:
                 wrapper = self._eager_wrapper(label, ctx.slot)
             wrapper.plan(causal=step.causal, dtype=self._dtype, **indptrs.to_kwargs_dict())
@@ -399,17 +469,26 @@ class FlashInferMLAManager(AttentionManager):
         self._preplanned = False
         self._preplan_states = {}
 
+    def _taken(self, label: str, run: bool = False) -> FlashInferMLAWrapper:
+        """``label``'s plan, for a forward to run or to read a buffer of. In a capture the graph then holds the read,
+        so each of its replays plans it (`plan`), which a resident step's don't."""
+        if self._resident and not (run and self.resident_runs):
+            raise RuntimeError(f"attention over {self._kv_cache_name!r}: a resident step reads the host's plan of its "
+                               "rows, which its replays don't make")
+        wrapper = self._current_plan_states[label]
+        self._read_plans.add(wrapper)
+        return wrapper
+
     @torch.compiler.disable
     def qo_indptr_buf(self, label: str = "main") -> torch.Tensor | None:
-        wrapper = self._current_plan_states.get(label)
-        return None if wrapper is None else wrapper._qo_indptr_buf
+        return self._taken(label)._qo_indptr_buf if label in self._current_plan_states else None
 
     @torch.compiler.disable
     def kv_len_buf(self, label: str = "main") -> torch.Tensor:
         """The rows' planned kv lengths, int32 on device (static under a lease): for a
         ``context_only`` plan the length of each row's stored context, which is where the row's
         queries (and the entries the step appends) start."""
-        return self._current_plan_states[label]._kv_len_buf
+        return self._taken(label)._kv_len_buf
 
     def run(
         self, q: torch.Tensor, label: str | None = None,
@@ -429,7 +508,7 @@ class FlashInferMLAManager(AttentionManager):
 
     @torch.compiler.disable
     def _attend(self, q_nope, q_pe, label, kv_cache_layer, return_lse=False):
-        out = self._current_plan_states[label].run(q_nope, q_pe, kv_cache_layer, return_lse=return_lse)
+        out = self._taken(label, run=True).run(q_nope, q_pe, kv_cache_layer, return_lse=return_lse)
         o, lse = out if return_lse else (out, None)
         if o.dtype != q_nope.dtype:
             o = o.to(q_nope.dtype)

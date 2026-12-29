@@ -1,6 +1,6 @@
-"""GLM-5.2's fp8 linears in the model, on CPU: TP shards along whole scale blocks, the load,
-and a reduced model whose forward is bitwise the bf16 model's (host tensors dequantize exactly
-as the loader does)."""
+"""GLM-5.2's fp8 linears in the model, on CPU, block fp8's and MXFP8's: TP shards along whole
+scale blocks, the load, and a reduced model whose forward is bitwise the bf16 model's (host
+tensors dequantize exactly as the loader does)."""
 import contextlib
 import importlib.util
 import sys
@@ -37,7 +37,15 @@ def _cpu_flashinfer_without_the_real_one(monkeypatch):
 
 from mstar.distributed.communication import CommGroup  # noqa: E402
 from mstar.engine.resources import Segment, StepContext  # noqa: E402
-from mstar.model.components.fp8_linear import COLUMN, ROW, Fp8Linear, Fp8ParallelGatedMLP  # noqa: E402
+from mstar.model.components.block_scaled import MXFP8  # noqa: E402
+from mstar.model.components.fp8_linear import (  # noqa: E402
+    COLUMN,
+    ROW,
+    Fp8Linear,
+    Fp8ParallelGatedMLP,
+    Mxfp8Linear,
+    Mxfp8ParallelGatedMLP,
+)
 from mstar.model.glm52.components.causal_lm import Glm52ForCausalLM  # noqa: E402
 from mstar.model.glm52.config import Glm52ModelConfig  # noqa: E402
 from mstar.model.glm52.tests.testing import (  # noqa: E402
@@ -49,6 +57,7 @@ from mstar.model.glm52.tests.testing import (  # noqa: E402
     open_step,
 )
 from mstar.model.utils import process_weights_after_loading  # noqa: E402
+from mstar.utils.fp8_block import Mxfp8QuantConfig, unswizzle_block_scales  # noqa: E402
 
 
 @pytest.fixture
@@ -65,6 +74,30 @@ def _cfg(block=(16, 16), kernels="reference"):
     cfg.mla_absorb = True
     cfg.kernels = kernels
     return cfg
+
+
+def _mxfp8_cfg(kernels="reference"):
+    """MXFP8 dense linears around bf16 routed experts, at widths that are whole blocks of 32."""
+    cfg = _cfg(kernels=kernels)
+    cfg.quantization_config = Mxfp8QuantConfig()
+    cfg.q_lora_rank, cfg.moe_fp8_resident = 64, False
+    return cfg
+
+
+def _mxfp8_checkpoint(cfg):
+    """``_fabricate_checkpoint``'s tensors with every fp8 weight requantized to MXFP8: e4m3 and UE8M0 bytes."""
+    from test_glm52_moe import _fabricate_checkpoint
+
+    state, refs = _fabricate_checkpoint(cfg)
+    poison = f"model.layers.{cfg.num_hidden_layers}."
+    out = [(k, v) for k, v in state if k.rpartition(".")[0] not in refs and not k.startswith(poison)]
+    held = {}
+    for base, (_, _, dequantized) in refs.items():
+        q = MXFP8.quantize(dequantized)
+        rows, k = q.data.shape
+        held[base] = q.data, unswizzle_block_scales(q.scale.view(torch.uint8), rows, k // 32).contiguous()
+        out += [(f"{base}.weight", held[base][0]), (f"{base}.weight_scale_inv", held[base][1])]
+    return out, held
 
 
 @contextlib.contextmanager
@@ -161,8 +194,8 @@ def test_load_keeps_fp8_bytes_and_dequantizes_kv_b():
     process_weights_after_loading(model, torch.device("cpu"))
     a8, as_, _ = refs["model.layers.1.self_attn.q_a_proj"]
     k8, ks, _ = refs["model.layers.1.self_attn.kv_a_proj_with_mqa"]
-    assert torch.equal(attn.fused_qkv_a_proj_weight, torch.cat([a8, k8]).view(torch.uint8))
-    assert torch.equal(attn.fused_qkv_a_proj_scale_inv, torch.cat([as_, ks]))
+    assert torch.equal(attn.fused_qkv_a_proj.weight, torch.cat([a8, k8]).view(torch.uint8))
+    assert torch.equal(attn.fused_qkv_a_proj.weight_scale_inv, torch.cat([as_, ks]))
     assert attn.q_a_proj.weight.numel() == 0 and attn.q_a_proj.weight_scale_inv.numel() == 0
 
 
@@ -221,6 +254,35 @@ def test_cpu_forward_is_bitwise_the_bf16_model(cpu_flashinfer):
         with _bf16_linears() if not fp8_linears else contextlib.nullcontext():
             model, _ = _load(cfg, state)
         process_weights_after_loading(model, torch.device("cpu"))
+        ids = torch.randint(0, cfg.vocab_size, (9,), generator=torch.Generator().manual_seed(5))
+        logits.append(_forward_cpu(model.eval(), cfg, ids))
+    assert torch.isfinite(logits[0]).all()
+    assert torch.equal(logits[0], logits[1])
+
+
+def test_an_mxfp8_checkpoint_loads_and_runs_as_the_bf16_model(cpu_flashinfer):
+    """``quantization_config`` picks the linears: the MXFP8 ones keep the checkpoint's bytes through the load, kv_b_proj
+    and the routed experts dequantize, and the model with the rest folded, fused and sharded computes the bf16
+    model's logits bit for bit."""
+    torch.manual_seed(7)
+    state, held = _mxfp8_checkpoint(_mxfp8_cfg())
+    logits = []
+    for keep in (False, True):
+        cfg = _mxfp8_cfg()
+        with contextlib.nullcontext() if keep else _bf16_linears():
+            model, loaded = _load(cfg, state)
+        assert loaded == set(dict(model.named_parameters()))
+        attn, mlp = model.model.layers[1].self_attn, model.model.layers[0].mlp
+        if keep:
+            assert isinstance(mlp, Mxfp8ParallelGatedMLP)
+            assert isinstance(model.model.layers[1].mlp.shared_expert, Mxfp8ParallelGatedMLP)
+            for name in ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "o_proj"):
+                proj, (data, scales) = getattr(attn, name), held[f"model.layers.1.self_attn.{name}"]
+                assert isinstance(proj, Mxfp8Linear), name
+                assert torch.equal(proj.weight, data.view(torch.uint8)), name
+                assert torch.equal(proj.weight_scale_inv, scales), name
+        process_weights_after_loading(model, torch.device("cpu"))
+        assert attn.q_a_proj.weight.numel() == 0
         ids = torch.randint(0, cfg.vocab_size, (9,), generator=torch.Generator().manual_seed(5))
         logits.append(_forward_cpu(model.eval(), cfg, ids))
     assert torch.isfinite(logits[0]).all()

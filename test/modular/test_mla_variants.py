@@ -133,3 +133,27 @@ def test_the_layer_adds_and_reads_at_its_own_id():
     with torch.no_grad():
         m(torch.randn(T, HIDDEN), None)
     assert handle.calls == [("add", 7, ("ckv",)), ("read", 7, ())], handle.calls
+
+
+def test_balancing_the_latent_changes_no_bit_and_leaves_entries_near_one(monkeypatch):
+    """Norm weights as GLM-5.4's, 0.002 to 0.9 and a few near zero: each channel's power of two moves to the
+    projections that read it."""
+    def layer(balanced: bool):
+        torch.manual_seed(3)
+        m = MLAAttention(_latent_only_config(True), kv_key="kv").to(torch.bfloat16).requires_grad_(False)
+        for p in m.parameters():
+            p.normal_(0, 0.1)
+        m.kv_a_layernorm.weight.copy_(torch.logspace(-6, 0, KV_LORA) * torch.tensor([1.0, -1.0]).repeat(KV_LORA // 2))
+        m.kv_a_layernorm.weight[3] = 0.0
+        if not balanced:
+            monkeypatch.setattr(m, "_balance_latent", lambda: None)
+        m.process_weights_after_loading()
+        m.state = _StubLatentHandle(m)
+        return m, m(torch.randn(T, HIDDEN, generator=torch.Generator().manual_seed(4)).bfloat16(), None)
+
+    (plain, want), (balanced, got) = layer(False), layer(True)
+    assert torch.equal(got, want) and torch.isfinite(got).all()
+    assert plain.state.rows[:, 4].abs().max() < 1e-4, "the norm's own size, which fp8 would store as zero"
+    size = balanced.kv_a_layernorm.weight.abs()
+    assert size[3] == 0 and ((size >= 0.7) & (size <= 1.42) | (size == 0)).all()
+    assert balanced.state.rows.float().pow(2).mean().sqrt() > 0.5

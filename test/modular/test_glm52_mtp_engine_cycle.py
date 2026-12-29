@@ -38,6 +38,7 @@ def _force_cpu_flashinfer(monkeypatch):
 from request_walks import run_walks  # noqa: E402
 
 from mstar.engine.resources import AllocationFailed, StepContext  # noqa: E402
+from mstar.engine.resources.step import SlotLease  # noqa: E402
 from mstar.engine.state import position  # noqa: E402
 from mstar.model.glm52.components.causal_lm import Glm52ForCausalLM  # noqa: E402
 from mstar.model.glm52.config import (  # noqa: E402
@@ -100,6 +101,10 @@ class _Driver:
         self.resources, self.runner = build_cpu_resources(cfg, rids, **pool)
         bind_cpu_state(sub, cfg, self.resources)
 
+    def lease(self, walk: str, rids: list[str]) -> SlotLease | None:
+        """The capture slot a step is planned on, None for an eager one."""
+        return None
+
     def step(self, walk: str, batch: dict[str, tuple[SimpleNamespace, dict]], refusable: bool = False,
              postprocess: bool = True):
         """``batch``: each request's info and signals. ``refusable``: a refused admit comes back as its
@@ -109,8 +114,9 @@ class _Driver:
         for info, _ in batch.values():
             info.graph_walk = walk
         inputs = [self.sub.prepare_inputs(walk, info, signals) for info, signals in batch.values()]
-        step = engine_step(self.sub, graph_walk=walk, request_ids=rids, inputs=inputs)
-        ctx = StepContext(request_ids=tuple(rids), graph_walk=walk, slot=0, capture=False)
+        lease = self.lease(walk, rids)
+        step = engine_step(self.sub, graph_walk=walk, request_ids=rids, inputs=inputs, slot_lease=lease)
+        ctx = StepContext(request_ids=tuple(rids), graph_walk=walk, slot=0, capture=False, slot_lease=lease)
         outcome = open_step(self.runner, step, ctx)
         if refusable and not outcome.ok:
             return outcome

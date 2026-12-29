@@ -1,14 +1,20 @@
-"""Qwen's interleaved 3D MRoPE (Qwen3-VL, Qwen3.5, Qwen3-Omni's Thinker, the Cosmos3
-reasoner): the 3D positions of a prompt with media, from its intake layout or per image,
-a packed step's, and the rotary tables they give.
+"""3D MRoPE for prompts with media: the 3D positions, from an intake layout or per image,
+a packed step's, and the rotary tables they give, in two layouts.
 
 Text advances all three grids together; an image holds T and sweeps H and W over its
-merged patch grid, and moves the cursor by ``max(h', w')``. The frequency dims are
-interleaved ``[T, H, W, T, H, W, ...]`` (``mrope_section`` dims each, T taking the tail).
+merged patch grid, and moves the cursor by ``max(h', w')``. Both layouts below take these
+positions, and ``mrope_section`` counts the frequency dims each grid gets.
+
+* Qwen's (Qwen3-VL, Qwen3.5, Qwen3-Omni's Thinker, the Cosmos3 reasoner;
+  ``recompose_frequencies``): dims are interleaved ``[T, H, W, T, H, W, ...]`` with T taking
+  the tail, and a dim's pair is split across the halves of the head (rotate-half).
+* GLM-5.4's (``glm_mrope_axes``): dims cycle through the grids and skip one whose section is
+  used up, so H and W share the tail, and a dim's pair is adjacent (``x[2i], x[2i + 1]``).
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -176,3 +182,65 @@ def image_position_advance(
     """
     _, h, w = (int(v) for v in grid_thw.tolist())
     return max(h, w) // spatial_merge_size
+
+
+# --- GLM-5.4's layout --------------------------------------------------------
+
+
+def glm_mrope_axes(mrope_section: Sequence[int]) -> torch.Tensor:
+    """``[rotary_dim // 2]`` long: the grid (0 T, 1 H, 2 W) whose position each frequency
+    dim turns by. Dim i takes grid ``i % 3``, or the next one with dims of its section left."""
+    left = list(mrope_section)
+    axes = []
+    for dim in range(sum(left)):
+        axis = dim % 3
+        while not left[axis]:
+            axis = (axis + 1) % 3
+        left[axis] -= 1
+        axes.append(axis)
+    return torch.tensor(axes, dtype=torch.long)
+
+
+def glm_mrope_cos_sin(
+    position_ids_3d: torch.Tensor, inv_freq: torch.Tensor, axes: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """fp32 cos/sin of shape ``[seq_len, rotary_dim // 2]`` from ``[3, seq_len]`` positions
+    and ``glm_mrope_axes``: one angle per adjacent pair."""
+    freqs = position_ids_3d.float().index_select(0, axes).transpose(0, 1) * inv_freq.float()
+    return freqs.cos(), freqs.sin()
+
+
+def apply_interleaved_mrope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """``x`` ``[seq_len, heads, rotary_dim]`` with each pair ``(x[2i], x[2i + 1])`` turned by
+    ``glm_mrope_cos_sin``'s angle i, the pairs left where they are, as FlashInfer's interleaved
+    RoPE leaves them. It computes in the wider of the two dtypes and returns ``x``'s."""
+    cos, sin = cos.unsqueeze(-2), sin.unsqueeze(-2)
+    even, odd = x[..., 0::2], x[..., 1::2]
+    return torch.stack((even * cos - odd * sin, odd * cos + even * sin), dim=-1).flatten(-2).to(x.dtype)
+
+
+def deinterleave_pairs(x: torch.Tensor) -> torch.Tensor:
+    """``[x0, x2, ... | x1, x3, ...]``: the channel order transformers' GLM-5.4 rotates into. A dot
+    product of two rows in one order doesn't see it; ``normalized_hadamard``'s rounding does."""
+    return torch.cat((x[..., 0::2], x[..., 1::2]), dim=-1)
+
+
+def hadamard_matrix(width: int, device: torch.device | None = None) -> torch.Tensor:
+    """``[width, width]`` fp32: Sylvester's Hadamard matrix of 1 and -1, for a power-of-two ``width``."""
+    if width < 1 or width & (width - 1):
+        raise ValueError(f"a Hadamard transform needs a power-of-two width, not {width}")
+    matrix = torch.ones(1, 1, dtype=torch.float32, device=device)
+    while len(matrix) < width:
+        matrix = torch.cat([torch.cat([matrix, matrix], dim=1), torch.cat([matrix, -matrix], dim=1)])
+    return matrix
+
+
+def normalized_hadamard(x: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
+    """The last dim through the orthonormal Hadamard transform, ``matrix`` being its width's `hadamard_matrix`, in fp32
+    and back to ``x``'s dtype. It keeps dot products and spreads each channel over all of them, which GLM-5.4's indexer
+    does to its queries and keys before they round to bf16.
+
+    The scale comes after the product. cuBLAS may multiply fp32 in TF32, which holds a bf16 ``x`` and the matrix's 1 and
+    -1 exactly, and a scaled matrix only rounded."""
+    with torch.autocast(x.device.type, enabled=False):
+        return ((x.float() @ matrix) * matrix.shape[-1] ** -0.5).to(x.dtype)

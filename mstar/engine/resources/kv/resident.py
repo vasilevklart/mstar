@@ -73,7 +73,7 @@ class GroupTable:
 
 
 class _WindowGroup:
-    """A later group of a pool (`PagedKVConfig.groups`), which keeps a window: its pages in a ring of ``ring``
+    """A group of a pool (`PagedKVConfig.groups`) which keeps a window: its pages in a ring of ``ring``
     columns a row, logical page ``p`` (a page of the row's absolute positions) at column ``p % ring``.
 
     The window releases the front of its stream at each commit, and the host's commit runs ahead of the
@@ -151,19 +151,20 @@ class KVResidentTables:
 
     A pool of several groups (sliding-window layers beside full ones) keeps one length a row, which every group
     shares, and a block table a group: the first group's as above, and each window group's as a ring
-    (`_WindowGroup`), ``windows`` giving each one's (page size, ring columns).
+    (`_WindowGroup`), ``windows`` giving each one's (page size, ring columns). ``max_pages`` None: the first group
+    keeps a window too, and is the first of ``windows``.
     """
 
     def __init__(
-        self, planner: ResidentPlanner, key: str, page_size: int, max_pages: int,
+        self, planner: ResidentPlanner, key: str, page_size: int, max_pages: int | None,
         windows: Sequence[tuple[int, int]] = (),
     ):
         self.planner = planner
         self.key = key
         self.page_size = page_size
-        self.block_table = planner.table(max_pages)
+        self.block_table = None if max_pages is None else planner.table(max_pages)
         # a row's entries of one step reach at most this many columns past the one it holds last
-        self.new_cols = (planner.max_span + page_size - 2) // page_size + 1
+        self.new_cols = 0 if max_pages is None else (planner.max_span + page_size - 2) // page_size + 1
         self.windows = tuple(_WindowGroup(planner, page, ring) for page, ring in windows)
         self.kv_len = planner.length_table(key, self.new_cols + sum(w.new_cols for w in self.windows))
         self.host_len = np.zeros(planner.max_slots, dtype=np.int64)
@@ -182,8 +183,8 @@ class KVResidentTables:
         runs leaves the row stale. With ``keep_len`` the device's length cell
         stays as it is: a row holding a verify correction, which only it holds
         the length after. ``windows``: its (tokens released, pages) in each
-        window group."""
-        if len(pages) > self.block_table.width:
+        window group. ``stored_len`` counts what a window released too."""
+        if self.block_table is not None and len(pages) > self.block_table.width:
             raise ValueError(f"{len(pages)} pages of a stream don't fit a block table row of {self.block_table.width}")
         page = self.page_size
         stream = writes.streams[self.key]
@@ -195,7 +196,7 @@ class KVResidentTables:
         else:
             row[self.kv_len.col] = stored_len
         writes.kv_len[self.key] = stored_len
-        if cols:
+        if cols and self.block_table is not None:
             writes.run(slot, self.block_table.col, pages[:cols])
         for group, (released, held) in zip(self.windows, windows, strict=True):
             group.row(slot, end, released, held, writes)
@@ -254,7 +255,7 @@ class KVResidentTables:
         # is at least its device one, so these columns cover what the device writes.
         span = plan.writes.streams[self.key].span
         need = (self.host_len[slots] + span * plan.repeats - 1) // self.page_size + 1
-        rows = np.flatnonzero(need > cols)
+        rows = np.flatnonzero(need > cols) if self.block_table is not None else np.empty(0, dtype=np.int64)
         for i in rows.tolist():
             rid, slot, first, last = plan.rids[i], int(slots[i]), int(cols[i]), int(need[i]) - 1
             if last >= self.block_table.width:
@@ -342,10 +343,12 @@ class KVResidentTables:
         unless the step only reads: in the first group's pages, and in each window group's (``windows``, its pages and
         offsets of each entry). The planner has scattered the step's single cells already."""
         store, table = self.planner.store, self.block_table
-        stride, page_size = table.stride, self.page_size
-        step.block_tables[self.key] = table
-        step.group_tables[self.key] = (GroupTable(table, page_size),
-                                       *(GroupTable(w.table, w.page_size, w.ring) for w in self.windows))
+        stride, page_size = self.kv_len.stride, self.page_size
+        groups = [GroupTable(w.table, w.page_size, w.ring) for w in self.windows]
+        if table is not None:
+            step.block_tables[self.key] = table
+            groups.insert(0, GroupTable(table, page_size))
+        step.group_tables[self.key] = tuple(groups)
         kv_len = step.buffers.kv_len[self.key]
         gather_column(store, step.slots, stride, self.kv_len.col, kv_len)
         stream = step.streams[self.key]
@@ -355,6 +358,8 @@ class KVResidentTables:
         span, bs = stream.span, step.bucket.bs
         for group, (pages, offsets) in zip(self.windows, windows, strict=True):
             group.write_slots(store, step.slots, kv_len, span, pages, offsets)
+        if table is None:
+            return
         if store.is_cuda:
             _gather_write_slots_kernel[(bs * span,)](
                 step.slots, kv_len, store, token_to_page, token_to_cache,

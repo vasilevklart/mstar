@@ -44,6 +44,7 @@ from mstar.engine.state import SampleSettings  # noqa: E402
 from mstar.engine.state.adapters import node_resources  # noqa: E402
 from mstar.graph.base import Loop  # noqa: E402
 from mstar.model.glm52.components.causal_lm import Glm52ForCausalLM  # noqa: E402
+from mstar.model.glm52.components.moe import Glm52SparseMoeBlock  # noqa: E402
 from mstar.model.glm52.config import (  # noqa: E402
     ATTN,
     KV,
@@ -300,17 +301,52 @@ def test_glm52_prefill_ends_the_partition_on_a_stop_id_or_a_one_token_budget(tok
 # ── submodule: graph configs ──
 
 
+class _MoeBlock(torch.nn.Module):
+    """A model's own MoE block, with the property a node reads."""
+
+    def __init__(self, capturable):
+        super().__init__()
+        self._capturable = capturable
+
+    @property
+    def capturable(self) -> bool:
+        return self._capturable
+
+
+def _node_over(config, *blocks) -> Glm52LLMSubmodule:
+    sub = _make_submodule(config)
+    sub.language_model.layers = torch.nn.ModuleList([torch.nn.Identity(), *blocks])
+    return sub
+
+
 def test_glm52_no_cuda_graphs_under_reference_dispatch():
-    # The reference MoE dispatch (.nonzero()/host loop) cannot be stream-
-    # captured; registering graph configs would fail every capture and then
-    # break eager prefill. Reference modes must register none.
-    fp8 = _make_submodule(Glm52ModelConfig.reduced_fp8())
-    assert fp8.get_accelerator_graph_configs(torch.device("cpu")) == []
-    bf16_tp = _make_submodule(Glm52ModelConfig.reduced())
-    assert bf16_tp.get_accelerator_graph_configs(torch.device("cpu"), tp_world_size=8) == []
-    # bf16 TP=1 uses the capture-safe fused kernel on GPU: graphs stay.
-    bf16 = _make_submodule(Glm52ModelConfig.reduced())
-    assert len(bf16.get_accelerator_graph_configs(torch.device("cpu"))) == 2
+    # The per-expert loops (.nonzero()) cannot be stream-captured; registering graph
+    # configs would fail every capture and then break eager prefill. They register none.
+    cpu, tp2 = torch.device("cpu"), SimpleNamespace(rank=0, world_size=2, cpu_group=None)
+
+    def configs(config, group=None, **kwargs):
+        config = dataclasses.replace(config, **kwargs)
+        return _node_over(config, Glm52SparseMoeBlock(config, group)).get_accelerator_graph_configs(
+            cpu, tp_world_size=1 if group is None else 2)
+
+    assert configs(Glm52ModelConfig.reduced_fp8(block=(16, 16))) == []  # never resolved: the reference
+    # bf16 experts take the fused kernels on CUDA, except the reference's under TP
+    assert len(configs(Glm52ModelConfig.reduced())) == 2
+    assert len(configs(Glm52ModelConfig.reduced(), tp2)) == 2
+    assert len(configs(Glm52ModelConfig.reduced(), kernels="reference")) == 2
+    assert configs(Glm52ModelConfig.reduced(), tp2, kernels="reference") == []
+
+
+def test_every_moe_block_decides_whether_the_node_captures(caplog):
+    """The layers of one model may hold their experts in different formats: one that can't be captured, wherever it
+    sits, keeps the node eager, and the warning names it."""
+    cpu, config = torch.device("cpu"), Glm52ModelConfig.reduced()
+    fused = Glm52SparseMoeBlock(config)
+    assert len(_node_over(config, _MoeBlock(True), fused).get_accelerator_graph_configs(cpu)) == 2
+    for blocks in ((_MoeBlock(False), fused), (fused, _MoeBlock(True), _MoeBlock(False))):
+        caplog.clear()
+        assert _node_over(config, *blocks).get_accelerator_graph_configs(cpu) == []
+        assert f"layers.{len(blocks) if len(blocks) == 3 else 1} (_MoeBlock)" in caplog.text
 
 
 def test_glm52_graph_compile_off_captures_eager():
