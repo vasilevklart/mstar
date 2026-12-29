@@ -19,12 +19,16 @@ resources:
     # TP ranks split a long prompt's selection (the indexer's cost grows as the prompt squared)
     shard_prefill: true
   kv:
-    # 78 latent planes (576 wide) and 21 index planes (128 wide), bf16: 95 KB a token, on every rank
-    # (97 KB with MTP, whose layer adds one of each). 8192 x 128 = 1M tokens, four full windows,
-    # ~100 GB/rank. A request reserves its prompt and max_tokens here when it is admitted, and one
-    # with no room waits at admission.
+    # 78 latent planes (576 wide) in fp8 and 21 index planes (128 wide) in bf16: 50 KB a token, on
+    # every rank (51 KB with MTP, whose layer adds one of each). 8192 x 128 = 1M tokens, ~53 GB/rank.
+    # The pool keeps one page for itself, so requests share 8191, a page short of four full windows.
+    # A request reserves its prompt and max_tokens here when it is admitted, and one with no room
+    # waits at admission.
     max_num_pages: 8192
     page_size: 128
+    # Without this key the latents are bf16: 95 KB a token, ~100 GB/rank. They stay bf16, with a
+    # warning, on a GPU other than Blackwell's.
+    quant: {format: fp8_e4m3fn}
   kv_loop_swa:
     # The loop's second pass over its 28 layers, of which a request keeps the newest 128 tokens: 2
     # pages while it decodes, or 3 with MTP, whose drafts it holds until they are verified. Admission

@@ -55,8 +55,9 @@ model_kwargs:
   checkpoint_path: RadixArk/GLM-5.4-NVFP4
 resources:
   kv:
-    # 1M tokens in all, ~100 GB on each GPU
+    # 1M tokens in all, ~53 GB on each GPU
     max_num_pages: 8192
+    quant: {format: fp8_e4m3fn}
 ```
 
 The experts' activations are quantized to the same format as their weights, by each token's own range. MTP drafting works with both. The NVFP4 checkpoint keeps its MTP layer in BF16, which adds 3 GB to each of eight GPUs and 5 GB to each of four.
@@ -120,10 +121,25 @@ A first-chunk step of up to 4,096 text and media tokens replays a captured graph
 <a id="pools"></a>
 
 <Accordion title="Size the two KV pools">
-- `resources.kv` holds each layer's latents from its first pass, and the DSA index keys on the same pages. A token takes 95 KB on every GPU, or 97 KB with MTP, since MLA's latents are not split across tensor-parallel ranks. A request reserves its prompt and its `max_tokens` when it is admitted, and one with no `max_tokens` reserves the rest of the window. A request with no room waits.
+- `resources.kv` holds each layer's latents from its first pass, and the DSA index keys on the same pages. MLA's latents are not split across tensor-parallel ranks, so a token takes 95 KB on every GPU in BF16, or 50 KB [in FP8](#fp8-latents). MTP adds 1 to 2 KB. A request reserves its prompt and its `max_tokens` when it is admitted, and one with no `max_tokens` reserves the rest of the window. A request with no room waits.
 - `resources.kv_loop_swa` holds the loop layers' latents from their second pass, 32 KB a token. A request that decodes keeps two pages here, whatever its length, or three with MTP. Admission also books the prompt, because a prefill step holds every row it writes until the step ends. So the pool needs the pages of one full window, three pages for each request of `max_concurrent_requests`, and one more that the pool keeps for itself.
 
 To serve a longer context, raise `max_seq_len` and `model_kwargs.max_seq_len` together, up to the model's 1,048,576 tokens, and both pools with them.
+</Accordion>
+
+<a id="fp8-latents"></a>
+
+<Accordion title="Choose the KV cache's format">
+The eight-GPU config keeps the latents of `resources.kv` in FP8, which halves the storage for those latents and speeds up long prompts. Short prompts can take longer. On a standalone prefill of up to 2,048 tokens, where no token attends more than DSA would pick, BF16 latents run on a faster dense kernel that can't read FP8 (mixed batches and captured decode steps use sparse attention). The attention of a 2,048-token prompt takes 42% longer in FP8, measured on the kernels alone on a B300. The key is the same in any config, so add it to a copy of `glm_loop_tp4.yaml` as [Use your own config](/serving#custom-configs) shows, or delete it from a copy of `glm_loop_tp8.yaml` to go back to BF16.
+
+```yaml
+# glm_loop: FP8 latents
+resources:
+  kv:
+    quant: {format: fp8_e4m3fn}
+```
+
+On the NVFP4 checkpoint with MTP, FP8 and BF16 latents scored within a point of each other: 96.7% and 97.0% on GSM8K, 99.4% and 99.1% on HumanEval, and every passkey found in 8,192 and 32,000 tokens on both. The DSA index keys and the loop's window stay in BF16. So do the latents on a GPU other than a B200, B300 or GB200, where the server logs a warning and the pool takes the memory of a BF16 one.
 </Accordion>
 
 ## Send a request {#request}

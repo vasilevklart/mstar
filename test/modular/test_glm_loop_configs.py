@@ -21,14 +21,14 @@ DOCS = (ROOT / "docs" / "mintlify" / "models" / "glm-5-4.mdx").read_text()
 ((CHECKPOINT,),) = (json.loads(found) for found in DEPLOY.findall(DOCS))
 PICKER = {config["file"]: config for config in CHECKPOINT["configs"]}
 MTP, VISION, NVFP4 = "MTP drafting", "images and video", "NVFP4 on four GPUs"
-STEPS = "prompt steps of 8,192 tokens, with MTP"
+STEPS, FP8 = "prompt steps of 8,192 tokens, with MTP", "FP8 latents"
 # what each YAML block of the page is for, its first line, and the block
 OVERRIDES = {what: yaml.safe_load(body) for body, what in re.findall(
     r"^```yaml\n(# glm_loop: (.+?)\n.*?)^```$", DOCS, re.M | re.S)}
 DEPLOYMENTS = [pytest.param(name, overrides, id="-".join((name, *overrides))) for name, overrides in (
     *((name, overrides) for name in PICKER for overrides in (
         (), (MTP,), (VISION,), (MTP, VISION), (MTP, STEPS))),
-    ("glm_loop_tp4.yaml", (NVFP4,)), ("glm_loop_tp4.yaml", (NVFP4, MTP, VISION)),
+    ("glm_loop_tp4.yaml", (NVFP4,)), ("glm_loop_tp4.yaml", (NVFP4, MTP, VISION)), ("glm_loop_tp4.yaml", (FP8, MTP)),
 )]
 
 
@@ -46,7 +46,7 @@ def _config(name: str, overrides: tuple[str, ...] = ()) -> dict:
 def test_the_picker_lists_every_config():
     assert set(PICKER) == {path.name for path in (ROOT / "configs").glob("glm_loop*.yaml")}
     assert CHECKPOINT["key"] == "glm_loop"
-    assert set(OVERRIDES) == {MTP, VISION, NVFP4, STEPS}
+    assert set(OVERRIDES) == {MTP, VISION, NVFP4, STEPS, FP8}
 
 
 @pytest.mark.parametrize("name", sorted(PICKER))

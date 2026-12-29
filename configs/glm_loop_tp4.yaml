@@ -5,7 +5,8 @@ model: "glm_loop"
 # The NVFP4 checkpoint is the better fit for 4x B300: ~114 GB/rank of weights (~119 GB with MTP), so the
 # kv pool can be glm_loop_tp8.yaml's. Set in a copy (not yet run on that checkpoint's weights either):
 #   model_kwargs.checkpoint_path: RadixArk/GLM-5.4-NVFP4   # or a local directory
-#   resources.kv.max_num_pages: 8192                       # 1M tokens, ~100 GB/rank
+#   resources.kv.max_num_pages: 8192                       # 1M tokens, ~53 GB/rank with the next key
+#   resources.kv.quant: {format: fp8_e4m3fn}
 # The MXFP8 one, zai-org/GLM-5.4, takes ~199 GB/rank and the pools below. Both need Blackwell GPUs.
 max_seq_len: 262144
 dist_timeout_s: 7200
