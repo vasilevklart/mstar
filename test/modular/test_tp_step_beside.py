@@ -95,6 +95,9 @@ class _Engine(_SizedEngine):
     def input_sequence_len(self, node_name, graph_walk, request_info, inputs, rid=None):
         return InputSeqLenInfo(len(inputs["text_inputs"][0]))
 
+    def admit_awaits_counts(self, node_name):
+        return False
+
     def speculative_input_seq_len(self, node_name, graph_walk, request_info, prev_seq_len):
         return 1
 

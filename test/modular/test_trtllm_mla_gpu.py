@@ -52,7 +52,7 @@ def _pool(size_mb: int = 128) -> Workspace:
     return Workspace(torch.empty(size_mb << 20, dtype=torch.uint8, device=DEV), "dsa")
 
 
-def _graph_plan(rows, width, heads=8, pool=None, slot=0, slots=None):
+def _graph_plan(rows, width, heads=8, pool=None, slots=None):
     return trtllm_mla.TrtllmGraphPlan(
         rows, width, heads, SCALE, pool or _pool(), PinnedStager(torch.int32), slots)
 
@@ -158,11 +158,11 @@ def test_a_large_lse_read_splits_over_a_small_workspace_and_never_needs_it_clear
     assert torch.equal(plan.attend(q_nope, q_pe, latent, slots), out)
 
 
-def test_the_graphs_of_two_capture_slots_run_at_once():
+def test_the_graphs_of_two_resources_run_at_once():
     """Steps on two streams, each graph with counters and a workspace of its own: neither disturbs the other's rows."""
-    rows, width, pool, steps = 16, 2048, _pool(), []
+    rows, width, steps = 16, 2048, []
     for slot in (0, 1):
-        plan, case = _graph_plan(rows, width, pool=pool, slot=slot), _case(rows, width, seed=20 + slot)
+        plan, case = _graph_plan(rows, width, pool=_pool()), _case(rows, width, seed=20 + slot)
         _plan(plan, case[4])
         plan.attend(*case[1:3], case[0], case[3], return_lse=True)
         graph = torch.cuda.CUDAGraph()
@@ -172,6 +172,7 @@ def test_the_graphs_of_two_capture_slots_run_at_once():
         # the case too, which the graph reads
         steps.append((graph, out, lse, _reference(*case), plan, case))
     assert steps[0][4]._counters.data_ptr() != steps[1][4]._counters.data_ptr()
+    assert steps[0][4]._workspace.tensor.data_ptr() != steps[1][4]._workspace.tensor.data_ptr()
     streams = [torch.cuda.Stream(DEV) for _ in steps]
     torch.cuda.synchronize()
     for _ in range(20):
@@ -197,7 +198,7 @@ def test_two_banks_merge_to_one_softmax(captured):
         given = slots if packed is None else None
         if captured:
             room = torch.zeros(rows * width, dtype=torch.int32, device=DEV)
-            plan = _graph_plan(rows, width, pool=pool, slot=bank, slots=room)
+            plan = _graph_plan(rows, width, pool=pool, slots=room)
             _plan(plan, lens, packed=packed)
         else:
             plan = trtllm_mla.TrtllmEagerPlans(pool, PinnedStager(torch.int32)).plan(

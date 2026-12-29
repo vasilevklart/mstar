@@ -174,6 +174,7 @@ def test_only_latents_the_sparse_kernels_take_are_captured(monkeypatch, rank, ro
     from mstar.engine.accelerator_graph_runner import blocked_capture_resources
     from mstar.engine.resources.attn import flashinfer_mla
 
+    monkeypatch.setattr(Workspace, "for_device", lambda *args, **kwargs: None)
     monkeypatch.setattr(flashinfer_mla, "_flashinfer_at_least", lambda version: version != "0.7.6")
     kv, device = _kv_spec().config, torch.device("cuda")
     kv.kv_lora_rank, kv.qk_rope_head_dim = rank, rope
